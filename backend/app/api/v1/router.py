@@ -1,0 +1,26 @@
+from fastapi import APIRouter
+from app.api.v1 import auth, products, risk, advisor, library, trends, competition, supply_chain, settings, comparison, dashboard, export, tasks, chat_history, keyword_research, profit_calc, watchlist, review_analyzer, listing_optimizer, niche_finder, sp_api
+
+router = APIRouter()
+
+router.include_router(auth.router, prefix="/auth", tags=["认证"])
+router.include_router(products.router, prefix="/products", tags=["产品"])
+router.include_router(risk.router, prefix="/risk", tags=["风险"])
+router.include_router(advisor.router, prefix="/advisor", tags=["AI顾问"])
+router.include_router(library.router, prefix="/library", tags=["选品库"])
+router.include_router(trends.router, prefix="/trends", tags=["趋势"])
+router.include_router(competition.router, prefix="/competition", tags=["竞争"])
+router.include_router(supply_chain.router, prefix="/supply-chain", tags=["供应链"])
+router.include_router(settings.router, prefix="/settings", tags=["配置"])
+router.include_router(comparison.router, prefix="/comparison", tags=["对比"])
+router.include_router(dashboard.router, prefix="/dashboard", tags=["仪表盘"])
+router.include_router(export.router, prefix="/export", tags=["导出"])
+router.include_router(tasks.router, prefix="", tags=["任务"])
+router.include_router(chat_history.router, prefix="/chat-history", tags=["聊天历史"])
+router.include_router(keyword_research.router, prefix="/keyword-research", tags=["关键词研究"])
+router.include_router(profit_calc.router, prefix="/profit-calc", tags=["利润计算"])
+router.include_router(watchlist.router, prefix="/watchlist", tags=["关注列表"])
+router.include_router(review_analyzer.router, prefix="/review-analyzer", tags=["评论分析"])
+router.include_router(listing_optimizer.router, prefix="/listing-optimizer", tags=["Listing优化"])
+router.include_router(niche_finder.router, prefix="/niche-finder", tags=["机会发现"])
+router.include_router(sp_api.router, prefix="/sp-api", tags=["SP-API"])

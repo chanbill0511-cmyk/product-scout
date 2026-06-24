@@ -1,0 +1,130 @@
+{
+  "name": "product-scout",
+  "version": "1.0.6",
+  "description": "ProductScout - 亚马逊智能选品平台",
+  "main": "electron/main.js",
+  "author": "ProductScout",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "dev": "electron .",
+    "build:frontend": "cd frontend && npm run build",
+    "bump:patch": "node scripts/bump-version.js patch",
+    "bump:minor": "node scripts/bump-version.js minor",
+    "bump:build": "node scripts/bump-version.js build",
+    "build:mac": "npm run bump:patch && npm run build:frontend && electron-builder --mac",
+    "build:mac-arm": "npm run bump:patch && npm run build:frontend && electron-builder --mac --arm64",
+    "build:win": "npm run bump:patch && npm run build:frontend && electron-builder --win",
+    "build:linux": "npm run bump:patch && npm run build:frontend && electron-builder --linux",
+    "build:all": "npm run bump:patch && npm run build:frontend && electron-builder --mac --win --linux",
+    "postinstall": "cd frontend && npm install"
+  },
+  "devDependencies": {
+    "electron": "^33.4.11",
+    "electron-builder": "^25.0.0"
+  },
+  "build": {
+    "appId": "com.productscout.app",
+    "productName": "ProductScout",
+    "directories": {
+      "output": "release",
+      "buildResources": "assets"
+    },
+    "files": [
+      "electron/**/*",
+      "!**/.git",
+      "!**/node_modules/.cache"
+    ],
+    "extraResources": [
+      {
+        "from": "VERSION",
+        "to": "VERSION"
+      },
+      {
+        "from": "backend",
+        "to": "backend",
+        "filter": [
+          "**/*",
+          "!venv/**",
+          "!venv",
+          "!__pycache__/**",
+          "!*.pyc",
+          "!*.db",
+          "!*.log",
+          "!*.egg-info/**",
+          "!*.dist-info/**"
+        ]
+      },
+      {
+        "from": "frontend",
+        "to": "frontend",
+        "filter": [
+          "**/*",
+          "!node_modules/.cache/**"
+        ]
+      }
+    ],
+    "asar": false,
+    "mac": {
+      "category": "public.app-category.business",
+      "icon": "assets/icon.icns",
+      "artifactName": "ProductScout-${version}-arm64.${ext}",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "hardenedRuntime": true,
+      "entitlements": "electron/entitlements.mac.plist",
+      "entitlementsInherit": "electron/entitlements.mac.plist"
+    },
+    "dmg": {
+      "title": "ProductScout ${version}",
+      "artifactName": "ProductScout-${version}-arm64.dmg",
+      "iconSize": 100,
+      "window": {
+        "width": 500,
+        "height": 380
+      },
+      "contents": [
+        {
+          "x": 130,
+          "y": 220
+        },
+        {
+          "x": 410,
+          "y": 220,
+          "type": "link",
+          "path": "/Applications"
+        }
+      ]
+    },
+    "win": {
+      "icon": "assets/icon.ico",
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "linux": {
+      "icon": "assets/icon.png",
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Office"
+    }
+  }
+}

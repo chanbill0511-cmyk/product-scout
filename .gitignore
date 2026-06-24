@@ -1,0 +1,58 @@
+# Dependencies
+node_modules/
+frontend/node_modules/
+
+# Build output
+release/
+frontend/.next/
+dist/
+
+# Python
+backend/venv/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/**/*.pyc
+backend/*.pyc
+*.egg-info/
+
+# Database
+*.db
+*.rdb
+*.sqlite3
+
+# OS
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# IDE
+.idea/
+.vscode/
+*.sublime-project
+*.sublime-workspace
+
+# Environment
+.env
+.env.local
+.env.production
+.env.development
+
+# Secrets
+backend/api_keys.json
+backend/api_keys.json.bak
+backend/*.bak
+
+# Logs
+*.log
+logs/
+
+# WorkBuddy project files
+.workbuddy/
+
+# Electron
+out/
+
+# Temp
+tmp/
+temp/
