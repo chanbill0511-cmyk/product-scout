@@ -21,6 +21,7 @@ from app.services.product_presentation import opportunity_presentation, referenc
 OPPORTUNITIES = "market_opportunities"
 OPPORTUNITY_REQUESTS = "market_opportunity_requests"
 SCHEMA = "market_opportunity.v1"
+CATALOG_DISCOVERIES = "opportunity_catalog_discoveries"
 
 
 class OpportunityError(ValueError):
@@ -106,9 +107,22 @@ def _concept_topic_evidence(opportunity, selections, scope, reference_asins):
     return result
 
 
+def scoped_catalog(record, scope, *, only_asin=None):
+    from app.services.amazon_market_research_service import normalize_references
+    value = deepcopy(record)
+    evidence = value["components"]["catalog_search"]["last_success"]
+    value.update(snapshot_id=str(uuid.uuid4()), scope=scope,
+                 references=list({row["asin"]: row for row in normalize_references(evidence["payload"], evidence, scope)}.values()))
+    if only_asin:
+        value["references"] = [row for row in value["references"] if row["asin"] == only_asin]
+        value["reference_asins"] = [only_asin]
+        value["result_count"] = len(value["references"])
+    return value
+
+
 def opportunity_storage_payload(opportunity):
     return {key: deepcopy(value) for key, value in opportunity.items()
-            if key not in {"revision", "created_at", "updated_at", "summary", "readiness", "research_scope", "decision_analysis", "presentation", "unavailable_candidate_ids"}}
+            if key not in {"revision", "created_at", "updated_at", "summary", "readiness", "research_scope", "decision_analysis", "presentation", "unavailable_candidate_ids", "profit_screen_summary", "profit_screen_views"}}
 
 
 def opportunity_from_document(document, *, include_decision=True):
@@ -149,6 +163,8 @@ def opportunity_from_document(document, *, include_decision=True):
         "known_family_count": len(families), "unresolved_relationship_count": unknown,
         "concept_count": len(versions), "match_count": len(matches), "confirmed_quote_count": len(confirmed_quotes),
         "demand_record_count": len(evidence), "conversion_count": len(value.get("conversions", []))}
+    from app.services.opportunity_profit_screen import active_profit_screen, profit_screen_summary
+    value["profit_screen_summary"] = profit_screen_summary(active_profit_screen(value, latest=True))
     gaps = []
     if not value.get("user_scenario"): gaps.append({"code": "SCENARIO_UNKNOWN", "label": "明确使用场景"})
     if not selected: gaps.append({"code": "REFERENCES_MISSING", "label": "选择参考商品"})
@@ -163,6 +179,8 @@ def opportunity_from_document(document, *, include_decision=True):
                           "can_create_research_candidate": bool(versions), "is_sampling_approved": False,
                           "note": "机会资料用于研究；正式打样资格由候选的需求、报价、现金和风险门槛决定。"}
     if include_decision:
+        value["profit_screen_views"] = {key: profit_screen_summary(active_profit_screen(value, None if key == "draft" else key))
+                                       for key in value.get("profit_screens", {})}
         value["presentation"]["reference_images"] = images
         now = datetime.now(timezone.utc)
         value["decision_analysis"] = build_opportunity_decision(value, now=now)
@@ -204,10 +222,24 @@ class MarketOpportunityStore:
             if document is None: raise OpportunityError("OPPORTUNITY_NOT_FOUND", "机会已删除或不存在", 404)
             return {"opportunity": opportunity_from_document(document), "reused": True, "entity_id": previous.payload.get("entity_id")}
 
+    def save_profit_screen(self, opportunity_id, payload, *, expected_revision, request_id):
+        from app.services.opportunity_profit_screen import calculate_profit_screen, screen_context
+        def change(value, data):
+            version_id = data.get("concept_version_id")
+            context, version = screen_context(value, version_id)
+            if context is None:
+                raise OpportunityError("CONCEPT_SCOPE_STALE", "请选择当前范围的最新方案")
+            record = calculate_profit_screen(value, data, context, version)
+            value.setdefault("profit_screens", {})[version_id or "draft"] = record
+            return version_id or "draft", True
+        return self._change(opportunity_id, expected_revision, "profit_screen", payload, change, request_id=request_id)
+
     def create(self, payload, *, request_id):
         from app.schemas.opportunity import OpportunityCreate
         payload = OpportunityCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
         payload = deepcopy(payload); payload.pop("request_id", None)
+        if payload.get("selection") is None:
+            payload.pop("selection", None)
         if not payload.get("name_zh"):
             payload.pop("name_zh", None)
         if payload.get("marketplace", "US") != "US":
@@ -226,9 +258,11 @@ class MarketOpportunityStore:
                 if not row: raise OpportunityError("OPPORTUNITY_TRASHED", "原机会在回收站，请先恢复", 409)
                 return {"opportunity": opportunity_from_document(row), "reused": True}
             identity, now = str(uuid.uuid4()), _now()
-            data = {**payload, "schema": SCHEMA, "opportunity_id": identity, "marketplace": "US", "scope_version": 1,
+            data = {**{key: value for key, value in payload.items() if key != "selection"}, "schema": SCHEMA, "opportunity_id": identity, "marketplace": "US", "scope_version": 1,
                     "status": "active", "references": [], "concepts": [], "sourcing_matches": [],
                     "demand_evidence": [], "research_results": [], "conversions": []}
+            if payload.get("selection"):
+                self._seed_discovery(tx, data, payload["selection"], request_id, now)
             row = tx.insert(OPPORTUNITIES, identity, data, created_at=now)
             tx.insert(OPPORTUNITY_REQUESTS, request_key, {"opportunity_id": identity, "operation": "create",
                       "request_id": request_id, "signature": signature, "input": payload}, created_at=now)
@@ -295,29 +329,65 @@ class MarketOpportunityStore:
             return data["snapshot_id"], True
         return self._change(opportunity_id, expected_revision, "attach_research", record, change)["opportunity"]
 
+    @staticmethod
+    def _reference_record(value, data, asin, scope, identity):
+        facts = {"title": data.get("title"), "parent_asins": [], "child_asins": [], "variation_role": "unknown",
+                 "source_type": "UNKNOWN", "relationship_verified": False, "is_demand_evidence": False}
+        source_id = data.get("research_result_id")
+        if source_id:
+            result = next((r for r in value["research_results"] if r["snapshot_id"] == source_id), None)
+            if result is None or result.get("scope") != scope:
+                raise OpportunityError("RESEARCH_SCOPE_MISMATCH", "选择当前范围已归档的研究结果")
+            item = next((r for r in result.get("references", []) if r.get("asin") == asin), None)
+            if item is None:
+                raise OpportunityError("ASIN_NOT_IN_RESEARCH", "该研究结果没有此 ASIN")
+            facts = deepcopy(item)
+            facts.pop("reference_id", None)
+            facts["relationship_verified"] = bool(item.get("source_type") == "OBSERVED" and
+                item.get("variation_role") in {"parent", "child"} and (item.get("parent_asins") or item.get("child_asins")))
+            facts["is_demand_evidence"] = False
+        return {**facts, "reference_id": identity, "asin": asin, "role": data.get("role", "direct"),
+                "note": data.get("note", ""), "research_result_id": source_id, "scope": scope, "added_at": _now()}
+
+    def _seed_discovery(self, tx, data, selection, request_id, stamp):
+        def record_request(operation, value, entity):
+            token = _hash([request_id, operation, entity])
+            key = _hash([data["opportunity_id"], operation, token])
+            tx.insert(OPPORTUNITY_REQUESTS, key, {
+                "opportunity_id": data["opportunity_id"], "operation": operation, "request_id": token,
+                "signature": _hash(value), "input": value, "entity_id": entity, "based_on_revision": 1,
+            }, created_at=stamp)
+        if selection["kind"] == "report":
+            metric = {key: selection[key] for key in ("import_id", "metric_id")}
+            metric["source"] = "market_import"
+            record = self._demand_record(data, metric, tx=tx)
+            data["demand_evidence"].append(record)
+            record_request("demand_evidence", metric, record["evidence_id"])
+            return
+        source = tx.get(CATALOG_DISCOVERIES, selection["result_id"])
+        if not source or source.payload["expires_at"] <= stamp:
+            raise OpportunityError("DISCOVERY_EXPIRED", "目录结果已过期，请重新查询", 409)
+        if source.payload["keyword"] != _key(data["keyword"]):
+            raise OpportunityError("DISCOVERY_SCOPE_MISMATCH", "保存的关键词须与本次研究一致")
+        asins = list(dict.fromkeys(asin.upper() for asin in selection["asins"]))
+        if not set(asins).issubset(source.payload["allowed_asins"]):
+            raise OpportunityError("ASIN_NOT_IN_RESEARCH", "所选 ASIN 不在该批发现结果中")
+        scope = opportunity_research_scope(data)
+        snapshot = scoped_catalog(source.payload["result"], scope)
+        data["research_results"].append(snapshot)
+        for asin in asins:
+            value = {"asin": asin, "role": "direct", "research_result_id": snapshot["snapshot_id"]}
+            record = self._reference_record(data, value, asin, scope, str(uuid.uuid4()))
+            data["references"].append(record)
+            record_request("reference", value, record["reference_id"])
+
     def add_reference(self, opportunity_id, payload, *, expected_revision, request_id):
         from app.schemas.opportunity import ReferenceCreate
         payload = ReferenceCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
         def change(value, data):
             asin, scope = data["asin"].upper(), opportunity_research_scope(value)
-            facts = {"title": data.get("title"), "parent_asins": [], "child_asins": [], "variation_role": "unknown",
-                     "source_type": "UNKNOWN", "relationship_verified": False, "is_demand_evidence": False}
-            source_id = data.get("research_result_id")
-            if source_id:
-                result = next((r for r in value["research_results"] if r["snapshot_id"] == source_id), None)
-                if result is None or result.get("scope") != scope:
-                    raise OpportunityError("RESEARCH_SCOPE_MISMATCH", "选择当前范围已归档的研究结果")
-                item = next((r for r in result.get("references", []) if r.get("asin") == asin), None)
-                if item is None: raise OpportunityError("ASIN_NOT_IN_RESEARCH", "该研究结果没有此 ASIN")
-                facts = deepcopy(item)
-                facts.pop("reference_id", None)
-                facts["relationship_verified"] = bool(item.get("source_type") == "OBSERVED" and
-                    item.get("variation_role") in {"parent", "child"} and (item.get("parent_asins") or item.get("child_asins")))
-                facts["is_demand_evidence"] = False
             previous = next((r for r in value["references"] if r["asin"] == asin), None)
-            record = {**facts, "reference_id": previous["reference_id"] if previous else str(uuid.uuid4()),
-                      "asin": asin, "role": data.get("role", "direct"), "note": data.get("note", ""),
-                      "research_result_id": source_id, "scope": scope, "added_at": _now()}
+            record = self._reference_record(value, data, asin, scope, previous["reference_id"] if previous else str(uuid.uuid4()))
             if previous:
                 history = previous.get("evidence_history", [])
                 history.append({key: deepcopy(item) for key, item in previous.items() if key != "evidence_history"})
@@ -468,32 +538,56 @@ class MarketOpportunityStore:
             return identity, True
         return self._change(opportunity_id, expected_revision, "quote:"+match_id, payload, change, request_id=request_id)
 
+    def _demand_record(self, value, data, *, tx=None):
+        scope = opportunity_research_scope(value)
+        record = deepcopy(data)
+        if data["source"] == "market_import":
+            from app.services.market_import_service import MarketImportStore
+            store = MarketImportStore(self.db.path)
+            if tx is None:
+                imported = store.get(data["import_id"])
+            else:
+                from app.services.market_import_service import NAMESPACE
+                row = tx.get(NAMESPACE, data["import_id"])
+                imported = store._public(row.payload, row.id) if row else None
+            if not imported or imported["marketplace"] != "US" or _key(imported["keyword"]) != scope["keyword"]:
+                raise OpportunityError("IMPORT_SCOPE_MISMATCH", "具名报告须匹配当前美国站关键词")
+            metric = next((item for item in imported.get("available_metrics", []) if item["metric_id"] == data["metric_id"]), None)
+            if metric is None: raise OpportunityError("IMPORT_METRIC_MISSING", "报告中没有该指标")
+            record.update(metric=metric["metric"], value=metric["value"], period=metric.get("period") or data.get("period", ""),
+                data_mode=imported.get("data_mode", "unknown"), source_type=metric.get("source_type", "UNKNOWN"),
+                source_reference=imported.get("source_reference", ""), captured_at=imported.get("captured_at"),
+                import_snapshot=deepcopy(imported), metric_snapshot=deepcopy(metric))
+        else:
+            record["source_type"] = {"observed": "OBSERVED", "estimated": "INFERRED", "unknown": "UNKNOWN"}[data.get("data_mode", "unknown")]
+        record.update(evidence_id=str(uuid.uuid4()), scope=scope, recorded_at=_now(),
+            is_demand_evidence=bool(record.get("source_type") == "OBSERVED" and record.get("value") is not None
+                and record.get("metric") in {"SEARCH_VOLUME", "UNITS_SOLD", "CONVERSION_RATE"}
+                and record.get("period") and record.get("captured_at") and record.get("source_reference")))
+        return record
+
     def add_demand_evidence(self, opportunity_id, payload, *, expected_revision, request_id):
         from app.schemas.opportunity import OpportunityDemandCreate
         payload = OpportunityDemandCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
         def change(value, data):
-            scope = opportunity_research_scope(value)
-            record = deepcopy(data)
-            if data["source"] == "market_import":
-                from app.services.market_import_service import MarketImportStore
-                imported = MarketImportStore(self.db.path).get(data["import_id"])
-                if not imported or imported["marketplace"] != "US" or _key(imported["keyword"]) != scope["keyword"]:
-                    raise OpportunityError("IMPORT_SCOPE_MISMATCH", "具名报告须匹配当前美国站关键词")
-                metric = next((item for item in imported.get("available_metrics", []) if item["metric_id"] == data["metric_id"]), None)
-                if metric is None: raise OpportunityError("IMPORT_METRIC_MISSING", "报告中没有该指标")
-                record.update(metric=metric["metric"], value=metric["value"], period=metric.get("period") or data.get("period", ""),
-                    data_mode=imported.get("data_mode", "unknown"), source_type=metric.get("source_type", "UNKNOWN"),
-                    source_reference=imported.get("source_reference", ""), captured_at=imported.get("captured_at"),
-                    import_snapshot=deepcopy(imported), metric_snapshot=deepcopy(metric))
-            else:
-                record["source_type"] = {"observed": "OBSERVED", "estimated": "INFERRED", "unknown": "UNKNOWN"}[data.get("data_mode", "unknown")]
-            record.update(evidence_id=str(uuid.uuid4()), scope=scope, recorded_at=_now(),
-                is_demand_evidence=bool(record.get("source_type") == "OBSERVED" and record.get("value") is not None
-                    and record.get("metric") in {"SEARCH_VOLUME", "UNITS_SOLD", "CONVERSION_RATE"}
-                    and record.get("period") and record.get("captured_at") and record.get("source_reference")))
+            record = self._demand_record(value, data)
             value["demand_evidence"].append(record)
             return record["evidence_id"], True
         return self._change(opportunity_id, expected_revision, "demand_evidence", payload, change, request_id=request_id)
+
+    def bind_demand_series(self, opportunity_id, payload, *, expected_revision, request_id):
+        from app.services.opportunity_demand_series import build_demand_series
+        def change(value, data):
+            evidence = self._demand_record(value, {"source": "market_import", **data})
+            series = build_demand_series(evidence)
+            existing = value.setdefault("demand_series", [])
+            if series in existing:
+                return data["import_id"], False
+            value["demand_series"] = [row for row in existing if not (
+                row["scope"] == series["scope"] and row["metric"] == series["metric"]
+            )] + [series]
+            return data["import_id"], True
+        return self._change(opportunity_id, expected_revision, "demand_series", payload, change, request_id=request_id)
 
 
 market_opportunity_store = MarketOpportunityStore()

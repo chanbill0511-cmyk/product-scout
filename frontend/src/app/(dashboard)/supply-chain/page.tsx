@@ -4,13 +4,15 @@ import React, { useState, useEffect, useRef } from "react";
 import Link from "next/link";
 import ProductImage from "@/components/product/ProductImage";
 import {useAuthenticatedImage} from "@/hooks/useAuthenticatedImage";
-import { apiFetch as fetch, ApiError } from "@/lib/api";
+import { apiFetch as fetch, apiRequest, ApiError } from "@/lib/api";
 import { DollarSign, Search, Loader2, Truck, Store, Globe, Star, ShoppingCart, Factory, ExternalLink, Shield, Award, CheckCircle, BookmarkPlus, BookmarkCheck, AlertTriangle, Package, PlusCircle, TrendingDown, TrendingUp, EyeOff, Brain, History } from "lucide-react";
 import StatCard from "@/components/ui/StatCard";
 import CostBar from "@/components/ui/CostBar";
 import Tag from "@/components/ui/Tag";
 import ErrorState from "@/components/ui/ErrorState";
 import AmazonCategorySelect from "@/components/ui/AmazonCategorySelect";
+import { resolveOpportunityLocation, sourcingReturnHref } from "@/lib/journeyNavigation";
+import { sameOpportunityScope } from "@/lib/opportunityScope";
 import { formatProfitMarginPct } from "@/lib/format";
 import { evidenceLabel, type FieldEvidence } from "@/lib/fieldEvidence";
 import OpportunityAttach from "@/components/candidate/OpportunityAttach";
@@ -42,7 +44,20 @@ interface Supplier {
   badges?: string[];
   field_evidence?: Record<string, FieldEvidence>;
   title_match?: {tier:"core"|"boundary"|"weak"|"neutral";source_type:"DERIVED";basis:"title_only";matched:string[];missing:string[];reason_codes:string[]};
+  quote_evidence?: {status?: "conflict" | "unverified" | "reviewable" | "listing_only"};
+  price_tiers?: {sku_id?: string; quantity: number; unit: string; unit_price: number; currency: string}[];
 }
+
+type SiteObservation = {state?: string; stage?: string; observed_at?: string; parsed_cards?: number; observed_cards?: number};
+const siteLabels: Record<string, string> = {
+  signed_in: "观察到已登录", guest: "观察到游客页面", login_required: "需要登录",
+  verification_required: "需要平台验证", unknown: "未知",
+};
+const historyReasons: Record<string, string> = {
+  AUTH_REQUIRED: "需要登录或平台验证", SEARCH_QUERY_UNCONFIRMED: "未确认当前关键词的结果页",
+  EMPTY_RESULT: "未取得商品结果", RESULT_NOT_PARSED: "已到结果页，未能读取商品资料",
+  PAGE_BUDGET_EXCEEDED: "导航额度用完", TIMEOUT: "采集超时", PROCESS_INTERRUPTED: "服务已中断",
+};
 
 interface CapitalPressure {
   first_order_capital_rmb?: number;
@@ -67,6 +82,20 @@ function supplierYears(s:Supplier):string {
   const label=source === "OBSERVED" ? "直接观察" : source === "DERIVED" ? "依据成立年份推算" : "来源未标注，待核验";
   const e=s.years_evidence;const basis=source === "DERIVED" && e?.established_year != null && e?.as_of_year != null ? `；成立 ${e.established_year} 年，按 ${e.as_of_year} 年计算` : "";
   return `${s.years} 年（${label}${basis}）`;
+}
+
+function QuoteEvidence({ supplier }: { supplier: Supplier }) {
+  const tiers = supplier.price_tiers || [];
+  const evidence = supplier.quote_evidence?.status;
+  if (evidence === "reviewable" && tiers.length) return <details className="mt-1 text-xs text-slate-700">
+    <summary className="cursor-pointer">可核对数量档 · 待供应商确认</summary>
+    <ul className="mt-1 list-disc pl-4">{tiers.map(tier => <li key={`${tier.sku_id}:${tier.quantity}`}>
+      SKU {tier.sku_id} · {tier.quantity} {tier.unit}起 · ¥{tier.unit_price.toFixed(2)}/{tier.unit}
+    </li>)}</ul>
+  </details>;
+  return <p className="mt-1 text-xs text-slate-600">{evidence === "conflict" || (tiers.length > 0 && !evidence)
+    ? "历史或冲突阶梯价 · 须核对 SKU 与数量"
+    : "列表价格线索 · 待核对 SKU 与起订量"}</p>;
 }
 
 function normalizeImageUrl(url?: string): string {
@@ -109,6 +138,8 @@ interface SupplierResult {
     usable_for_recommendation?: boolean;
     required_coverage?: Record<string, number>;
     useful_coverage?: Record<string, number>;
+    identified_offer_count?: number;
+    reviewable_quote_count?: number;
   };
   quality_gate?: {
     passed: boolean;
@@ -259,6 +290,7 @@ interface CrawlHistoryRecord {
   quality_score?: number | null;
   error?: string | null;
   error_category?: string | null;
+  page_observation?: SiteObservation;
   age_hours?: number | null;
   reusable?: boolean;
   result_available?: boolean;
@@ -870,6 +902,15 @@ function SupplierCard({ s, keyword, captureTaskId, allowCandidate = false, onAdd
   );
 }
 
+type FindSupplyContext = {
+  opportunityId: string;
+  asin: string;
+  title: string;
+  image?: string;
+  versionId: string;
+  specs?: string;
+};
+
 type TabKey = "calc" | "supplier1688" | "supplierAlibaba" | "full";
 type EnrichmentTarget={sourceTaskId:string;offerId:string;section:"detail"|"store"};
 type EnrichmentRecord={item:Supplier;section:"detail"|"store";taskId:string;status:CrawlTask["status"]};
@@ -894,6 +935,8 @@ export default function SupplyChainPage() {
   const [dims, setDims] = useState({ l: 8, w: 4, h: 2 });
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<{ breakdown: CostBreakdown; suppliers: Supplier[]; recommendation?: string } | null>(null);
+  const [findContext, setFindContext] = useState<FindSupplyContext | null>(null);
+  const [findContextError, setFindContextError] = useState("");
   const [searchKeyword, setSearchKeyword] = useState("");
   const [searchLoading, setSearchLoading] = useState(false);
   const [supplierResults, setSupplierResults] = useState<SupplierResult | null>(null);
@@ -1021,6 +1064,7 @@ export default function SupplyChainPage() {
   };
 
   // 仅在用户主动检查时访问本地采集服务，不在页面加载时探测。
+  const [siteSession, setSiteSession] = useState<SiteObservation>({});
   const checkScraperStatus = async () => {
     try {
       const res = await fetch("/api/v1/supply-chain/scraper-status");
@@ -1030,7 +1074,8 @@ export default function SupplyChainPage() {
       setBrowserReady(d?.browser_ready ?? false);
       setProfileEnrichment(d?.profile_enrichment ?? null);
       setDetailEnrichment(d?.detail_enrichment ?? null);
-    } catch { setScraperOnline(false); setBrowserReady(false); }
+      setSiteSession(d?.site_session ?? {});
+    } catch { setScraperOnline(false); setBrowserReady(false); setSiteSession({}); }
   };
 
   useEffect(() => {
@@ -1486,7 +1531,33 @@ export default function SupplyChainPage() {
     { key: "full" as TabKey, label: "全链路分析", icon: <Truck size={14} /> },
   ];
 
-  useEffect(()=>{const requested=new URLSearchParams(window.location.search).get("tab");if(requested && ["calc","supplier1688","supplierAlibaba","full"].includes(requested))setActiveTab(requested as TabKey);},[]);
+  useEffect(() => {
+    const query = new URLSearchParams(window.location.search);
+    const requested = query.get("tab");
+    if (requested && ["calc", "supplier1688", "supplierAlibaba", "full"].includes(requested)) setActiveTab(requested as TabKey);
+    const id = query.get("opportunity_id"), asin = query.get("reference_asin");
+    if (!id || !asin || !/^[A-Z0-9]{10}$/.test(asin)) return;
+    const controller = new AbortController();
+    apiRequest<{opportunity: any}>(`/api/v1/opportunities/${encodeURIComponent(id)}`, {signal: controller.signal})
+      .then(({opportunity}) => {
+        if (controller.signal.aborted) return;
+        const reference = opportunity.references.find((row: any) => row.asin === asin && row.role !== "excluded"
+          && sameOpportunityScope(row.scope, opportunity.research_scope));
+        if (!reference) { setFindContextError("来源参考商品已变更，可从原机会重新打开找货。"); return; }
+        const {location} = resolveOpportunityLocation(opportunity, query);
+        const version = opportunity.concepts.flatMap((concept: any) => concept.versions).find((item: any) => item.version_id === location.version);
+        const name = opportunity.presentation?.name_zh?.split("·")[0].trim();
+        if (name) setSearchKeyword(current => current || name);
+        setFindContext({
+          opportunityId: id, asin, versionId: location.version, title: reference.title || asin,
+          image: opportunity.presentation?.reference_images?.[asin]?.url || (reference.source_type === "OBSERVED" ? reference.main_image_url : null),
+          specs: version ? [version.variant.name, ...Object.entries(version.variant.attributes || {}).map(([key, value]) => `${key} ${value}`),
+            `${version.sales_unit.label}（${version.sales_unit.units_per_sale} 件）`].join(" · ") : undefined,
+        });
+      })
+      .catch(() => { if (!controller.signal.aborted) setFindContextError("来源机会资料暂时不可用，仍可使用独立找货。"); });
+    return () => controller.abort();
+  }, []);
   const showSearch = activeTab === "supplier1688" || activeTab === "supplierAlibaba" || activeTab === "full";
 
   return (
@@ -1494,6 +1565,16 @@ export default function SupplyChainPage() {
       <h2 className="text-3xl font-semibold text-slate-900 mb-3">1688找货</h2>
       <p className="text-slate-500 mb-6">搜索商品并核对规格与报价。</p>
 
+      {findContextError && <p role="status" className="mb-4 text-sm text-slate-600">{findContextError}</p>}
+      {findContext && <section aria-label="来自美国站参考商品" className="mb-4 flex flex-wrap items-center gap-3 border-y border-slate-200 py-3">
+        <ProductImage source="amazon" url={findContext.image} title={findContext.title} className="h-20 w-20" />
+        <div className="min-w-0 flex-1">
+          <p className="font-medium">{findContext.title}</p>
+          <p className="text-xs text-slate-600">美国站参考 · {findContext.asin}</p>
+          <p className="mt-1 text-sm text-slate-600">{findContext.specs || "方案规格待核对"}</p>
+        </div>
+        <Link className="btn-light" href={sourcingReturnHref(findContext.opportunityId, findContext.versionId)}>返回原机会</Link>
+      </section>}
       <SupplyRuntimeSummary onRemaining={setNavigationRemaining} onPlans={setScraperPlans} refreshKey={budgetRefresh} />
 
       {/* Tabs */}
@@ -1584,6 +1665,10 @@ export default function SupplyChainPage() {
                  "爬虫未启动"}
               </span>
               <button type="button" onClick={checkScraperStatus} className="text-xs text-slate-600 underline" title="只检查本地采集服务状态">检查本地服务</button>
+              <span role="status" className="border-l pl-2 text-xs text-slate-700">
+                1688 会话 · {siteLabels[siteSession.state || "unknown"] || "未知"}
+                {siteSession.observed_at && ` · ${formatSnapshotTime(siteSession.observed_at)} 观测`}
+              </span>
               <StartScraperService onReady={result=>{setScraperOnline(result.service_ready);setBrowserReady(result.browser_ready);setBudgetRefresh(n=>n+1);}} />
               {profileEnrichment?.enabled && (
                 <span
@@ -1714,6 +1799,17 @@ export default function SupplyChainPage() {
               <div className="px-4 py-10 text-center text-sm text-slate-400">暂无采集记录</div>
             ) : (
               crawlHistory.map((record, index) => (
+                record.status === "failed" && !record.result_available ? (
+                  <details key={record.task_id} className="border-b border-slate-100 px-4 py-3">
+                    <summary className="cursor-pointer text-sm font-medium">{record.keyword} · {historyReasons[record.error_category || ""] || "采集失败"}</summary>
+                    <p className="mt-2 text-xs text-slate-600">
+                      {formatSnapshotTime(record.finished_at) || "结束时间未知"} · 站点会话 {siteLabels[record.page_observation?.state || "unknown"] || "未知"}
+                      {record.page_observation?.stage === "result_parsing" && " · 已进入结果读取阶段"}
+                      {record.page_observation?.observed_cards != null && ` · 页面候选 ${record.page_observation.observed_cards} 条`}
+                    </p>
+                    {record.error_category && <p className="mt-1 text-xs text-slate-600">{record.error_category}</p>}
+                  </details>
+                ) :
                 <button
                   key={record.task_id}
                   onClick={() => use1688HistoryRecord(record)}
@@ -2096,6 +2192,10 @@ export default function SupplyChainPage() {
                 {isAlibaba ? <Globe size={18} className="text-primary" /> : <Store size={18} className="text-primary" />}
                 {isAlibaba ? "阿里国际站供应商列表" : "1688 供应商列表"}
               </h3>
+              {!isAlibaba && supplierResults.data_quality?.identified_offer_count != null && <p className="mb-3 text-xs text-slate-600">
+                已识别 {supplierResults.data_quality.identified_offer_count} 个商品 ·
+                可核对的数量档 {supplierResults.data_quality.reviewable_quote_count ?? 0} 个商品
+              </p>}
               {titleSummary && <div className="mb-4 rounded-xl border border-slate-200 bg-slate-50 p-4"><p className="text-sm font-medium text-slate-800">原始记录 {titleSummary.total} {titleSummary.supported ? `／标题核心词匹配 ${titleSummary.core}` : "／当前关键词暂无标题规则"}</p><p className="mt-1 text-xs leading-5 text-slate-600">{titleSummary.note || "仅核对标题文字，不代表兼容认证或采购评分。"} {titleSummary.supported && titleSummary.core === 0 ? "没有核心词齐全的标题，已显示全部记录供核对。" : ""}</p>{titleSummary.supported && titleSummary.core > 0 && <div role="group" aria-label="标题匹配筛选" className="mt-3 flex flex-wrap gap-2"><button type="button" aria-pressed={titleFilterValue === "core"} onClick={()=>setTitleFilter({key:titleKey,value:"core"})} className={`rounded-lg border px-3 py-1.5 text-xs ${titleFilterValue === "core" ? "border-slate-800 bg-slate-800 text-white" : "border-slate-300 bg-white text-slate-700"}`}>核心词匹配（{titleSummary.core}）</button><button type="button" aria-pressed={titleFilterValue === "all"} onClick={()=>setTitleFilter({key:titleKey,value:"all"})} className={`rounded-lg border px-3 py-1.5 text-xs ${titleFilterValue === "all" ? "border-slate-800 bg-slate-800 text-white" : "border-slate-300 bg-white text-slate-700"}`}>全部记录（{titleSummary.total}）</button></div>}</div>}
               <div className="space-y-3">
                 {displayedSuppliers.map((s, i) => {
@@ -2103,7 +2203,12 @@ export default function SupplyChainPage() {
                   const offerId=s.offer_id ? String(s.offer_id) : "";
                   const target=(section:"detail"|"store"):EnrichmentTarget=>({sourceTaskId:sourceTaskId || "",offerId,section});
                   const canEnrich=!isAlibaba && !!sourceTaskId && !!offerId && supplierResults.source !== "mock";
-                  return <SupplierCard key={s.product_url || s.name || i} s={s} keyword={supplierResults.keyword || searchKeyword} allowCandidate={!isAlibaba} captureTaskId={sourceTaskId} onEnrich={canEnrich ? section=>void startEnrichment(target(section)) : undefined} detailResult={canEnrich ? enrichments[enrichmentKey(target("detail"))] : undefined} storeResult={canEnrich ? enrichments[enrichmentKey(target("store"))] : undefined} enrichBusy={searchLoading || !!activeTaskId} navigationRemaining={navigationRemaining} plans={scraperPlans} />;
+                  const detail = canEnrich ? enrichments[enrichmentKey(target("detail"))] : undefined;
+                  return <div key={s.product_url || s.name || i}><SupplierCard s={s} keyword={supplierResults.keyword || searchKeyword} allowCandidate={!isAlibaba} captureTaskId={sourceTaskId} onEnrich={canEnrich ? section=>void startEnrichment(target(section)) : undefined} detailResult={detail} storeResult={canEnrich ? enrichments[enrichmentKey(target("store"))] : undefined} enrichBusy={searchLoading || !!activeTaskId} navigationRemaining={navigationRemaining} plans={scraperPlans} />
+                    {!isAlibaba && <QuoteEvidence supplier={detail?.item || s} />}
+                    {canEnrich && findContext && <Link className="mt-2 inline-flex btn-light"
+                      href={sourcingReturnHref(findContext.opportunityId, findContext.versionId, {taskId: sourceTaskId!, offerId})}>带货源回机会核对</Link>}
+                  </div>;
                 })}
               </div>
             </div>

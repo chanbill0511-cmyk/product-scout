@@ -51,6 +51,7 @@ class SupplierResult:
     description: str = ""
     detail_images: list = field(default_factory=list)
     price_tiers: list = field(default_factory=list)
+    quote_evidence: dict = field(default_factory=dict)
     specs: list = field(default_factory=list)
     stock: Optional[int] = None
     detail_enrichment: dict = field(default_factory=dict)
@@ -283,6 +284,7 @@ class SupplierFetcher:
                 image_url=p.get("image_url", ""),
                 detail_images=p.get("detail_images") or [],
                 price_tiers=p.get("price_tiers") or [],
+                quote_evidence=p.get("quote_evidence") or {},
                 specs=_product_specs(p.get("specs")),
                 stock=p.get("stock"),
                 detail_enrichment=p.get("detail_enrichment") or {},

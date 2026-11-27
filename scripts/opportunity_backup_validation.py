@@ -238,6 +238,18 @@ def validate_opportunity_ledger(payloads,revisions):
                 require(frozen is not None and origin.get('primary_reference_snapshot')==frozen,'Conversion primary reference original mismatch')
             else:require(origin.get('primary_reference_snapshot') is None,'Unexpected conversion primary reference')
         lookup[identity]=dict(results=results,references=references,versions=versions,matches=matches,quotes=quotes,demand=demand,conversions=conversions)
+        for version_id, screen in value.get("profit_screens", {}).items():
+            context = screen["context"]
+            require(scope_ok(context.get("scope"), identity) and (context.get("version_id") or "draft") == version_id
+                    and (version_id == "draft" or version_id in versions), "Opportunity profit estimate scope mismatch")
+            timestamp(screen["at"])
+        for series in value.get("demand_series", []):
+            original = payloads.get(("market_imports", series.get("import_id")), {})
+            require(scope_ok(series.get("scope"), identity) and original.get("keyword") == series["scope"]["keyword"]
+                    and original.get("marketplace") == "US" and any(
+                        item.get("metric_id") == series.get("metric_id") and item.get("metric") == series.get("metric")
+                        for item in original.get("available_metrics", [])
+                    ), "Opportunity demand series source mismatch")
     covered={owner:{'create':False,'references':set(),'versions':set(),'matches':set(),'quotes':set(),'demand':set(),'conversions':set()} for owner in opportunities}
     for (namespace,key),record in payloads.items():
         if namespace!='market_opportunity_requests':continue
@@ -247,6 +259,16 @@ def validate_opportunity_ledger(payloads,revisions):
         require(key==hashed(request_key) and record.get('signature')==hashed(record['input']),'Opportunity request key/signature mismatch')
         entity=record.get('entity_id')
         if operation=='create':covered[owner]['create']=True;continue
+        if operation == "profit_screen":
+            require(entity == (record["input"].get("concept_version_id") or "draft")
+                    and entity in opportunities[owner].get("profit_screens", {}), "Profit screen request target missing")
+            continue
+        if operation == "demand_series":
+            report = payloads.get(("market_imports", entity), {})
+            require(entity == record["input"].get("import_id") and any(
+                row.get("metric_id") == record["input"].get("metric_id") for row in report.get("available_metrics", [])
+            ), "Demand series request source missing")
+            continue
         if operation=='reference':collection=registry['references']
         elif isinstance(operation,str) and operation.startswith('concept:'):collection=registry['versions']
         elif operation=='sourcing_match':collection=registry['matches']

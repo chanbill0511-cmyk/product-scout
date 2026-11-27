@@ -133,6 +133,7 @@ def input_policy(req: ProfitCalcRequest, fee_missing: list) -> dict:
     missing = list(dict.fromkeys(missing))
     labels = {
         "fees.reference_only": "当前使用旧参考费率，需提供有依据的费用输入",
+        "fees.packaging_estimate": "当前配送费为方案包装估算，需核对实际费用依据",
         "fees.verification_expired_or_future": "费用核验日期须为过去30天内",
         "fees.referral_minimum_per_unit": "请明确每销售单位最低佣金，没有最低佣金时填写0",
         "fees.not_yet_effective": "所选费用版本尚未生效，当前只能用于未来情景试算",
@@ -198,8 +199,12 @@ def scenario(req: ProfitCalcRequest, fees: dict, *, price: float, purchase: floa
     }
 
 
-def calculate_scenarios(req: ProfitCalcRequest, store) -> dict:
+def calculate_scenarios(req: ProfitCalcRequest, store, *, research_fba=None) -> dict:
     fees, fee_meta, fee_missing = resolve_fees(req, store)
+    if research_fba is not None:
+        fees = {**fees, "fba_per_unit": research_fba["amount"]}
+        fee_meta = {**fee_meta, "verification": "packaging_estimate", "fba_estimate_reference": research_fba["reference"]}
+        fee_missing = [*fee_missing, "fees.packaging_estimate"]
     kwargs = dict(price=req.selling_price, purchase=req.product_cost, shipping=req.shipping_cost,
                   ad_ratio=req.ad_spend_ratio, returns=req.return_rate)
     base = scenario(req, fees, **kwargs)

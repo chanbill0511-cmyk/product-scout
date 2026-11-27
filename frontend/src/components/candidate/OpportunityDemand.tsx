@@ -4,16 +4,24 @@ import { useEffect, useRef, useState } from "react";
 import MarketImport, { type MarketMetric, type MarketRecord } from "@/components/market/MarketImport";
 import { dataModeLabel, marketMetricLabel } from "@/lib/marketLabels";
 import { sameOpportunityScope } from "@/lib/opportunityScope";
+import AuthenticatedLink from "@/components/ui/AuthenticatedLink";
+
+const seriesValue = (value: number | null, unit?: string) =>
+  value == null ? "缺失" : unit === "ratio" ? `${(value * 100).toLocaleString("zh-CN", {maximumFractionDigits: 2})}%` : value.toLocaleString("zh-CN");
 
 export default function OpportunityDemand({
   keyword,
   records,
   scope,
+  series = [],
   write,
 }: {
   keyword: string;
   records: any[];
   scope?: any;
+  series?: { metric: string; import_id: string; unit?: string; scope: unknown; coverage: number;
+    source_reference?: string; source_type: string; report_date: string;
+    monthly: {period:string; value:number|null; source_row?:number}[]; aggregates: MarketMetric[] }[];
   write: (path: string, body: any) => Promise<any>;
 }) {
   const keywordRef = useRef(keyword); keywordRef.current = keyword;
@@ -32,6 +40,7 @@ export default function OpportunityDemand({
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [repeatBinding, setRepeatBinding] = useState<{record:MarketRecord;metric:MarketMetric}|null>(null);
+  const [bindSeries, setBindSeries] = useState(false);
 
   const currentRecords = records.filter((record:any) => !scope || sameOpportunityScope(record.scope, scope));
   const isBound = (importId:string, metricId:string) => currentRecords.some((record:any) => record.source === "market_import" && record.import_id === importId && (record.metric_id || record.metric_snapshot?.metric_id) === metricId);
@@ -43,6 +52,11 @@ export default function OpportunityDemand({
     if (!selectedMetric) {
       setError("请选择一个具体指标后再绑定到当前机会。");
       return;
+    }
+    if (bindSeries) {
+      const result = await write("/demand-series", {import_id: record.import_id, metric_id: selectedMetric.metric_id});
+      if (result) setMessage("已绑定该文件同口径的需求序列。");
+      return Boolean(result);
     }
     if (isBound(record.import_id, selectedMetric.metric_id)) {
       setRepeatBinding({record,metric:selectedMetric});
@@ -122,6 +136,20 @@ export default function OpportunityDemand({
       )}
       {records.some((record:any) => scope && !sameOpportunityScope(record.scope, scope)) && <details className="rounded-lg border border-slate-200 px-3 py-2"><summary className="cursor-pointer text-sm text-slate-600">历史范围记录（不属于当前需求范围）</summary><div className="divide-y">{records.filter((record:any) => scope && !sameOpportunityScope(record.scope, scope)).map((record:any)=><p key={record.evidence_id || record.demand_id} className="py-2 text-sm text-slate-500">{record.summary || marketMetricLabel(record.metric)} · {record.value ?? "未知"} · {dataModeLabel(record.data_mode)}{record.period ? ` · 周期 ${record.period}` : " · 周期未知"}</p>)}</div></details>}
 
+      {series.filter(item => sameOpportunityScope(item.scope, scope)).map(item => (
+        <details key={item.import_id + item.metric} className="rounded-lg border border-slate-200 px-3 py-2">
+          <summary className="cursor-pointer text-sm font-medium">{marketMetricLabel(item.metric)} · {item.monthly.length ? `近 12 个月有 ${item.coverage} 个月数据` : "原报告区间汇总"}</summary>
+          <p className="mt-2 text-xs text-slate-600">{item.source_reference || "来源待核对"} · 报告日期 {item.report_date.slice(0, 10)} · {item.source_type === "OBSERVED" ? "实际观察" : item.source_type === "INFERRED" ? "估算" : "来源未知"}</p>
+          <AuthenticatedLink className="mt-1 inline-block text-xs text-primary-700 underline" href={`/api/v1/import/market/${encodeURIComponent(item.import_id)}/raw`}>查看原文件</AuthenticatedLink>
+          {!!item.monthly.length && <table className="mt-2 w-full text-left text-sm">
+            <thead><tr><th scope="col">月份</th><th scope="col">数值 {item.unit}</th><th scope="col">原件行号</th></tr></thead>
+            <tbody>{item.monthly.map(point => <tr key={point.period} className="border-b border-slate-100">
+              <td>{point.period}</td><td>{seriesValue(point.value, item.unit)}</td><td>{point.source_row ?? "—"}</td>
+            </tr>)}</tbody>
+          </table>}
+          {item.aggregates.map(row => <p key={row.metric_id} className="mt-1 text-sm">{row.period || "周期未知"} · {seriesValue(row.value, item.unit)} · 第 {row.source_row ?? "?"} 行</p>)}
+        </details>
+      ))}
       <label className="block text-sm">
         资料来源
         <select className="field mt-1" value={source} onChange={(event) => setSource(event.target.value)}>
@@ -131,12 +159,14 @@ export default function OpportunityDemand({
       </label>
 
       {source === "market_import" ? (
-        <MarketImport
+        <><label className="flex items-center gap-2 text-sm text-slate-700">
+          <input type="checkbox" checked={bindSeries} onChange={event => setBindSeries(event.target.checked)} />绑定同文件的同口径需求序列
+        </label><MarketImport
           keyword={keyword}
           requireMetric
-          selectionActionLabel="绑定到当前机会"
+          selectionActionLabel={bindSeries ? "绑定需求序列" : "绑定到当前机会"}
           onSelect={(record, selectedMetric) => saveImported(record, selectedMetric)}
-        />
+        /></>
       ) : (
         <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
           <p className="text-sm font-medium">手工记录需求依据</p>

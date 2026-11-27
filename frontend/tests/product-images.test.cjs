@@ -29,6 +29,7 @@ test('candidate image selection follows the current ASIN and separates the archi
   const base = { asin: reference.asin, target_market: 'US', opportunity_origin: { primary_reference_snapshot: reference } };
   assert.deepEqual(candidateImage(base), { source: 'amazon', url: amazon });
   assert.equal(candidateImage({ ...base, asin: 'B000000002' }).url, null);
-  assert.deepEqual(candidateImage({ ...base, source: { kind: 'CAPTURE', image_url: supplier } }), { source: '1688', url: supplier });
+  assert.deepEqual(candidateImage({ ...base, source: { kind: 'CAPTURE', image_url: supplier } }), { source: '1688', url: supplier, fallbackAmazon: amazon });
+  assert.equal(candidateImage({ ...base, asin: 'B000000002', source: { kind: 'CAPTURE', image_url: supplier } }).fallbackAmazon, null);
   assert.deepEqual(candidateImage({ ...base, source: { kind: 'OFFER_URL', image_url: supplier } }), { source: 'amazon', url: amazon });
 });

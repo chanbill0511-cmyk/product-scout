@@ -1,0 +1,102 @@
+"""Persist a research estimate with its opportunity and package assumptions."""
+
+from datetime import datetime, timedelta, timezone
+
+from pydantic import Field, model_validator
+from typing import Literal, Optional
+
+from app.schemas.opportunity import RequestIdentity
+from app.schemas.profit import ProfitCalcRequest
+from app.services.fee_version_service import fee_version_store
+from app.services.opportunity_concept_analysis import build_concept_benchmark, comparable_concept_asins
+from app.services.profit_scenarios import calculate_scenarios
+
+
+class ProfitScreenWrite(RequestIdentity):
+    concept_version_id: Optional[str] = None
+    selling_price: float = Field(gt=0, le=100000)
+    purchase: float = Field(ge=0, le=100000)
+    shipping: float = Field(ge=0, le=100000)
+    weight_lb: float = Field(gt=0, le=1000)
+    size_tier: Literal["standard_small", "standard_large", "oversize"]
+    package: str = Field(min_length=1, max_length=200)
+    units: int = Field(ge=1, le=100000)
+    advertising_rate: float = Field(ge=0, le=1)
+    fba_estimate: Optional[float] = Field(default=None, ge=0, le=100000)
+    fba_reference: Optional[str] = Field(default=None, max_length=300)
+
+    @model_validator(mode="after")
+    def require_basis(self):
+        if self.fba_estimate is not None and not self.fba_reference:
+            raise ValueError("填写包装配送费估算时须提供依据")
+        return self
+
+
+def screen_context(value, version_id):
+    from app.services.market_opportunity_service import opportunity_research_scope
+    scope = opportunity_research_scope(value)
+    version = next((row for concept in value["concepts"] if concept["current_version_id"] == version_id
+                    for row in concept["versions"] if row["version_id"] == version_id and row["scope"] == scope), None)
+    if version_id and version is None:
+        return None, None
+    quotes = sorted(quote["quote_id"] for match in value["sourcing_matches"]
+                    if match.get("scope") == scope and match.get("concept_version_id") == version_id
+                    and match.get("match_status") == "confirmed" for quote in match["quotes"] if quote.get("match_confirmed"))
+    return {"scope": scope, "fulfillment": value["fulfillment"], "version_id": version_id,
+            "target": version.get("target_price_usd") if version else [value.get("target_price_min"), value.get("target_price_max")],
+            "quotes": quotes}, version
+
+
+def active_profit_screen(value, version_id=None, *, latest=False):
+    screens = value.get("profit_screens") or {}
+    record = max(screens.values(), key=lambda row: row["at"], default=None) if latest else screens.get(version_id or "draft")
+    if not record:
+        return None
+    context, _ = screen_context(value, record["context"]["version_id"])
+    fresh = datetime.now(timezone.utc) - datetime.fromisoformat(record["at"]) <= timedelta(days=30)
+    return {**record, "stale": not fresh or context != record["context"]}
+
+
+def calculate_profit_screen(value, data, context, version):
+    from app.services.market_opportunity_service import OpportunityError
+    if context["fulfillment"] == "FBM":
+        raise OpportunityError("FBA_SCREEN_ONLY", "此试算按 FBA 计算，请先确认履约方式。")
+    request = ProfitCalcRequest(category=value["category"], selling_price=data["selling_price"],
+        product_cost=data["purchase"], shipping_cost=data["shipping"], weight_lb=data["weight_lb"],
+        size_tier=data["size_tier"], moq=data["units"], order_units=data["units"],
+        monthly_units=data["units"], ad_spend_ratio=data["advertising_rate"])
+    comparable = None
+    if version:
+        scoped = {**value, "research_scope": context["scope"]}
+        asins = sorted(comparable_concept_asins(scoped, version, context["scope"]))
+        comparable = build_concept_benchmark(scoped, version, reference={"asin": asins[0]} if asins else None)
+        comparable["prices"] = [row for row in comparable["prices"] if row["state"] == "observed"]
+    try:
+        research_fee = {"amount": data["fba_estimate"], "reference": data["fba_reference"]} if data.get("fba_estimate") is not None else None
+        result = calculate_scenarios(request, fee_version_store, research_fba=research_fee)
+    except ValueError as exc:
+        raise OpportunityError("PROFIT_SCREEN_UNAVAILABLE", str(exc)) from exc
+    return {"at": result["calculated_at"], "context": context, "package": data["package"],
+            "result": result, "benchmark": comparable, "fba_estimate": research_fee}
+
+
+def profit_screen_summary(record):
+    if not record:
+        return None
+    result = record["result"]
+    return {"stale": record.get("stale", False), "at": record["at"],
+            "base": result["scenarios"]["base"]["net_profit_per_unit"],
+            "pessimistic": result["scenarios"]["pessimistic"]["net_profit_per_unit"]}
+
+
+def inherited_cost(record, scope):
+    if not record or record["stale"]:
+        return None
+    result = record["result"]
+    return {key: result[key] for key in ("scenarios", "stress_test", "first_order", "inputs_snapshot",
+            "calculation_version", "calculated_at")} | {
+        "scope": scope, "fee_version_meta": result["fee_version"],
+        "profit_margin_pct": result["scenarios"]["base"]["profit_margin_pct"],
+        "data_policy": {**result["data_policy"], "mode": "scenario", "is_scoring_eligible": False},
+        "opportunity_screen_at": record["at"],
+    }

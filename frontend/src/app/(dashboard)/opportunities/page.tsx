@@ -6,7 +6,9 @@ import { apiRequest, ApiError } from "@/lib/api";
 import { opportunityNextHref } from "@/lib/journeyNavigation";
 import ProductImage from "@/components/product/ProductImage";
 import type { ProductImageSource } from "@/lib/productImageUrl";
+import OpportunityDiscovery, { opportunityError } from "@/components/candidate/OpportunityDiscovery";
 import { MoveToTrashButton } from "@/components/product/SelectionTrash";
+import { ScreenLine, type ScreenSummary } from "@/components/candidate/OpportunityProfitScreen";
 
 type Opportunity = {
   opportunity_id: string;
@@ -16,6 +18,7 @@ type Opportunity = {
   presentation?: { name_zh?: string | null; lookup_asin?: string | null; image?: { url: string; source: ProductImageSource } | null };
   summary?: { reference_count?: number; concept_count?: number };
   readiness?: { next_action?: string };
+  profit_screen_summary?: ScreenSummary;
 };
 
 export default function Opportunities() {
@@ -24,6 +27,11 @@ export default function Opportunities() {
     [nameZh, setNameZh] = useState(""),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
+  const [panel, setPanel] = useState<"discover" | "saved">("discover");
+  const [covers, setCovers] = useState<string[]>([]);
+  const [coverBusy, setCoverBusy] = useState(false);
+  const [coverResults, setCoverResults] = useState<Record<string, string>>({});
+  const [coverNotice, setCoverNotice] = useState("");
   const [view, setView] = useState("active");
   const visibleItems = (items || []).filter((item) => view === "all" || (view === "archived" ? item.status === "archived" : item.status !== "archived"));
   const router = useRouter();
@@ -38,6 +46,7 @@ export default function Opportunities() {
       if (value) out.set(key, value);
     }
     setSourceQuery(out.toString());
+    if (out.size || q.get("view") === "saved") setPanel("saved");
   }, []);
   useEffect(() => {
     apiRequest<{ opportunities: Opportunity[] }>("/api/v1/opportunities")
@@ -83,13 +92,43 @@ export default function Opportunities() {
       setBusy(false);
     }
   };
+  async function fillCovers() {
+    const targets = visibleItems.filter(row => covers.includes(row.opportunity_id) && !row.presentation?.image && row.presentation?.lookup_asin);
+    if (!targets.length || coverBusy) return;
+    setCoverBusy(true);
+    setError("");
+    setCoverNotice("");
+    try {
+      const { results } = await apiRequest<{results: Record<string, {status: string; opportunity?: Opportunity}>}>("/api/v1/opportunities/covers/backfill", {
+        method: "POST", body: JSON.stringify({ opportunities: targets.map(({opportunity_id, revision}) => ({opportunity_id, revision})) }),
+      });
+      setItems(current => current?.map(item => results[item.opportunity_id]?.opportunity ?? item) ?? []);
+      setCoverResults(previous => ({ ...previous, ...Object.fromEntries(Object.entries(results).map(([id, result]) => [id, result.status])) }));
+      setCovers(previous => previous.filter(id => !results[id]));
+      const statuses = Object.values(results);
+      setCoverNotice(`已补图 ${statuses.filter(result => result.status === "filled").length} 条，目录无图 ${statuses.filter(result => result.status === "no_image").length} 条，资料变化或已跳过 ${statuses.filter(result => ["changed", "skipped"].includes(result.status)).length} 条。`);
+      if (statuses.some(result => result.status === "changed")) {
+        const { opportunities } = await apiRequest<{opportunities: Opportunity[]}>("/api/v1/opportunities");
+        setItems(opportunities);
+      }
+    } catch (error) {
+      setError(opportunityError(error, "这批图片补查未完成，可在相同选择下重试。"));
+    } finally { setCoverBusy(false); }
+  }
+
   return (
     <main className="app-page mx-auto max-w-[1440px]">
       <h1 className="text-3xl font-semibold tracking-tight">市场机会</h1>
       <p className="mt-2 text-sm text-slate-500">
         从美国站需求开始，逐步核对商品、方案和供货。
       </p>
-      <form onSubmit={create} className="mt-8 flex flex-wrap gap-3">
+      <nav className="work-tabs mt-3" aria-label="市场机会工作区">
+        <button type="button" className="work-tab" aria-current={panel === "discover" ? "page" : undefined} onClick={() => setPanel("discover")}>发现商品</button>
+        <button type="button" className="work-tab" aria-current={panel === "saved" ? "page" : undefined} onClick={() => setPanel("saved")}>我的机会</button>
+      </nav>
+      <div hidden={panel !== "discover"}><OpportunityDiscovery /></div>
+      <div hidden={panel !== "saved"}>
+      <form onSubmit={create} className="mt-5 flex flex-wrap gap-3">
         <label className="min-w-64 flex-1">
           <span className="sr-only">市场关键词</span>
           <input
@@ -116,8 +155,15 @@ export default function Opportunities() {
       <section className="mt-10">
         <div className="flex items-center justify-between gap-3">
           <h2 className="text-lg font-semibold">{view === "archived" ? "已归档机会" : "最近机会"}</h2>
-          <label className="text-sm"><span className="sr-only">机会状态</span><select className="rounded-lg border border-slate-200 bg-white px-3 py-2" value={view} onChange={(event) => setView(event.target.value)}><option value="active">进行中与观察</option><option value="archived">已归档</option><option value="all">全部</option></select></label>
+          <label className="text-sm"><span className="sr-only">机会状态</span><select className="rounded-lg border border-slate-200 bg-white px-3 py-2" value={view} onChange={(event) => { setView(event.target.value); setCovers([]); }}><option value="active">进行中与观察</option><option value="archived">已归档</option><option value="all">全部</option></select></label>
         </div>
+        {visibleItems.some(item => !item.presentation?.image && item.presentation?.lookup_asin) && <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
+          <button type="button" className="btn-light" disabled={coverBusy}
+            onClick={() => setCovers(visibleItems.filter(item => !item.presentation?.image && item.presentation?.lookup_asin).slice(0, 20).map(item => item.opportunity_id))}>选择本页缺图</button>
+          <button type="button" className="btn-dark" disabled={coverBusy || !covers.some(id => visibleItems.some(item => item.opportunity_id === id))}
+            onClick={fillCovers}>{coverBusy ? "查询原图中…" : "批量补查图片"}</button>
+          {coverNotice && <span role="status" className="text-slate-600">{coverNotice}</span>}
+        </div>}
         {items === null ? (
           <p className="mt-5 text-sm text-slate-500">加载中…</p>
         ) : visibleItems.length === 0 ? (
@@ -130,6 +176,9 @@ export default function Opportunities() {
               const title = o.presentation?.name_zh || o.keyword;
               const cover = o.presentation?.image;
               return <div key={o.opportunity_id} className="flex flex-wrap items-center justify-between gap-2 py-3">
+                {!cover && o.presentation?.lookup_asin && <input type="checkbox" aria-label={`选择补图 ${title}`} checked={covers.includes(o.opportunity_id)}
+                  disabled={coverBusy || covers.length >= 20 && !covers.includes(o.opportunity_id)}
+                  onChange={(event) => setCovers(current => event.target.checked ? [...current, o.opportunity_id] : current.filter(id => id !== o.opportunity_id))} />}
                 <Link href={opportunityNextHref(o, sourceQuery)} className="flex min-w-0 flex-1 items-center gap-3 hover:text-primary-700">
                   <ProductImage source={cover?.source || "amazon"} url={cover?.url} title={title} className="h-16 w-16" />
                   <span className="min-w-0">
@@ -140,8 +189,11 @@ export default function Opportunities() {
                     </span>
                     <span className="mt-1 block text-xs text-slate-600">
                       {cover && `${cover.source === "amazon" ? "Amazon 参考图" : "1688 货源图"} · `}
+                      {coverResults[o.opportunity_id] === "no_image" ? "目录未返回原图 · " : ""}
+                      {coverResults[o.opportunity_id] === "changed" ? "资料已更新，请重新选择 · " : ""}
                       {o.readiness?.next_action || "继续研究"} →
                     </span>
+                    <span className="mt-1 block text-xs"><ScreenLine summary={o.profit_screen_summary} /></span>
                   </span>
                 </Link>
                 <div className="flex flex-wrap items-center gap-2">
@@ -155,6 +207,7 @@ export default function Opportunities() {
           </div>
         )}
       </section>
+      </div>
     </main>
   );
 }

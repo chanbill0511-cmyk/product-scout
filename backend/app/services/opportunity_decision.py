@@ -45,7 +45,7 @@ def _lowest_offer_prices(body):
     return prices
 
 
-def _price_observations(results, scope, direct_asins, now):
+def _price_observations(results, scope, direct_asins, now, history=None):
     observations = {}
     attempts = {}
     for research in results:
@@ -77,11 +77,9 @@ def _price_observations(results, scope, direct_asins, now):
                         or (response.get("status") or {}).get("statusCode") != 200):
                     continue
                 successful_asins.add(asin)
-                if asin in observations and observed_at <= observations[asin][0]:
-                    continue
                 prices = _lowest_offer_prices(body)
                 state = "no_price" if not prices else "observed" if expires_at and now < expires_at else "historical"
-                observations[asin] = (observed_at, {
+                point = {
                     "state": state,
                     "price_min_usd": min(prices) if prices else None,
                     "price_max_usd": max(prices) if prices else None,
@@ -90,14 +88,23 @@ def _price_observations(results, scope, direct_asins, now):
                     "expires_at": success.get("expires_at"),
                     "snapshot_id": research.get("snapshot_id"),
                     "source_evidence_id": success.get("source_evidence_id"),
-                })
+                }
+                if history is not None:
+                    history.setdefault(asin, {})[("observation", observed_at)] = point
+                if asin not in observations or observed_at > observations[asin][0]:
+                    observations[asin] = (observed_at, point)
         if attempted_at and attempted_at <= now:
             for asin in requested:
+                if history is not None and asin not in successful_asins:
+                    history.setdefault(asin, {})[("attempt", attempted_at)] = {
+                        "state": "unavailable", "observed_at": attempted_at.isoformat(), "snapshot_id": research.get("snapshot_id"),
+                    }
                 if asin not in attempts or attempted_at > attempts[asin][0]:
                     attempts[asin] = (attempted_at, asin in successful_asins)
     result = {}
     for asin in direct_asins:
-        observed_at, price = observations.get(asin, (None, {"state": "unqueried"}))
+        observed_at, point = observations.get(asin, (None, {"state": "unqueried"}))
+        price = dict(point)
         attempt = attempts.get(asin)
         if attempt and not attempt[1] and (observed_at is None or attempt[0] >= observed_at):
             price["refresh_failed"] = True
@@ -111,7 +118,8 @@ def build_opportunity_decision(opportunity, *, now=None):
     now = now or datetime.now(timezone.utc)
     scope = opportunity["research_scope"]
     direct = [item for item in opportunity["references"] if item.get("scope") == scope and item.get("role") == "direct"]
-    prices = _price_observations(opportunity["research_results"], scope, {item["asin"] for item in direct}, now)
+    history = {}
+    prices = _price_observations(opportunity["research_results"], scope, {item["asin"] for item in direct}, now, history=history)
     rows = []
     for item in direct:
         family = None
@@ -122,7 +130,9 @@ def build_opportunity_decision(opportunity, *, now=None):
             elif not parents and item.get("variation_role") == "parent":
                 family = item["asin"]
         rows.append({"asin": item["asin"], "title": item.get("title"), "brand": item.get("brand"),
-                     "family_asin": family, "price": prices[item["asin"]]})
+                     "family_asin": family, "price": prices[item["asin"]],
+                     "price_history": [point for _, point in sorted(history.get(item["asin"], {}).items(),
+                                                                  key=lambda pair: pair[0][1], reverse=True)[:12]]})
 
     demand = {"state": "unknown"}
     # List order is the confirmed import/entry order. A newer zero or stale record

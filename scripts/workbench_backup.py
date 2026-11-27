@@ -265,7 +265,9 @@ def validate_amazon_job_ledger(payloads):
     if set(jobs) != referenced:
         raise BackupError("官方任务缺少请求索引")
     for (namespace, _), attempt in payloads.items():
-        if namespace == "integration_attempts" and attempt.get("job_id") and attempt["job_id"] not in jobs and ("opportunity_research_jobs",attempt["job_id"]) not in payloads:
+        if namespace == "integration_attempts" and attempt.get("job_id") and attempt["job_id"] not in jobs and not any(
+            (queue, attempt["job_id"]) in payloads for queue in ("opportunity_research_jobs", "opportunity_discovery_jobs")
+        ):
             raise BackupError("官方HTTP账本引用不存在的任务")
 
 

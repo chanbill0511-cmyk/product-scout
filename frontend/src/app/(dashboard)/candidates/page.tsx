@@ -9,6 +9,7 @@ import { candidateWorkspaceHref } from "@/lib/journeyNavigation";
 import ProductImage from "@/components/product/ProductImage";
 import { candidateImage, type CandidateImageContext } from "@/lib/productImageUrl";
 import SourceCandidate from "@/components/candidate/SourceCandidate";
+import { ScreenLine, type ScreenSummary } from "@/components/candidate/OpportunityProfitScreen";
 
 type Candidate = CandidateImageContext & {
   project_id: string;
@@ -19,6 +20,7 @@ type Candidate = CandidateImageContext & {
   target_market: string;
   seller_account_alias: string;
   status: string;
+  profit_screen_summary?: ScreenSummary & { estimate: boolean };
   workflow_stage?: string; user_decision?: {decision:string} | null; system_assessment?: Candidate["assessment"] & {decision:string; evidence_gate?: Candidate["assessment"]["amazon_official_gate"]};
   updated_at: string;
   assessment: {
@@ -175,8 +177,8 @@ export default function CandidatesPage() {
           })}
         </ul>
       </section>
-      {records.length > 0 && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4"><p className="text-sm text-slate-600">勾选 2–5 个候选比较规格、利润与现金。已选 {selected.length} 个。</p>{selected.length >= 2 ? <Link className="btn-dark" href={`/compare?${new URLSearchParams({project_ids:selected.join(",")}).toString()}`}>比较所选候选</Link> : <button type="button" className="btn-dark" disabled>比较所选候选</button>}</div>}
       </details>
+      {records.length > 0 && <div className="sticky top-16 z-10 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4"><p role="status" className="text-sm text-slate-600">已选 {selected.length} 个候选 · 选择 2–5 个进行比较</p>{selected.length >= 2 ? <Link className="btn-dark" href={`/compare?${new URLSearchParams({project_ids:selected.join(",")}).toString()}`}>比较所选候选</Link> : <button type="button" className="btn-light" disabled>比较所选候选</button>}</div>}
       {loading ? (
         <div className="py-16 flex justify-center"><Loader2 className="animate-spin text-primary" /></div>
       ) : records.length === 0 ? (
@@ -200,6 +202,7 @@ export default function CandidatesPage() {
                 </span>
               </div>
               <p className="mt-3 text-xs text-slate-500">执行：{STAGE_LABELS[project.workflow_stage || ""] || "未知"} · 人工决定：{USER_DECISIONS[project.user_decision?.decision || ""] || "未记录"}</p>
+              <p className="mt-2 text-xs"><ScreenLine summary={project.profit_screen_summary} estimate={project.profit_screen_summary?.estimate} /></p>
               <div className="mt-5">
                 <div className="flex justify-between text-xs text-slate-500 mb-1.5">
                   <span>证据完整度</span>

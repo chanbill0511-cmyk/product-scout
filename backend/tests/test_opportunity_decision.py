@@ -150,3 +150,16 @@ def test_demand_current_and_stale_dates_are_classified(captured_at, expected_sta
 
     assert result["demand"]["state"] == expected_state
     assert result["next_step"] == expected_step
+
+
+def test_observation_history_keeps_missing_points_and_deduplicates_cached_observations():
+    old = _pricing(observed_at=NOW - timedelta(days=2), prices=(20,), snapshot_id="original")
+    cache = {**old, "snapshot_id": "cache-read"}
+    failed = _pricing(attempt_at=NOW - timedelta(days=1), attempt_success=False, snapshot_id="no-response")
+    latest = _pricing(prices=(18,), expires_at=NOW + timedelta(minutes=15), snapshot_id="new")
+    foreign = _pricing(scope="unrelated", prices=(1,), snapshot_id="different-scope")
+    [row] = build_opportunity_decision(_opportunity(references=[_reference()],
+        research_results=[old, cache, failed, latest, foreign]), now=NOW)["competitors"]
+    assert [point.get("price_min_usd") for point in row["price_history"]] == [18, None, 20]
+    assert row["price_history"][1]["state"] == "unavailable"
+    assert row["price"]["snapshot_id"] == "new"

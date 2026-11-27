@@ -35,14 +35,11 @@ type ArchivedCatalog = { asin?: string; marketplace?: string; catalog?: { payloa
   asin?: string; images?: { marketplaceId?: string; images?: CatalogImage[] }[];
 } } };
 
-export function candidateImage(candidate: CandidateImageContext): { source: ProductImageSource; url: unknown } {
-  if (candidate.source?.kind === "CAPTURE" && productImageUrl(candidate.source.image_url, "1688")) {
-    return { source: "1688", url: candidate.source.image_url };
-  }
+function candidateAmazonImage(candidate: CandidateImageContext) {
   const reference = candidate.opportunity_origin?.primary_reference_snapshot;
   if (reference?.asin && reference.asin === candidate.asin && reference.marketplace === candidate.target_market
       && reference.source_type === "OBSERVED" && productImageUrl(reference.main_image_url, "amazon")) {
-    return { source: "amazon", url: reference.main_image_url };
+    return reference.main_image_url;
   }
   if (candidate.asin && candidate.target_market === "US") {
     const snapshots = candidate.amazon_official?.api_snapshots || [];
@@ -54,9 +51,17 @@ export function candidateImage(candidate: CandidateImageContext): { source: Prod
         if ((group?.marketplaceId && group.marketplaceId !== "ATVPDKIKX0DER") || !Array.isArray(group.images)) continue;
         const valid = group.images.filter((image) => productImageUrl(image?.link, "amazon"));
         const main = valid.find((image) => image.variant === "MAIN") || valid[0];
-        if (main) return { source: "amazon", url: main.link };
+        if (main) return main.link;
       }
     }
   }
-  return { source: "amazon", url: candidate.presentation_image?.url || null };
+  return candidate.presentation_image?.url || null;
+}
+
+export function candidateImage(candidate: CandidateImageContext): { source: ProductImageSource; url: unknown; fallbackAmazon?: unknown } {
+  const amazon = candidateAmazonImage(candidate);
+  if (candidate.source?.kind === "CAPTURE" && productImageUrl(candidate.source.image_url, "1688")) {
+    return { source: "1688", url: candidate.source.image_url, fallbackAmazon: amazon };
+  }
+  return { source: "amazon", url: amazon };
 }

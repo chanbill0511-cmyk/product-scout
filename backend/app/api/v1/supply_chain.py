@@ -812,11 +812,16 @@ async def scraper_status():
     browser_ready = False
     profile_enrichment = None
     detail_enrichment = None
+    site_session = {"state": "unknown"}
     if available:
         health = await scraper_1688.get_health()
         browser_ready = health.get("browser_ready", False) if health else False
         profile_enrichment = await scraper_1688.get_store_profile_status()
         detail_enrichment = await scraper_1688.get_product_detail_status()
+        try:
+            site_session = await scraper_1688.runtime_request("GET", "/runtime/site-session")
+        except (httpx.HTTPError, ValueError, AttributeError):
+            pass
     return APIResponse(
         data={
             "connected": available,
@@ -825,6 +830,7 @@ async def scraper_status():
             "mode": "live" if (available and browser_ready) else ("cdp" if available else "unavailable"),
             "profile_enrichment": profile_enrichment,
             "detail_enrichment": detail_enrichment,
+            "site_session": site_session,
         },
         source="real",
     )

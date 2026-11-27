@@ -71,3 +71,16 @@ export function journeyToolHref(path:string, context:{opportunityId?:string;keyw
   const returnTo=safeJourneyReturnPath(context.returnTo);if(returnTo)query.set("return_to",returnTo);
   return `${path}?${query}`;
 }
+
+export function opportunitySupplierHref(opportunityId: string, asin: string, version = "") {
+  return `/supply-chain?${new URLSearchParams({ tab: "supplier1688", opportunity_id: opportunityId, reference_asin: asin, version_id: version })}`;
+}
+
+export function sourcingReturnHref(opportunityId: string, version: string, capture?: { taskId: string; offerId: string }) {
+  const query = new URLSearchParams({ anchor: "opportunity-sourcing" });
+  if (capture) {
+    query.set("capture_task_id", capture.taskId);
+    query.set("offer_id", capture.offerId);
+  }
+  return opportunityLocationHref(opportunityId, { workspace: "sourcing", version, match: "", quote: "", primary: "" }, query.toString());
+}

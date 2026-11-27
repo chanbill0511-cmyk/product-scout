@@ -18,7 +18,7 @@ export type Decision = {
     captured_at?: string;
     source_reference?: string;
   };
-  competitors: { asin: string; title?: string; brand?: string; family_asin?: string; price: Price }[];
+  competitors: { asin: string; title?: string; brand?: string; family_asin?: string; price: Price; price_history?: Price[] }[];
   fresh_price_count: number;
   known_family_count: number;
 };

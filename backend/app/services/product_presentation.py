@@ -53,8 +53,9 @@ def _archived_images(records):
     for record in reversed(records):
         if record.get("operation") not in {"catalog_search", "reference_enrichment"}:
             continue
+        limited = record.get("reference_asins")
         for reference in record.get("references") or []:
-            if reference.get("source_type") == "OBSERVED":
+            if reference.get("source_type") == "OBSERVED" and (limited is None or reference.get("asin") in limited):
                 url = image_url(reference.get("main_image_url"), "amazon")
                 if url:
                     yield reference.get("asin"), url, record["snapshot_id"]
@@ -71,7 +72,7 @@ def _archived_images(records):
             else:
                 continue
             for item in items:
-                if isinstance(item, dict) and (url := catalog_product_image(item)):
+                if isinstance(item, dict) and (limited is None or item.get("asin") in limited) and (url := catalog_product_image(item)):
                     yield item.get("asin"), url, record["snapshot_id"]
 
 

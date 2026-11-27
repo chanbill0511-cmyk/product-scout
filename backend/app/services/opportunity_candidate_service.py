@@ -383,6 +383,12 @@ class OpportunityCandidateStore:
             origin = self._origin(opportunity_id, document.revision, opportunity, version, match, quote, reference, project, now)
             project["opportunity_origin"] = origin
             project["opportunity_research_refs"] = _research_refs(opportunity, reference)
+            from app.services.opportunity_profit_screen import active_profit_screen, inherited_cost
+            trial = active_profit_screen(opportunity, version["version_id"])
+            if trial and (not quote or quote["quote_id"] in trial["context"]["quotes"]):
+                cost = inherited_cost(trial, project_evidence_scope(project))
+                if cost:
+                    project["sections"]["cost"] = cost
             if quote:
                 transferred = {**deepcopy(quote), "role": "PRIMARY",
                     "match_confirmed": bool(quote["match_confirmed"] and match["match_status"] == "confirmed"),

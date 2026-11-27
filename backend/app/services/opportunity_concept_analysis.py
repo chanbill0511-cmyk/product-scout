@@ -126,16 +126,20 @@ def _fee_reference(results, scope, asin, target_price, fulfillment, now):
     return latest[1] if latest else None
 
 
+def comparable_concept_asins(opportunity, version, scope):
+    confirmed = set(version.get("comparable_reference_ids") or [])
+    frozen = {item["reference_id"]: item for item in version.get("reference_snapshots") or []}
+    return {item["asin"] for item in opportunity["references"] if item["reference_id"] in confirmed
+                  and item.get("role") == "direct" and item.get("scope") == scope
+                  and frozen.get(item["reference_id"], {}).get("asin") == item["asin"]}
+
+
 def build_concept_benchmark(opportunity, version, *, reference=None, now=None):
     now = now or datetime.now(timezone.utc)
     scope = opportunity["research_scope"]
     if version.get("scope") != scope:
         return None
-    confirmed = set(version.get("comparable_reference_ids") or [])
-    frozen = {item["reference_id"]: item for item in version.get("reference_snapshots") or []}
-    comparable = {item["asin"] for item in opportunity["references"] if item["reference_id"] in confirmed
-                  and item.get("role") == "direct" and item.get("scope") == scope
-                  and frozen.get(item["reference_id"], {}).get("asin") == item["asin"]}
+    comparable = comparable_concept_asins(opportunity, version, scope)
     observations = _price_observations(opportunity["research_results"], scope, comparable, now)
     fee_asin = (reference or {}).get("asin")
     return {"version_id": version["version_id"], "target_price_usd": version.get("target_price_usd"),

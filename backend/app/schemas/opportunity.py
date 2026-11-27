@@ -13,7 +13,37 @@ class RequestIdentity(OpportunityModel):
     request_id: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9:_-]+$")
 
 
+ASIN = Annotated[str, Field(pattern=r"^[A-Za-z0-9]{10}$")]
+
+
+class CatalogSelection(OpportunityModel):
+    kind: Literal["catalog"]
+    result_id: str = Field(pattern=r"^[a-f0-9-]{36}$")
+    asins: list[ASIN] = Field(min_length=1, max_length=20)
+
+
+class ReportSelection(OpportunityModel):
+    kind: Literal["report"]
+    import_id: str = Field(min_length=1, max_length=200)
+    metric_id: str = Field(min_length=1, max_length=200)
+
+
+class DiscoverCatalog(OpportunityModel):
+    keyword: str = Field(min_length=1, max_length=200)
+    asins: list[ASIN] = Field(default_factory=list, max_length=20)
+
+
+class CoverTarget(OpportunityModel):
+    opportunity_id: str = Field(min_length=1, max_length=100)
+    revision: int = Field(ge=1, strict=True)
+
+
+class CoverBatch(OpportunityModel):
+    opportunities: list[CoverTarget] = Field(min_length=1, max_length=20)
+
+
 class OpportunityCreate(RequestIdentity):
+    selection: Optional[Union[CatalogSelection, ReportSelection]] = Field(default=None, discriminator='kind')
     name_zh: Optional[str] = Field(default=None, max_length=200)
     marketplace: Literal["US"] = "US"
     keyword: str = Field(min_length=1, max_length=200)

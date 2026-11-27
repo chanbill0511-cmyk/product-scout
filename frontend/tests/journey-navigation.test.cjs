@@ -15,7 +15,7 @@ function load(name) {
   }, module, module.exports);
   return module.exports;
 }
-const { resolveOpportunityLocation, opportunityLocationHref, opportunityNextHref, safeJourneyReturnPath, journeyToolHref } = load('journeyNavigation');
+const { resolveOpportunityLocation, opportunityLocationHref, opportunityNextHref, safeJourneyReturnPath, journeyToolHref, opportunitySupplierHref, sourcingReturnHref } = load('journeyNavigation');
 const copy = value => JSON.parse(JSON.stringify(value));
 const scope = { opportunity_id: 'op-a', marketplace: 'US', keyword: 'fixture bags', category: 'general', scope_version: 1 };
 const opportunity = {
@@ -140,4 +140,21 @@ test('return links allow only local product workspaces', () => {
     assert.equal(safeJourneyReturnPath(value), null);
   const rejected = new URL(journeyToolHref('/keyword-research', { returnTo: 'https://example.invalid' }), 'https://productscout.invalid');
   assert.equal(rejected.searchParams.has('return_to'), false);
+});
+
+test('1688 lookup carries the reference and returns the chosen capture to the same current concept', () => {
+  const origin = 'https://productscout.invalid';
+  const lookup = new URL(opportunitySupplierHref('op-a', 'B000000001', 'version-a2'), origin);
+  assert.equal(lookup.pathname, '/supply-chain');
+  assert.equal(lookup.searchParams.get('tab'), 'supplier1688');
+  assert.equal(lookup.searchParams.get('opportunity_id'), 'op-a');
+  assert.equal(lookup.searchParams.get('reference_asin'), 'B000000001');
+  assert.equal(lookup.searchParams.get('version_id'), 'version-a2');
+  const result = new URL(sourcingReturnHref('op-a', 'version-a2', { taskId: 'capture-1', offerId: '12345' }), origin);
+  assert.equal(result.pathname, '/opportunities/op-a');
+  assert.equal(result.searchParams.get('capture_task_id'), 'capture-1');
+  assert.equal(result.searchParams.get('offer_id'), '12345');
+  const resolved = resolveOpportunityLocation(opportunity, result.searchParams);
+  assert.equal(resolved.location.workspace, 'sourcing');
+  assert.equal(resolved.location.version, 'version-a2');
 });

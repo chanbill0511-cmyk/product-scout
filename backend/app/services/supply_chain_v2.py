@@ -69,6 +69,7 @@ class SupplyChainServiceV2(BaseSupplyService):
                 "image_url": s.image_url,
                 "detail_images": s.detail_images,
                 "price_tiers": s.price_tiers,
+                "quote_evidence": s.quote_evidence,
                 "specs": s.specs,
                 "stock": s.stock,
                 "detail_enrichment": s.detail_enrichment,
@@ -149,6 +150,7 @@ class SupplyChainServiceV2(BaseSupplyService):
 
         quoted_suppliers = [
             item for item in suppliers if ((item.get("field_evidence") or {}).get("price_rmb") or {}).get("is_scoring_eligible")
+            and (not item.get("price_tiers") or (item.get("quote_evidence") or {}).get("status") == "reviewable")
         ]
         best_supplier, best_scoring, all_scored = select_best_supplier(quoted_suppliers) if data_quality_usable else (None, None, [])
         best_price = (best_supplier or {}).get("price_rmb")

@@ -13,6 +13,7 @@ from app.core.database import init_db
 from app.core.scheduler import start_amazon_feedback_monitor, stop_monitor
 from app.services.amazon_refresh_jobs import amazon_refresh_jobs
 from app.services.amazon_research_jobs import amazon_research_jobs
+from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
 from app.services.integration_runtime_service import external_calls_disabled
 from app.api.v1.router import router as v1_router
 
@@ -24,6 +25,7 @@ async def lifespan(app: FastAPI):
     # 启动时：自动创建数据库表
     await init_db()
     amazon_refresh_jobs.register_queue(amazon_research_jobs)
+    amazon_refresh_jobs.register_queue(opportunity_discovery_jobs)
     if not external_calls_disabled():
         await amazon_refresh_jobs.start()
     # 本地调度循环仅处理已明确启用且在范围内的项目。

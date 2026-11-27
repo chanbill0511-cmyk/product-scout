@@ -401,6 +401,17 @@ class SupplySearchLinkCreate(BaseModel):
 @router.get("")
 async def list_candidates():
     records = candidate_project_store.list_projects()
+    for project in records:
+        cost = (project.get("sections") or {}).get("cost") or {}
+        scenarios = cost.get("scenarios") or {}
+        base, pessimistic = (scenarios.get(key, {}).get("net_profit_per_unit") for key in ("base", "pessimistic"))
+        if base is not None and pessimistic is not None:
+            checks = project["system_assessment"]["evidence_gate"]["checks"]
+            project["profit_screen_summary"] = {
+                "base": base, "pessimistic": pessimistic,
+                "stale": checks.get("cost_freshness", {}).get("status") != "passed",
+                "estimate": checks.get("formal_cost", {}).get("status") != "passed",
+            }
     return APIResponse(
         data={"total": len(records), "summary": summarize_candidate_projects(records), "records": records},
         source="real",
@@ -535,11 +546,17 @@ async def get_candidate(project_id: str):
 @router.get("/{project_id}/changes")
 async def get_candidate_changes(project_id: str):
     from app.services.candidate_change_service import build_candidate_changes
+    from app.services.candidate_observations import collect_price_changes, supplier_quote_expiry
 
     project = candidate_project_store.get(project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="Candidate project not found")
-    return APIResponse(data=build_candidate_changes(project), source="real")
+    now = datetime.now(timezone.utc)
+    return APIResponse(data={
+        **build_candidate_changes(project),
+        "reference_price_changes": collect_price_changes(candidate_project_store, [project], now=now).get(project_id, []),
+        "supplier_quote_expiry": supplier_quote_expiry(project, now=now),
+    }, source="real")
 
 
 @router.post("/{project_id}/evidence-summaries")

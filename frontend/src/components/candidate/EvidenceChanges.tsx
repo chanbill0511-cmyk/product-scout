@@ -9,7 +9,8 @@ type Fact={fact_id:string;domain:string;field:string;label:string;value:number|s
 type Change={change_id:string;label:string;before:Fact|null;after:Fact|null;status:"observed_change"|"plan_change"|"research_change"|"not_comparable";delta:number|null;reason_messages:string[]};
 type Note={text:string;cited_fact_ids:string[]};
 type Brief={support?:Note[];concerns?:Note[];inquiry_draft?:Note[];questions?:string[]};
-type Changes={revision:number;before_snapshot_id:string|null;items:Change[];limitations:string[];decision_brief?:Brief;brief_facts?:Fact[]};
+type PriceChange={asin:string;opportunity_id:string;before:number;after:number;drop_pct:number;before_at:string;after_at:string;before_snapshot_id:string;after_snapshot_id:string;after_status:string};
+type Changes={reference_price_changes?:PriceChange[];supplier_quote_expiry?:{quoted_at:string;due_at:string;basis:string}|null;revision:number;before_snapshot_id:string|null;items:Change[];limitations:string[];decision_brief?:Brief;brief_facts?:Fact[]};
 type Digest={revision:number;scope:unknown;facts:Fact[];readiness_gaps:unknown[];limitations:string[];decision_brief?:Brief};
 type Summary=Brief & {summary_id:string;based_on_revision:number;assessment_id:string|null;scope:unknown;created_at:string;mode:"evidence"|"ai";digest:Digest;model:string|null;hypotheses:Note[];versions:{digest:string;prompt?:string}};
 type Detached={result_id:string;created_at:string;mode:"evidence"|"ai";model:string|null;based_on_revision:number};
@@ -42,6 +43,25 @@ export default function EvidenceChanges({projectId,revision,write,onProject,cand
   const save=async()=>{if(candidateConflict||busy)return;setBusy(true);setError("");setNotice("");const prior=request.current;const identity=prior || {id:crypto.randomUUID(),revision,mode,model};request.current=identity;try{const data=await write<{project:any;summary:Summary;reused:boolean}>("/evidence-summaries",{method:"POST",body:JSON.stringify({mode:identity.mode,request_id:identity.id,...(identity.mode === "ai" ? {model:identity.model} : {})})},identity.revision);onProject(data.project);setOpenId(data.summary.summary_id);setResultId(null);setUnbound(null);setNotice(data.reused ? "已读取同一次请求的结果，没有重复生成。" : "摘要已归档；内容固定关联生成时的资料版本。");request.current=null;await load();}catch(e){const id=(e as {resultId?:string})?.resultId;if(id){setResultId(id);try{const data=await apiRequest<{summary:Summary;attachment_status:string}>(`/api/v1/candidates/${projectId}/evidence-summary-results/${encodeURIComponent(id)}`);setUnbound(data.summary);}catch{setError("项目发生冲突，结果已保留但暂时读取失败；请用下方按钮重新读取，勿重新生成。");}}else setError(e instanceof Error ? e.message : "摘要生成失败，请检查运行设置。");}finally{setBusy(false);}};
   const readUnbound=async(id=resultId)=>{if(!id)return;setResultId(id);try{const d=await apiRequest<{summary:Summary}>(`/api/v1/candidates/${projectId}/evidence-summary-results/${encodeURIComponent(id)}`);setUnbound(d.summary);setError("");requestAnimationFrame(()=>document.getElementById("unbound-summary")?.scrollIntoView({behavior:"smooth",block:"start"}));}catch{setError("保留结果暂时不可读取，请稍后重试读取。");}};
   return <section id="evidence-changes" tabIndex={-1} className="rounded-2xl border border-slate-200 bg-white p-6"><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="mt-1 text-2xl font-semibold">变化与证据摘要</h2><p className="mt-2 text-sm text-slate-500">变化按原始依据和口径比较；计划、研究线索与实际观察分别呈现。</p></div><button type="button" className="btn-light" onClick={()=>void load()}>重新读取</button></div>
+    {changes?.revision === revision && (!!changes.reference_price_changes?.length || changes.supplier_quote_expiry) &&
+      <section className="mt-4 border-y border-slate-200 py-3" aria-label="报价与时效复核">
+        <h3 className="text-sm font-semibold">报价与时效复核</h3>
+        {changes.reference_price_changes?.map(item => <div key={item.asin} className="border-b border-slate-200 py-2 text-sm">
+          <p className="font-medium">Amazon {item.asin} · 报价下限下降 {item.drop_pct}%</p>
+          <div className="mt-1 flex flex-wrap gap-3 text-xs">
+            {([[item.before,item.before_at,item.before_snapshot_id,"原依据"],[item.after,item.after_at,item.after_snapshot_id,"最新归档"]] as const).map(([amount, at, id, label]) =>
+              <a key={id} className="text-primary-700 underline" href={refLink(projectId,{kind:"opportunity_research",id,label,opportunity_id:item.opportunity_id}) || undefined}>
+                {label} USD {amount.toFixed(2)} · {when(at)}
+              </a>)}
+          </div>
+          <p className="mt-1 text-xs text-slate-600">美国站新品 · 不含运费{item.after_status === "historical" && " · 最新归档已过有效期"}</p>
+        </div>)}
+        {changes.supplier_quote_expiry && <div className="py-2 text-sm">
+          <p>{changes.supplier_quote_expiry.basis} · 已到期</p>
+          <p className="text-xs text-slate-600">确认 {when(changes.supplier_quote_expiry.quoted_at)} · 到期 {when(changes.supplier_quote_expiry.due_at)}</p>
+          <a className="text-xs text-primary-700 underline" href={refLink(projectId,{kind:"supplier_quote",id:"",label:""}) || undefined}>核对供应商报价</a>
+        </div>}
+      </section>}
     {changes?.revision === revision && changes?.decision_brief && <DecisionBrief brief={changes.decision_brief} facts={changes.brief_facts || []} projectId={projectId}/>}
     {error && <div role="alert" className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-900"><p>{error}</p>{request.current && !resultId && <button type="button" className="mt-2 text-xs underline" disabled={candidateConflict} onClick={()=>{request.current=null;setError("");setNotice("可发起新请求；AI 新请求会消耗额度。");}}>放弃本次请求，准备新请求</button>}</div>}{notice && <p className="mt-3 text-sm text-emerald-700">{notice}</p>}
     <div className="mt-4 space-y-3">{changes && <p className="text-xs text-slate-500">变化依据版本 {changes.revision}{changes.revision !== revision ? ` · 当前候选已更新至 ${revision}，需核对最新变化` : ""}</p>}{!changes ? <p className="text-sm text-slate-400">正在读取变化…</p> : changes.items.length===0 ? <p className="text-sm text-slate-500">暂无可展示的变化；证据不足或尚无比较基线时可继续收集资料。</p> : changes.items.map(item=><div key={item.change_id} className="rounded-xl border border-slate-200 p-4"><div className="flex flex-wrap items-center justify-between gap-2"><p className="font-medium text-slate-900">{item.label}</p><span className="rounded-full bg-slate-100 px-2 py-1 text-xs text-slate-600">{statusLabel[item.status]}</span></div><div className="mt-3 grid gap-3 md:grid-cols-2"><div><p className="mb-1 text-xs text-slate-400">之前</p><FactDetails fact={item.before} projectId={projectId}/></div><div><p className="mb-1 text-xs text-slate-400">现在</p><FactDetails fact={item.after} projectId={projectId}/></div></div>{item.delta != null && <p className="mt-2 text-xs text-slate-600">差值：{item.after?.unit === "ratio" ? `${Number((item.delta*100).toFixed(3))} 个百分点` : item.after?.unit === "percent" ? `${item.delta} 个百分点` : item.delta}</p>}{item.reason_messages?.length>0 && <p className="mt-2 text-xs text-amber-800">{item.reason_messages.join("；")}</p>}</div>)}{changes?.limitations?.map((s,i)=><p key={i} className="text-xs text-slate-500">{s}</p>)}</div>

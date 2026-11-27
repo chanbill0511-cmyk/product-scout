@@ -885,6 +885,12 @@ class RiskEngine:
                 reasons.append(f"缺失 {len(compliance.missing_mandatory)} 项强制认证")
             if platform.is_blocked:
                 reasons.append("该品类投诉率过高，平台风险极高")
+            if supply_chain.is_blocked:
+                reasons.append(f"供货风险规则触发：记录供应商 {supply_chain.supplier_count} 家，"
+                               f"评分 {'待核对' if not supply_chain.supplier_rating else supply_chain.supplier_rating}，"
+                               f"类目关税参考 {supply_chain.tariff_rate:.0%}，实际报价及税率待核对")
+            if not reasons:
+                reasons.append(f"综合风险分 {risk_score:.0f} 超过阻断阈值")
             return f"阻断 — 不建议选品。原因：{'；'.join(reasons)}。"
 
         level_text = {"LOW": "低风险", "MEDIUM": "中等风险", "HIGH": "高风险"}

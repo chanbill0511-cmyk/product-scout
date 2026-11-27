@@ -37,13 +37,13 @@ class AmazonResearchJobs:
         return opportunity_research_scope(opportunity)
     def _get(self,job_id):
         with self.db.read() as tx:
-            row=tx.get(JOBS,job_id);return deepcopy(row.payload) if row else None
+            row=tx.get(self.namespace,job_id);return deepcopy(row.payload) if row else None
     def _patch(self,job_id,**changes):
         with self.db.write() as tx:
-            row=tx.get(JOBS,job_id)
+            row=tx.get(self.namespace,job_id)
             if row is None:raise ResearchJobError('RESEARCH_JOB_NOT_FOUND',404)
             value={**row.payload,**deepcopy(changes),'updated_at':now()}
-            tx.replace(JOBS,job_id,value,expected_revision=row.revision,updated_at=value['updated_at'])
+            tx.replace(self.namespace,job_id,value,expected_revision=row.revision,updated_at=value['updated_at'])
             return value
     @staticmethod
     def public(row):return {key:deepcopy(value) for key,value in row.items() if key not in {'credential_generation','result','account_scope','signature'}}
@@ -51,19 +51,22 @@ class AmazonResearchJobs:
         return self.public(self._owned_result(opportunity_id,job_id))
     def _owned_result(self,opportunity_id,job_id):
         with self.db.read() as tx:
-            row=tx.get(JOBS,job_id)
-            if not row or row.payload['opportunity_id']!=opportunity_id or not tx.get("market_opportunities",opportunity_id):
+            row=tx.get(self.namespace,job_id)
+            if not row or not self._owns(tx, row.payload, opportunity_id):
                 raise ResearchJobError('RESEARCH_JOB_NOT_FOUND',404)
             return row.payload
+    def _owns(self, tx, job, opportunity_id):
+        return job["opportunity_id"] == opportunity_id and tx.get("market_opportunities", opportunity_id) is not None
+
     def result(self,opportunity_id,job_id):
         return deepcopy(self._owned_result(opportunity_id,job_id).get('result'))
     def list(self,opportunity_id,limit=20):
         with self.db.read() as tx:
             if not tx.get("market_opportunities",opportunity_id):raise ResearchJobError('OPPORTUNITY_NOT_FOUND',404)
-            rows=[x.payload for x in tx.list(JOBS) if x.payload['opportunity_id']==opportunity_id]
+            rows=[x.payload for x in tx.list(self.namespace) if x.payload['opportunity_id']==opportunity_id]
         return [self.public(x) for x in sorted(rows,key=lambda x:(x['created_at'],x['job_id']),reverse=True)[:limit]]
     def peek_queued(self):
-        with self.db.read() as tx:rows=[x.payload for x in tx.list(JOBS) if x.payload['status']=='queued']
+        with self.db.read() as tx:rows=[x.payload for x in tx.list(self.namespace) if x.payload['status']=='queued']
         return deepcopy(min(rows,key=lambda x:(x['created_at'],x['job_id']))) if rows else None
     def submit(self,opportunity_id,expected_revision,operation,parameters,*,request_id,max_attempts=None):
         if operation not in OPERATIONS or not isinstance(request_id,str) or not 1<=len(request_id)<=100 or (max_attempts is not None and (type(max_attempts)is not int or not 1<=max_attempts<=50)):
@@ -128,14 +131,14 @@ class AmazonResearchJobs:
             previous=tx.get(REQUESTS,key)
             if previous:
                 if previous.payload['signature']!=signature:raise ResearchJobError('RESEARCH_REQUEST_CONFLICT')
-                return self.public(tx.get(JOBS,previous.payload['job_id']).payload)
+                return self.public(tx.get(self.namespace,previous.payload['job_id']).payload)
             if owner.revision!=expected_revision:raise RevisionConflict(expected_revision,owner.revision)
-            active=next((item.payload for item in tx.list(JOBS) if item.payload.get('status') in {'queued','running'} and item.payload.get('input_hash')==fingerprint),None)
+            active=next((item.payload for item in tx.list(self.namespace) if item.payload.get('status') in {'queued','running'} and item.payload.get('input_hash')==fingerprint),None)
             if active:
                 tx.insert(REQUESTS,key,dict(job_id=active['job_id'],opportunity_id=opportunity_id,request_id=request_id,expected_revision=expected_revision,operation=operation,submitted_parameters=submitted_parameters,submitted_max_attempts=submitted_max_attempts,signature=signature),created_at=stamp)
                 return {**self.public(active),'reused':True}
-            if sum(x.payload['status'] not in TERMINAL for x in tx.list(JOBS))>=20:raise ResearchJobError('RESEARCH_QUEUE_FULL',429)
-            tx.insert(JOBS,job_id,row,created_at=stamp);tx.insert(REQUESTS,key,dict(job_id=job_id,opportunity_id=opportunity_id,request_id=request_id,expected_revision=expected_revision,operation=operation,submitted_parameters=submitted_parameters,submitted_max_attempts=submitted_max_attempts,signature=signature),created_at=stamp)
+            if sum(x.payload['status'] not in TERMINAL for x in tx.list(self.namespace))>=20:raise ResearchJobError('RESEARCH_QUEUE_FULL',429)
+            tx.insert(self.namespace,job_id,row,created_at=stamp);tx.insert(REQUESTS,key,dict(job_id=job_id,opportunity_id=opportunity_id,request_id=request_id,expected_revision=expected_revision,operation=operation,submitted_parameters=submitted_parameters,submitted_max_attempts=submitted_max_attempts,signature=signature),created_at=stamp)
         if self._wake:self._wake.set()
         return self.public(row)
     def _guard(self,job):
@@ -145,10 +148,10 @@ class AmazonResearchJobs:
         if opportunity is None or self._scope(opportunity)!=job['scope']:raise ResearchJobError('RESEARCH_SCOPE_CHANGED')
     def _enter_binding(self,job_id,*,automatic):
         with self.db.write() as tx:
-            row=tx.get(JOBS,job_id)
+            row=tx.get(self.namespace,job_id)
             if automatic and row.payload.get('cancel_requested'):return False
             value={**row.payload,'phase':'binding','binding_status':'binding','updated_at':now()}
-            tx.replace(JOBS,job_id,value,expected_revision=row.revision,updated_at=value['updated_at'])
+            tx.replace(self.namespace,job_id,value,expected_revision=row.revision,updated_at=value['updated_at'])
             return True
     @staticmethod
     def _stop_record(record,code):
@@ -170,10 +173,10 @@ class AmazonResearchJobs:
         return deepcopy(job.get('result')) if job.get('phase')=='binding' else self._stop_record(job.get('result'),code)
     async def run_one(self,job_id):
         with self.db.write() as tx:
-            row=tx.get(JOBS,job_id)
+            row=tx.get(self.namespace,job_id)
             if not row or row.payload['status']!='queued':return None
             job={**row.payload,'status':'running','phase':'collecting','updated_at':now()}
-            tx.replace(JOBS,job_id,job,expected_revision=row.revision,updated_at=job['updated_at'])
+            tx.replace(self.namespace,job_id,job,expected_revision=row.revision,updated_at=job['updated_at'])
         budget=None
         async def checkpoint(record):
             current=self._get(job_id)
@@ -193,7 +196,7 @@ class AmazonResearchJobs:
             result=await asyncio.wait_for(self._active,timeout=job['deadline_seconds'])
             await checkpoint(result)
             self._patch(job_id,status='succeeded' if result['status']=='complete' else 'partial' if result['status']=='partial' else 'failed',phase='collected',finished_at=now(),attempts_used=budget.used if budget else 0)
-            if result.get('observed_at'):self.bind(job['opportunity_id'],job_id,job['expected_revision'],automatic=True)
+            if result.get('observed_at'):self.publish(job, result)
         except asyncio.CancelledError:
             requested=self._get(job_id).get('cancel_requested')
             self._patch(job_id,status='cancelled' if requested else 'interrupted',phase='finished',finished_at=now(),error_code='CANCELLED' if requested else 'PROCESS_INTERRUPTED',result=self._stopped_result(job_id,'CANCELLED' if requested else 'PROCESS_INTERRUPTED'),attempts_used=budget.used if budget else 0)
@@ -202,7 +205,11 @@ class AmazonResearchJobs:
             checkpointed=self._get(job_id).get('result') or {}
             self._patch(job_id,status='partial' if checkpointed.get('observed_at') else 'failed',phase='finished',finished_at=now(),error_code=getattr(exc,'code',None) or sp_api_error_code(exc),result=self._stopped_result(job_id,getattr(exc,'code',None) or sp_api_error_code(exc)),attempts_used=budget.used if budget else 0)
         finally:self._active=None;self._active_id=None
-        return self.get(job['opportunity_id'],job_id)
+        return self.public(self._get(job_id))
+
+    def publish(self, job, result):
+        self.bind(job['opportunity_id'], job['job_id'], job['expected_revision'], automatic=True)
+
     def bind(self,opportunity_id,job_id,expected_revision,*,automatic=False):
         self.get(opportunity_id,job_id);job=self._get(job_id)
         if job['status'] not in TERMINAL or not job.get('result') or not job['result'].get('observed_at'):raise ResearchJobError('RESEARCH_RESULT_NOT_READY')
@@ -225,22 +232,22 @@ class AmazonResearchJobs:
     async def cancel(self,opportunity_id,job_id):
         self.get(opportunity_id,job_id)
         with self.db.write() as tx:
-            row=tx.get(JOBS,job_id)
-            if not row or not tx.get("market_opportunities",opportunity_id):raise ResearchJobError('RESEARCH_JOB_NOT_FOUND',404)
+            row=tx.get(self.namespace,job_id)
+            if not row or not self._owns(tx, row.payload, opportunity_id):raise ResearchJobError('RESEARCH_JOB_NOT_FOUND',404)
             job=row.payload
             accepted=job['status'] not in TERMINAL and job.get('phase')!='binding'
             if accepted:
                 value={**job,'cancel_requested':True,'updated_at':now()}
                 if job['status']=='queued':value.update(status='cancelled',phase='finished',finished_at=now(),error_code='CANCELLED')
-                tx.replace(JOBS,job_id,value,expected_revision=row.revision,updated_at=value['updated_at'])
+                tx.replace(self.namespace,job_id,value,expected_revision=row.revision,updated_at=value['updated_at'])
         if accepted and self._active_id==job_id and self._active:self._active.cancel()
         return {**self.get(opportunity_id,job_id),'cancelled':accepted}
     def recover_interrupted(self):
         with self.db.write() as tx:
-            for row in tx.list(JOBS):
+            for row in tx.list(self.namespace):
                 if row.payload['status']=='running' or row.payload.get('phase')=='binding':
                     value={**row.payload,'status':'interrupted','phase':'finished','finished_at':now(),'error_code':'PROCESS_INTERRUPTED'}
                     value['result']=deepcopy(row.payload.get('result')) if row.payload.get('phase')=='binding' else self._stop_record(value.get('result'),'PROCESS_INTERRUPTED')
-                    tx.replace(JOBS,row.id,value,expected_revision=row.revision,updated_at=now())
+                    tx.replace(self.namespace,row.id,value,expected_revision=row.revision,updated_at=now())
 
 amazon_research_jobs=AmazonResearchJobs()

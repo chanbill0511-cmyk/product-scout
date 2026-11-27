@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 from app.services.candidate_project_service import DEFAULT_REVIEW_TIMEZONE, candidate_project_store, candidate_review_schedule
 from app.services.candidate_change_service import build_evidence_digest
 from app.services.candidate_decision_brief import decision_review_reasons
+from app.services.candidate_observations import collect_price_changes, supplier_quote_expiry
 
 
 ACTIVE_TASK_STATUSES = {"PENDING", "IN_PROGRESS"}
@@ -122,7 +123,7 @@ def _review_items(project: dict, now: datetime) -> list[dict]:
     return items
 
 
-def _project_queue(project: dict, now: datetime) -> list[dict]:
+def _project_queue(project: dict, now: datetime, market_changes=()) -> list[dict]:
     assessment = project.get("system_assessment") or {}
     gaps = assessment.get("readiness_gaps") or []
     user_decision = (project.get("user_decision") or {}).get("decision")
@@ -156,7 +157,13 @@ def _project_queue(project: dict, now: datetime) -> list[dict]:
             group = "economics" if any(item.get("type") == "SUPPLIER_QUOTE_MISMATCH" for item in conflicts) else "market"
         if paused and not (committed and group in {"risk", "qc"}):
             continue
-        grouped.setdefault(group, []).append(_reason(gap))
+        reason = _reason(gap)
+        if gap["key"] == "supplier_freshness" and gap["status"] == "failed":
+            expiry = supplier_quote_expiry(project, now=now)
+            if expiry:
+                label = expiry["due_at"][:10]
+                reason["label"] = f"供应商报价超过 30 天有效期（UTC {label} 到期）"
+        grouped.setdefault(group, []).append(reason)
     return_risk_check = (evidence_gate.get("checks") or {}).get("return_risk_review") or {}
     for group, reasons in grouped.items():
         action_key = f"gate:{group}"
@@ -176,10 +183,14 @@ def _project_queue(project: dict, now: datetime) -> list[dict]:
         item.update(reasons=reasons, destination=destination, action_key=action_key)
         items.append(item)
     items.extend(_review_items(project, now))
-    summaries = project.get("evidence_summaries") or []
-    if summaries and (not paused or committed):
-        baseline = summaries[-1].get("digest") or {}
+    if not paused or committed:
+        summaries = project.get("evidence_summaries") or []
+        baseline = summaries[-1].get("digest") or {} if summaries else {}
         reasons = decision_review_reasons(baseline, build_evidence_digest(project)) if baseline.get("scope") else []
+        reasons.extend({
+            "key": f"market_price:{change['asin']}", "status": "changed",
+            "label": f"Amazon {change['asin']} 报价下限由 USD {change['before']:.2f} 降至 {change['after']:.2f}（{change['after_at'][:10]}）",
+        } for change in market_changes[:3])
         if reasons:
             review = _base_item(project, "evidence-review", "evidence_review", "复核选品依据变化")
             review.update(reasons=reasons, destination={"workspace": "cockpit", "anchor": "evidence-changes"})
@@ -188,11 +199,12 @@ def _project_queue(project: dict, now: datetime) -> list[dict]:
 
 
 def build_today_workbench(
-    projects: list[dict], *, now: Optional[datetime] = None, local_zone: Optional[ZoneInfo] = None,
+    projects: list[dict], *, now: Optional[datetime] = None, local_zone: Optional[ZoneInfo] = None, price_changes=None,
 ) -> dict:
     local_zone = local_zone or ZoneInfo(DEFAULT_TODAY_TIMEZONE)
     as_of = (now or datetime.now(timezone.utc)).astimezone(local_zone)
-    queue = sorted((item for project in projects for item in _project_queue(project, as_of)), key=_sort_key)
+    queue = sorted((item for project in projects
+                    for item in _project_queue(project, as_of, (price_changes or {}).get(project["project_id"], ()))), key=_sort_key)
     recent = sorted(projects, key=lambda project: (project.get("updated_at") or "", project["project_id"]), reverse=True)
     return {
         "as_of": as_of.isoformat(),
@@ -221,4 +233,7 @@ def build_today_workbench(
 
 
 def load_today_workbench(local_zone: ZoneInfo) -> dict:
-    return build_today_workbench(candidate_project_store.list_projects(), local_zone=local_zone)
+    projects = candidate_project_store.list_projects()
+    now = datetime.now(timezone.utc)
+    return build_today_workbench(projects, now=now, local_zone=local_zone,
+                                 price_changes=collect_price_changes(candidate_project_store, projects, now=now))

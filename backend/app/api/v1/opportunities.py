@@ -1,15 +1,25 @@
 """Opportunity workspace; network research and candidate conversion are separate routes."""
 from typing import Annotated, Optional
 import re
-from fastapi import APIRouter, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.routing import APIRoute
 from app.core.selection_db import RevisionConflict, SelectionDatabaseError
 from app.schemas.common import APIResponse
 from app.schemas.opportunity import (
-    OpportunityCreate, OpportunityUpdate, ReferenceCreate, ReferenceUpdate, ConceptCreate,
+    OpportunityCreate, OpportunityUpdate, ReferenceCreate, ReferenceUpdate, ConceptCreate, DiscoverCatalog, CoverBatch,
     SourcingMatchCreate, SourcingMatchUpdate, OpportunityQuoteCreate, OpportunityDemandCreate,
 )
 from app.services.market_opportunity_service import market_opportunity_store, OpportunityError
+from app.services.opportunity_discovery import opportunity_discovery
+from app.services.market_import_service import market_import_store
+from app.services.integration_runtime_service import RuntimeDenied
+from app.services.opportunity_profit_screen import ProfitScreenWrite
+from app.services.opportunity_demand_series import DemandSeriesWrite
+from app.services.amazon_research_jobs import ResearchJobError
+from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
+from app.api.v1.auth import require_owner
+from app.models.user import User
+from app.schemas.opportunity import RequestIdentity
 
 
 class OpportunityRoute(APIRoute):
@@ -18,6 +28,10 @@ class OpportunityRoute(APIRoute):
         async def handle(request):
             try:
                 return await handler(request)
+            except RuntimeDenied as exc:
+                raise HTTPException(exc.status_code, detail={"code": exc.code, "message": str(exc)}) from exc
+            except ResearchJobError as exc:
+                raise HTTPException(exc.status_code, detail={"code": exc.code}) from exc
             except OpportunityError as exc:
                 raise HTTPException(status_code=exc.status_code, detail={"code": exc.code, "message": str(exc), **exc.details}) from exc
             except RevisionConflict as exc:
@@ -47,6 +61,26 @@ def _body(payload):
     return payload.model_dump(mode="json", exclude={"request_id"})
 
 
+class DiscoveryJobCreate(DiscoverCatalog, RequestIdentity):
+    pass
+
+
+@router.post("/discover/jobs", status_code=202)
+async def submit_catalog_job(payload: DiscoveryJobCreate, owner: User = Depends(require_owner)):
+    return APIResponse(data=opportunity_discovery_jobs.submit_discovery(str(owner.id), payload.keyword,
+        payload.asins, payload.request_id), source="real")
+
+
+@router.get("/discover/jobs/{job_id}")
+async def get_catalog_job(job_id: str, owner: User = Depends(require_owner)):
+    return APIResponse(data=opportunity_discovery_jobs.get(str(owner.id), job_id), source="real")
+
+
+@router.post("/discover/jobs/{job_id}/cancel")
+async def cancel_catalog_job(job_id: str, owner: User = Depends(require_owner)):
+    return APIResponse(data=await opportunity_discovery_jobs.cancel(str(owner.id), job_id), source="real")
+
+
 @router.get("")
 async def list_opportunities(status: Optional[str] = Query(default=None, pattern="^(active|watch|archived)$")):
     return APIResponse(data={"opportunities": market_opportunity_store.list_opportunities(status=status)}, source="real")
@@ -57,11 +91,32 @@ async def create_opportunity(payload: OpportunityCreate):
     return APIResponse(data=market_opportunity_store.create(_body(payload), request_id=payload.request_id), source="manual")
 
 
+@router.post("/discover")
+async def discover_catalog(payload: DiscoverCatalog):
+    return APIResponse(data=await opportunity_discovery.discover(payload.keyword, payload.asins), source="real")
+
+
+@router.get("/discover/reports")
+async def discover_reports(keyword: str = Query(min_length=1, max_length=200)):
+    return APIResponse(data={"reports": market_import_store.list("US", keyword)}, source="real")
+
+
+@router.post("/covers/backfill")
+async def backfill_covers(payload: CoverBatch):
+    return APIResponse(data={"results": await opportunity_discovery.fill_covers(payload.opportunities)}, source="real")
+
+
 @router.get("/{opportunity_id}")
 async def get_opportunity(opportunity_id: str):
     value = market_opportunity_store.get(opportunity_id)
     if value is None: raise HTTPException(status_code=404, detail={"code": "OPPORTUNITY_NOT_FOUND"})
     return APIResponse(data={"opportunity": value}, source="real")
+
+
+@router.post("/{opportunity_id}/profit-screen")
+async def profit_screen(opportunity_id: str, payload: ProfitScreenWrite, if_match: IfMatch = None):
+    return APIResponse(data=market_opportunity_store.save_profit_screen(
+        opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id), source="derived")
 
 
 @router.patch("/{opportunity_id}")
@@ -129,3 +184,9 @@ async def add_quote(opportunity_id: str, match_id: str, payload: OpportunityQuot
 async def add_demand_evidence(opportunity_id: str, payload: OpportunityDemandCreate, if_match: IfMatch = None):
     result = market_opportunity_store.add_demand_evidence(opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id)
     return APIResponse(data=result, source="manual")
+
+
+@router.post("/{opportunity_id}/demand-series")
+async def bind_demand_series(opportunity_id: str, payload: DemandSeriesWrite, if_match: IfMatch = None):
+    return APIResponse(data=market_opportunity_store.bind_demand_series(
+        opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id), source="manual")

@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import Link from "next/link";
 import { ArrowUpRight, Search } from "lucide-react";
 import ProductImage from "@/components/product/ProductImage";
 import { productImageUrl } from "@/lib/productImageUrl";
@@ -23,11 +24,13 @@ type Props = {
   references: Reference[]; images: Record<string, ArchivedImage>; scope: unknown; competitors: Decision["competitors"];
   selectedIds: string[]; comparableIds: string[]; salesUnit?: { label: string; units_per_sale: number };
   matches: SupplyMatch[]; feedback: { topic: string; family_count: number; asins: string[] }[];
+  supplierHref: (asin: string) => string;
+  sourcingPlans: { selectedId: string; options: { id: string; label: string }[]; onSelect: (id: string) => void };
   busy: boolean; onRole: (id: string, role: Role) => void; onUse: (id: string, selected: boolean) => void;
   onResearch: (snapshotId: string) => void; onFindImage: (asin: string) => void; onSourcing: () => void;
 };
 
-export default function OpportunityReferenceWorkspace({ references, images, scope, competitors, selectedIds, comparableIds, salesUnit, matches, feedback, busy, onRole, onUse, onResearch, onFindImage, onSourcing }: Props) {
+export default function OpportunityReferenceWorkspace({ references, images, scope, competitors, selectedIds, comparableIds, salesUnit, matches, feedback, supplierHref, sourcingPlans, busy, onRole, onUse, onResearch, onFindImage, onSourcing }: Props) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("current");
   const [activeId, setActiveId] = useState("");
@@ -45,9 +48,18 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
   });
   const current = rows.find((row) => row.reference_id === activeId) ?? rows[0];
   const price = current?.offer?.price;
+  const history = current?.offer?.price_history || [];
   const cues = current?.current ? feedback.filter((item) => item.asins.includes(current.asin)).slice(0, 2) : [];
   const link = current ? productImageUrl(current.rawImage, "amazon") : null;
   const used = current ? selectedIds.includes(current.reference_id) : false;
+  const canSource = current?.current && current.role !== "excluded";
+  const direct = rows.filter(row => row.current && row.role === "direct");
+  const familyCount = new Set(direct.map(row => row.offer?.family_asin).filter(Boolean)).size;
+  const comparable = direct.filter(row => comparableIds.includes(row.reference_id));
+  const observed = comparable.flatMap(row => row.offer?.price.state === "observed" && row.offer.price.price_min_usd != null
+    ? [row.offer.price.price_min_usd] : []).sort((a, b) => a - b);
+  const median = observed.length ? (observed[Math.floor((observed.length - 1) / 2)] + observed[Math.floor(observed.length / 2)]) / 2 : null;
+  const usd = (value: number) => new Intl.NumberFormat("en-US", {style:"currency", currency:"USD"}).format(value);
   return <div id="opportunity-references" tabIndex={-1} className="reference-workspace">
     <section aria-labelledby="reference-table-title" className="reference-list">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -59,6 +71,11 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
           </select>
         </div>
       </div>
+      {!!direct.length && <p className="mb-3 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600" aria-label="当前样本摘要">
+        <span>{direct.length} 个直接竞品 · {familyCount} 个已确认家族</span>
+        <span>{comparable.length ? `${observed.length}/${comparable.length} 个可比竞品有近期报价` : "暂无已核对的可比竞品"}</span>
+        {median !== null && <span>报价下限中位数 {usd(median)} · {usd(observed[0])}–{usd(observed[observed.length - 1])} · 不含运费</span>}
+      </p>}
       <div className="reference-table-scroll">
         <table className="reference-table">
           <thead><tr><th scope="col">商品 / ASIN</th><th scope="col">报价</th><th scope="col">类型</th></tr></thead>
@@ -101,6 +118,20 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
           <div><dt>规格核对</dt><dd>{salesUnit && comparableIds.includes(current.reference_id) ? `已核对与本方案可比 · ${salesUnit.label}（${salesUnit.units_per_sale} 件）` : "规格和包装件数待核对"}</dd></div>
           {!!current.imageSource && <div><dt>目录资料</dt><dd><button type="button" className="text-primary-700 underline" onClick={() => onResearch(current.imageSource!)}>查看此商品的目录记录</button></dd></div>}
         </dl>
+        {current.current && current.role === "direct" && <details className="border-b border-slate-200 py-3">
+          <summary className="cursor-pointer text-sm font-medium">报价观察记录{history.length > 0 && ` · ${history.length}`}</summary>
+          {!history.length ? <p className="mt-2 text-xs text-slate-600">暂无同范围的报价记录。</p> : <>
+            <p className="mt-2 text-xs text-slate-600">美国站新品 · 不含运费 · UTC 时间</p>
+            <ul className="mt-2 divide-y divide-slate-200">
+              {history.map(point => <li key={`${point.snapshot_id}:${point.observed_at}`} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2 text-xs">
+                <time dateTime={point.observed_at}>{point.observed_at?.slice(0, 16).replace("T", " ")}</time>
+                <span className="font-medium tabular-nums">{priceText(point)}</span>
+                <span className="text-slate-600">{priceLabels[point.state]}</span>
+                {point.snapshot_id && <button type="button" onClick={() => onResearch(point.snapshot_id!)} className="text-primary-700 underline">出处</button>}
+              </li>)}
+            </ul>
+          </>}
+        </details>}
         {current.current && matches.length > 0 && <section aria-label="关联方案货源" className="border-b border-slate-200 py-3">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold">关联方案的 1688 货源</h4><button type="button" className="text-xs text-primary-700 underline" onClick={onSourcing}>查看找货与报价</button></div>
           <div className="divide-y divide-slate-200">{matches.slice(0, 3).map((match) => <div key={match.match_id} className="flex min-w-0 items-center gap-3 py-2 text-sm">
@@ -110,6 +141,13 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
         </section>}
         <div className="mt-4 flex flex-wrap items-end gap-3">
           <button type="button" className={used ? "btn-light" : "btn-dark"} disabled={busy || current.role === "excluded" || !current.current} onClick={() => onUse(current.reference_id, !used)}>{used ? "从方案移除" : "用于方案"}</button>
+          {canSource && sourcingPlans.options.length > 0 && <label className="min-w-0 max-w-full text-xs text-slate-600">找货方案
+            <select className="field mt-1 max-w-full" value={sourcingPlans.selectedId} disabled={busy} onChange={(event) => sourcingPlans.onSelect(event.target.value)}>
+              <option value="">暂不指定方案</option>
+              {sourcingPlans.options.map((plan) => <option key={plan.id} value={plan.id}>{plan.label}</option>)}
+            </select>
+          </label>}
+          {canSource && <Link className="btn-light" href={supplierHref(current.asin)}>{sourcingPlans.selectedId ? "带规格去 1688 找货" : "去 1688 找货"}</Link>}
           <label className="text-xs text-slate-600">参考类型<select className="field mt-1" value={current.role} disabled={busy || !current.current} onChange={(event) => onRole(current.reference_id, event.target.value as Role)}>
             {Object.entries(roles).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select></label>

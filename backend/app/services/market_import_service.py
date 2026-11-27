@@ -32,11 +32,12 @@ MAX_COLUMNS = 200
 DEFAULT_ARCHIVE_DIR = Path(__file__).resolve().parents[3] / "data" / "market_imports"
 
 FIELDS = {
-    "keyword": ("关键词", ("keyword", "search term", "search_term", "关键词", "搜索词")),
+    "keyword": ("关键词", ("keyword", "search term", "search_term", "niche", "关键词", "搜索词", "细分市场")),
     "search_volume": ("搜索量", ("search_volume", "search volume", "monthly searches", "搜索量", "月搜索量")),
     "units_sold": ("销量", ("units_sold", "units sold", "monthly sales", "销量", "月销量")),
     "conversion_rate": ("转化率", ("conversion_rate", "conversion rate", "购买转化率", "转化率")),
     "search_frequency_rank": ("搜索频率排名", ("search_frequency_rank", "search frequency rank", "aba_rank", "aba rank", "搜索频率排名", "aba排名")),
+    "top_asin_click_share": ("头部 ASIN 点击占比", ("top_asin_click_share", "top asin click share", "头部asin点击占比", "头部 asin 点击占比")),
     "period": ("统计周期", ("period", "reporting period", "统计周期", "数据周期", "周期")),
     "asin": ("ASIN", ("asin",)),
     "title": ("商品名称", ("title", "product title", "product name", "商品名称", "产品名称", "标题")),
@@ -52,6 +53,7 @@ METRICS = {
     "units_sold": ("UNITS_SOLD", "units"),
     "conversion_rate": ("CONVERSION_RATE", "ratio"),
     "search_frequency_rank": ("SEARCH_FREQUENCY_RANK", "rank"),
+    "top_asin_click_share": ("TOP_ASIN_CLICK_SHARE", "ratio"),
 }
 
 
@@ -261,7 +263,8 @@ def _analyze(rows, mapping, import_type, keyword, source_rows, data_mode):
                 if field not in mapping:
                     continue
                 try:
-                    value = _number(get(field), integer=field != "conversion_rate", ratio=field == "conversion_rate", positive=field == "search_frequency_rank")
+                    ratio = unit == "ratio"
+                    value = _number(get(field), integer=not ratio, ratio=ratio, positive=field == "search_frequency_rank")
                 except ValueError as exc:
                     warnings.append(f"第{row_index}行{FIELDS[field][0]}无效：{exc}，未当作0")
                     continue
@@ -277,7 +280,7 @@ def _analyze(rows, mapping, import_type, keyword, source_rows, data_mode):
                 source_type = _input_source_type(data_mode, mapping[field])
                 metrics.append({"metric_id": f"row-{row_index}-{field}", "metric": metric, "value": value,
                                 "unit": unit, "period": period, "keyword": keyword, "source_row": row_index,
-                                "source_type": source_type, "is_scoring_eligible": source_type == "OBSERVED"})
+                                "source_type": source_type, "is_scoring_eligible": source_type == "OBSERVED" and metric != "TOP_ASIN_CLICK_SHARE"})
         else:
             asin = str(get("asin") or "").strip().upper()
             if not re.fullmatch(r"[A-Z0-9]{10}", asin):

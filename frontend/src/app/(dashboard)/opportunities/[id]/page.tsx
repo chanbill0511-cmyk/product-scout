@@ -5,6 +5,8 @@ import { journeyToolHref, opportunityLocationHref, opportunityNextHref, resolveO
 import { sameOpportunityScope } from "@/lib/opportunityScope";
 import { resolveOfficialTopicObservedAt } from "@/lib/officialTopicGroups";
 import OpportunityConcept from "@/components/candidate/OpportunityConcept";
+import { opportunitySupplierHref } from "@/lib/journeyNavigation";
+import OpportunityProfitScreen from "@/components/candidate/OpportunityProfitScreen";
 import OpportunitySourcing from "@/components/candidate/OpportunitySourcing";
 import OpportunitySettings from "@/components/candidate/OpportunitySettings";
 import OpportunityResearch from "@/components/candidate/OpportunityResearch";
@@ -255,12 +257,10 @@ export default function OpportunityDetail() {
       current: c.current_version_id === v.version_id,
     })),
   );
-  const selected = versions.find(
-    (v: any) =>
-      v.version_id === version &&
-      v.current &&
-      sameOpportunityScope(v.scope, o.research_scope),
-  );
+  const currentVersions = versions.filter((v: any) => v.current && sameOpportunityScope(v.scope, o.research_scope));
+  const selected = currentVersions.find((v: any) => v.version_id === version);
+  const screeningVersion = selected ?? (currentVersions.length === 1 ? currentVersions[0] : undefined);
+  const screeningKey = screeningVersion?.version_id || "draft";
   const matchObj = matches.find((m: any) => m.match_id === match);
   const conversions: any[] = o.conversions || [];
   const unavailableCandidates = new Set<string>(o.unavailable_candidate_ids || []);
@@ -600,6 +600,12 @@ export default function OpportunityDetail() {
         </button>}
       </div>
       {o.decision_analysis && <OpportunityDecision decision={o.decision_analysis} onNext={openOpportunityNextStep} />}
+      {(tab === "references" || tab === "concepts") && <OpportunityProfitScreen
+        key={`${opId}:${screeningKey}`}
+        screen={o.profit_screens?.[screeningKey]}
+        summary={o.profit_screen_views?.[screeningKey] ?? null}
+        versionId={screeningVersion?.version_id} target={screeningVersion?.target_price_usd ?? o.target_price_min}
+        fulfillment={o.fulfillment} busy={busy} onSave={data => write("/profit-screen", data)} />}
         <OpportunitySettings opportunity={o} write={write} />
       {error && (
         <p
@@ -671,6 +677,12 @@ export default function OpportunityDetail() {
             onResearch={(snapshotId) => openOpportunityNextStep("COMPETITOR_PRICE_MISSING", snapshotId)}
             onFindImage={(objectAsin) => openOpportunityNextStep("COMPETITOR_PRICE_MISSING", `cover:${objectAsin}`)}
             onSourcing={() => openOpportunityNextStep("SOURCE_MISSING")}
+            supplierHref={(objectAsin) => opportunitySupplierHref(opId, objectAsin, selected?.version_id)}
+            sourcingPlans={{
+              selectedId: selected?.version_id || "",
+              options: currentVersions.map((v: any) => ({ id: v.version_id, label: v.name })),
+              onSelect: selectVersion,
+            }}
           />
           <div className="grid gap-3 sm:grid-cols-[1fr_160px_auto]">
             <label>
@@ -741,6 +753,7 @@ export default function OpportunityDetail() {
         <OpportunityDemand
           keyword={o.keyword}
           records={o.demand_evidence || []}
+          series={o.demand_series || []}
           scope={o.research_scope}
           write={write}
         />
@@ -893,13 +906,7 @@ export default function OpportunityDetail() {
               }}
             >
               <option value="">选择版本</option>
-              {versions
-                .filter(
-                  (v: any) =>
-                    v.current &&
-                    sameOpportunityScope(v.scope, o.research_scope),
-                )
-                .map((v: any) => (
+              {currentVersions.map((v: any) => (
                   <option key={v.version_id} value={v.version_id}>
                     {v.name} · 版本 {v.version}
                   </option>
