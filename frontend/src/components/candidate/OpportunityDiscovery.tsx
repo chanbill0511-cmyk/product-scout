@@ -3,42 +3,23 @@
 import { useEffect, useRef, useState } from "react";
 import { Grid2X2, List, Search } from "lucide-react";
 import { useRouter } from "next/navigation";
-import { ApiError, apiRequest } from "@/lib/api";
+import { apiRequest } from "@/lib/api";
 import ProductImage from "@/components/product/ProductImage";
 
-type ResultRow = { asin: string; title?: string; brand?: string; main_image_url?: string; dimensions?: unknown[] };
-type Catalog = { result_id: string | null; products: ResultRow[]; observed_at: string; cache_hit: boolean };
+import { Catalog, jobPath, opportunityError, ResultRow, useDiscoveryJob } from "@/lib/useDiscoveryJob";
+export { opportunityError } from "@/lib/useDiscoveryJob";
+
 type Metric = { metric_id: string; metric: string; value: number; unit: string; period?: string; source_type: string };
 type Report = { import_id: string; display_name: string; report_date: string; data_mode: string; available_metrics: Metric[] };
 const filterKey = "productscout.discovery.filters.v1";
 const jobKey = "productscout.discovery.job.v1";
-const jobPath = "/api/v1/opportunities/discover/jobs";
-type CatalogJob = {job_id: string; status: string; catalog?: Catalog; error_code?: string};
-type DiscoveryRequest = {keyword: string; asins: string[]; request_id: string; job?: string};
-const catalogErrors: Record<string, string> = {
-  TIMEOUT: "Amazon 目录查询超时，可以重新查询。", HTTP_429: "Amazon 目录达到限流，请稍后重试。",
-  HTTP_403: "Amazon 拒绝访问，请核对 Product Listing 角色。", SP_API_UNCONFIGURED: "请先配置 Amazon SP-API。",
-  INTEGRATION_BUDGET_EXHAUSTED: "Amazon 当日调用额度已用完。", DISCOVERY_EXPIRED: "目录结果已过期，请重新查询。",
-  PROCESS_INTERRUPTED: "任务随服务重启中断，可以重新查询。", CREDENTIAL_SCOPE_CHANGED: "Amazon 授权发生变化，请重新查询。",
-  RESEARCH_QUEUE_FULL: "Amazon 查询队列已满，请稍后重试。",
-};
-function rememberJob(value: DiscoveryRequest | null) {
-  try {
-    if (value) window.sessionStorage.setItem(jobKey, JSON.stringify(value));
-    else window.sessionStorage.removeItem(jobKey);
-  } catch { /* Storage can be disabled by the browser. */ }
-}
 type Filters = { brand: string; photos: boolean; dimensions: boolean };
-const metricNames: Record<string, string> = { SEARCH_VOLUME: "搜索量", UNITS_SOLD: "销量", CONVERSION_RATE: "转化率", SEARCH_FREQUENCY_RANK: "搜索频率排名", TOP_ASIN_CLICK_SHARE: "头部 ASIN 点击占比" };
-
-export function opportunityError(error: unknown, fallback: string) {
-  if (error instanceof ApiError) {
-    const detail = (error.detail as {detail?: {message?: string; code?: string}})?.detail;
-    if (typeof detail?.message === "string") return detail.message;
-    if (detail?.code && catalogErrors[detail.code]) return catalogErrors[detail.code];
-  }
-  return fallback;
+function migrateDiscoverySession(input: unknown) {
+  const value = input as { keyword?: unknown; asins?: unknown };
+  if (typeof value.keyword !== "string" || !Array.isArray(value.asins) || value.asins.some(asin => typeof asin !== "string")) return null;
+  return { keyword: value.keyword, asins: value.asins as string[] };
 }
+const metricNames: Record<string, string> = { SEARCH_VOLUME: "搜索量", UNITS_SOLD: "销量", CONVERSION_RATE: "转化率", SEARCH_FREQUENCY_RANK: "搜索频率排名", TOP_ASIN_CLICK_SHARE: "头部 ASIN 点击占比" };
 
 export default function OpportunityDiscovery() {
   const router = useRouter();
@@ -74,52 +55,21 @@ export default function OpportunityDiscovery() {
   }
   const [busy, setBusy] = useState<"search" | "create" | "">("");
   const [error, setError] = useState("");
-  const [job, setJob] = useState("");
-  const [jobStatus, setJobStatus] = useState("");
-  const [pollRevision, setPollRevision] = useState(0);
-  const [pollError, setPollError] = useState(false);
-  const pendingLookup = useRef<DiscoveryRequest | null>(null);
+  const lookup = useDiscoveryJob<{ keyword: string; asins: string[] }>(jobKey, jobPath, migrateDiscoverySession);
+  const { restoredBody, completed } = lookup;
   const retry = useRef<{ body: string; request: string } | null>(null);
+  const searching = busy === "search" || lookup.busy;
 
   useEffect(() => {
-    try {
-      const value = JSON.parse(window.sessionStorage.getItem(jobKey) || "null") as DiscoveryRequest | null;
-      if (!value || typeof value.keyword !== "string" || !Array.isArray(value.asins) || !value.request_id) return;
-      pendingLookup.current = value;
-      setKeyword(value.keyword);
-      setAsins(value.asins.join(" "));
-      if (value.asins.length) setMode("asin");
-      if (value.job) { setJob(value.job); setBusy("search"); }
-    } catch { /* An obsolete session cannot block a new lookup. */ }
-  }, []);
+    if (!restoredBody) return;
+    setKeyword(restoredBody.keyword);
+    setAsins(restoredBody.asins.join(" "));
+    if (restoredBody.asins.length) setMode("asin");
+  }, [restoredBody]);
 
   useEffect(() => {
-    if (!job) return;
-    const controller = new AbortController();
-    let timer: ReturnType<typeof setTimeout>;
-    async function read() {
-      try {
-        const value = await apiRequest<CatalogJob>(`${jobPath}/${encodeURIComponent(job)}`, { signal: controller.signal });
-        if (controller.signal.aborted) return;
-        setJobStatus(value.status);
-        if (value.status === "queued" || value.status === "running") {
-          timer = setTimeout(read, 1000);
-          return;
-        }
-        setJob(""); setBusy("");
-        if (value.catalog) setCatalog(value.catalog);
-        else setError(value.status === "cancelled" ? "查询已取消。" : catalogErrors[value.error_code || ""] || "本次未取得 Amazon 目录结果。");
-        if (!value.catalog) rememberJob(null);
-        pendingLookup.current = null;
-      } catch (error) {
-        if (controller.signal.aborted) return;
-        setPollError(true);
-        setError(opportunityError(error, "暂时无法读取任务进度，可以继续读取。"));
-      }
-    }
-    void read();
-    return () => { controller.abort(); clearTimeout(timer); };
-  }, [job, pollRevision]);
+    if (completed?.catalog) setCatalog(completed.catalog);
+  }, [completed]);
 
   const resetResults = () => { setCatalog(null); setReports(null); setSelection([]); setMetric(null); setError(""); };
   const toggle = (asin: string) => setSelection((previous) => previous.includes(asin) ? previous.filter(item => item !== asin) : [...previous, asin]);
@@ -128,42 +78,30 @@ export default function OpportunityDiscovery() {
     event.preventDefault();
     const seed = keyword.trim();
     const identifiers = mode === "asin" ? [...new Set(asins.trim().toUpperCase().split(/[\s,，]+/).filter(Boolean))] : [];
-    if (!seed || busy) return;
+    if (!seed || busy || lookup.busy) return;
     if (mode === "asin" && (!identifiers.length || identifiers.length > 20 || identifiers.some(id => !/^[A-Z0-9]{10}$/.test(id)))) {
       setError("输入 1–20 个 10 位 ASIN，以空格或逗号分隔。");
       return;
     }
     setError("");
-    setPollError(false);
+    if (mode !== "report") {
+      setSelection([]);
+      await lookup.start({ keyword: seed, asins: identifiers });
+      return;
+    }
     setBusy("search");
-    let submitted = false;
     try {
-      if (mode === "report") {
-        const data = await apiRequest<{reports: Report[]}>(`/api/v1/opportunities/discover/reports?${new URLSearchParams({keyword: seed})}`);
-        setReports(data.reports);
-      } else {
-        const prior = pendingLookup.current;
-        const body = prior && prior.keyword === seed && prior.asins.join(",") === identifiers.join(",")
-          ? prior : { keyword: seed, asins: identifiers, request_id: crypto.randomUUID() };
-        const request = {keyword: body.keyword, asins: body.asins, request_id: body.request_id};
-        pendingLookup.current = request;
-        rememberJob(request);
-        const task = await apiRequest<CatalogJob>(jobPath, { method: "POST", body: JSON.stringify(request) });
-        rememberJob({...request, job: task.job_id});
-        setJob(task.job_id);
-        setJobStatus(task.status);
-        setSelection([]);
-        submitted = true;
-      }
+      const data = await apiRequest<{reports: Report[]}>(`/api/v1/opportunities/discover/reports?${new URLSearchParams({keyword: seed})}`);
+      setReports(data.reports);
     } catch (error) {
       setError(opportunityError(error, "查询未完成，请稍后重试。"));
-    } finally { if (!submitted) setBusy(""); }
+    } finally { setBusy(""); }
   }
 
   async function save() {
     const chosen = catalog?.result_id && selection.length ? { kind: "catalog", result_id: catalog.result_id, asins: selection }
       : metric ? { kind: "report", ...metric } : null;
-    if (!chosen || busy) return;
+    if (!chosen || busy || lookup.busy) return;
     const data = { keyword: keyword.trim(), name_zh: name.trim() || null, selection: chosen };
     const body = JSON.stringify(data);
     if (retry.current?.body !== body) retry.current = { body, request: crypto.randomUUID() };
@@ -174,7 +112,7 @@ export default function OpportunityDiscovery() {
         method: "POST", body: JSON.stringify({ ...data, request_id: retry.current.request }),
       });
       router.push(`/opportunities/${result.opportunity.opportunity_id}?workspace=references`);
-      rememberJob(null);
+      lookup.clear();
     } catch (error) {
       setError(opportunityError(error, "保存未确认，可使用相同选择重试。"));
       setBusy("");
@@ -196,33 +134,29 @@ export default function OpportunityDiscovery() {
     <form className="border-b border-slate-200 pb-5" onSubmit={search}>
       <div className="flex flex-wrap gap-2" aria-label="查询方式">
         {([["keyword", "关键词"], ["asin", "按 ASIN"], ["report", "已导入报告"]] as const).map(([key, label]) =>
-          <button key={key} type="button" disabled={!!busy} aria-pressed={mode === key} className={mode === key ? "btn-dark" : "btn-light"}
-            onClick={() => { setMode(key); resetResults(); rememberJob(null); pendingLookup.current = null; }}>{label}</button>)}
+          <button key={key} type="button" disabled={!!busy || lookup.busy} aria-pressed={mode === key} className={mode === key ? "btn-dark" : "btn-light"}
+            onClick={() => { setMode(key); resetResults(); lookup.clear(); }}>{label}</button>)}
       </div>
       <div className="mt-4 flex flex-wrap items-end gap-3">
         <label className="min-w-48 flex-1 text-sm">美国市场关键词
-          <input className="field mt-1" value={keyword} required maxLength={200} disabled={!!busy}
+          <input className="field mt-1" value={keyword} required maxLength={200} disabled={!!busy || lookup.busy}
             placeholder="例如 trailer side marker light" onChange={(event) => { setKeyword(event.target.value); resetResults(); }} />
         </label>
         {mode === "asin" && <label className="min-w-48 flex-1 text-sm">商品 ASIN
-          <input className="field mt-1" value={asins} required disabled={!!busy} placeholder="支持批量粘贴"
+          <input className="field mt-1" value={asins} required disabled={!!busy || lookup.busy} placeholder="支持批量粘贴"
             onChange={(event) => { setAsins(event.target.value); resetResults(); }} />
         </label>}
-        <button type="submit" className="btn-dark inline-flex items-center gap-2" disabled={!!busy}>
-          <Search size={16} aria-hidden />{busy === "search" ? "查询中…" : mode === "report" ? "查找报告" : "查询目录"}
+        <button type="submit" className="btn-dark inline-flex items-center gap-2" disabled={!!busy || lookup.busy}>
+          <Search size={16} aria-hidden />{searching ? "查询中…" : mode === "report" ? "查找报告" : "查询目录"}
         </button>
       </div>
     </form>
-    {job && <div role="status" className="mt-3 flex flex-wrap items-center gap-3 text-sm text-slate-700">
-      <span>{pollError ? "任务进度暂不可读" : jobStatus === "queued" ? "等待 Amazon 查询" : "正在读取 Amazon 目录"}</span>
-      {pollError && <button className="btn-light" type="button" onClick={() => {setPollError(false);setError("");setPollRevision(value => value + 1);}}>继续读取</button>}
-      <button className="btn-light" type="button" onClick={async () => {
-        try { await apiRequest(`${jobPath}/${encodeURIComponent(job)}/cancel`, {method:"POST"});
-          setPollError(false); setPollRevision(value => value + 1); }
-        catch (error) { setError(opportunityError(error, "取消未确认，可继续查看任务。")); }
-      }}>取消任务</button>
+    {lookup.job && <div role="status" className="mt-3 flex flex-wrap items-center gap-3 text-sm text-slate-700">
+      <span>{lookup.pollError ? "任务进度暂不可读" : lookup.status === "queued" ? "等待 Amazon 查询" : "正在读取 Amazon 目录"}</span>
+      {lookup.pollError && <button className="btn-light" type="button" onClick={lookup.resume}>继续读取</button>}
+      <button className="btn-light" type="button" onClick={lookup.cancel}>取消任务</button>
     </div>}
-    {error && <p role="alert" className="my-3 text-sm text-red-700">{error}</p>}
+    {(error || lookup.error) && <p role="alert" className="my-3 text-sm text-red-700">{error || lookup.error}</p>}
 
     {catalog && <>
       <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
@@ -286,7 +220,7 @@ export default function OpportunityDiscovery() {
       <label className="w-56 max-w-full text-xs text-slate-600">产品中文名（选填）
         <input className="field mt-1" value={name} onChange={(event) => setName(event.target.value)} maxLength={200} />
       </label>
-      <button type="button" className="btn-dark" disabled={!!busy} onClick={save}>{busy === "create" ? "保存中…" : "保存为机会"}</button>
+      <button type="button" className="btn-dark" disabled={!!busy || lookup.busy} onClick={save}>{busy === "create" ? "保存中…" : "保存为机会"}</button>
     </div>}
   </section>;
 }

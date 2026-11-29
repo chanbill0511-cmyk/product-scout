@@ -17,6 +17,7 @@ from app.services.opportunity_profit_screen import ProfitScreenWrite
 from app.services.opportunity_demand_series import DemandSeriesWrite
 from app.services.amazon_research_jobs import ResearchJobError
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
+from app.services.opportunity_pool_service import read_pool
 from app.api.v1.auth import require_owner
 from app.models.user import User
 from app.schemas.opportunity import RequestIdentity
@@ -74,6 +75,11 @@ async def submit_catalog_job(payload: DiscoveryJobCreate, owner: User = Depends(
 @router.get("/discover/jobs/{job_id}")
 async def get_catalog_job(job_id: str, owner: User = Depends(require_owner)):
     return APIResponse(data=opportunity_discovery_jobs.get(str(owner.id), job_id), source="real")
+
+
+@router.get("/discover/jobs/{job_id}/pool")
+async def get_opportunity_pool(job_id: str, owner: User = Depends(require_owner)):
+    return APIResponse(data=read_pool(str(owner.id), job_id), source="real")
 
 
 @router.post("/discover/jobs/{job_id}/cancel")
