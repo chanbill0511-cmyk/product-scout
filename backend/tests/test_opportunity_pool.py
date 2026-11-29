@@ -9,7 +9,7 @@ import pytest
 
 from app.services import opportunity_discovery_jobs as discovery
 from app.services.amazon_research_jobs import ResearchJobError
-from app.services.market_opportunity_service import CATALOG_DISCOVERIES
+from app.services.market_opportunity_service import CATALOG_DISCOVERIES, OPPORTUNITIES, OPPORTUNITY_REQUESTS
 from app.services.opportunity_pool_service import read_pool
 from test_amazon_market_research import FIXTURE, research
 
@@ -178,6 +178,13 @@ async def test_pool_uses_reproducible_exact_keyword_demand_and_distinguishes_zer
         filename="observation.csv", import_type="traffic_keywords", keyword=KEYWORD,
         report_date=recent.isoformat(), data_mode="observed", source_reference="Synthetic seller report declaration",
     )["record"]
+    earlier = recent - timedelta(hours=1)
+    archive_duplicate_metric_id = archived.commit(
+        f"keyword,search_volume,period\n{KEYWORD},400,{earlier:%Y-%m}\n".encode(),
+        filename="earlier.csv", import_type="traffic_keywords", keyword=KEYWORD,
+        report_date=earlier.isoformat(), data_mode="observed", source_reference="Earlier same-keyword declaration",
+    )["record"]
+    assert archive_duplicate_metric_id["available_metrics"][0]["metric_id"] == report["available_metrics"][0]["metric_id"]
     archived.commit(b"keyword,search_volume,period\nbathroom,4500,2026-10\n",
                     filename="different.csv", import_type="traffic_keywords", keyword="bathroom",
                     report_date=recent.isoformat(), data_mode="observed", source_reference="Another keyword")
@@ -194,6 +201,7 @@ async def test_pool_uses_reproducible_exact_keyword_demand_and_distinguishes_zer
     evidence = {item["metric"]: item for item in result["demand"]}
     assert evidence["SEARCH_VOLUME"]["value"] == 0 and evidence["SEARCH_VOLUME"]["state"] == "zero"
     assert evidence["SEARCH_VOLUME"]["import_id"] == report["import_id"]
+    assert evidence["SEARCH_VOLUME"]["evidence_id"] == f'{report["import_id"]}:{report["available_metrics"][0]["metric_id"]}'
     assert evidence["SEARCH_VOLUME"]["source_reference"] == report["source_reference"]
     assert evidence["SEARCH_VOLUME"]["source_declaration"] == report["source_declaration"]
     assert evidence["UNITS_SOLD"]["state"] == "historical"
@@ -202,4 +210,162 @@ async def test_pool_uses_reproducible_exact_keyword_demand_and_distinguishes_zer
     store.update(current["opportunity_id"], {"category": "bath"}, expected_revision=newer["revision"])
     changed = read_pool("owner", task["job_id"], queue=queue, opportunity_id=current["opportunity_id"])
     assert [row["metric"] for row in changed["demand"]] == ["SEARCH_VOLUME", "UNITS_SOLD"]
+    assert len(calls) == 2
+
+
+async def test_pool_selection_updates_current_opportunity_once_and_preserves_reference_history(pool):
+    from app.core.selection_db import RevisionConflict
+    from app.services.market_opportunity_service import OpportunityError
+    from test_opportunity_backup_integration import backup_module
+
+    queue, store, calls, _ = pool
+    catalog = await run_lookup(queue)
+    opportunity = store.create({"keyword": KEYWORD}, request_id="pool-target")["opportunity"]
+    identity = opportunity["opportunity_id"]
+    for note in ("Original user note", "Keep this note"):
+        opportunity = store.add_reference(identity, {"asin": ASINS[0], "role": "benchmark", "note": note},
+            expected_revision=opportunity["revision"], request_id="manual-" + note.replace(" ", "_"))["opportunity"]
+    original = opportunity["references"][0]
+    version = opportunity["revision"]
+    body = {"discovery_job_id": catalog["job_id"], "asins": [ASINS[0], ASINS[2]]}
+
+    def save(payload=body, *, revision=version, token="catalog-binding", owner="owner"):
+        return store.bind_catalog_selection(identity, payload, owner=owner, expected_revision=revision,
+                                            request_id=token, queue=queue)
+
+    result = save()
+    saved = result["opportunity"]
+    assert saved["revision"] == version + 1 and not result["reused"]
+    assert len(saved["research_results"]) == 1 and saved["demand_evidence"] == []
+    assert not saved["readiness"]["is_sampling_approved"]
+    one, two = saved["references"]
+    assert one["reference_id"] == original["reference_id"]
+    assert one["role"] == "benchmark" and one["note"] == original["note"]
+    assert len(one["evidence_history"]) == 2
+    assert one["evidence_history"][0] == original["evidence_history"][0]
+    assert one["evidence_history"][1]["note"] == original["note"]
+    assert two["role"] == "direct" and two["asin"] == ASINS[2]
+    assert one["research_result_id"] == two["research_result_id"] == result["entity_id"]
+    assert saved["research_results"][0]["discovery_result_id"] == catalog["catalog"]["result_id"]
+
+    assert save({"discovery_job_id": catalog["job_id"], "asins": [ASINS[2], ASINS[0], ASINS[0]]})["reused"]
+    with pytest.raises(OpportunityError, match="同一请求"):
+        save({**body, "asins": [ASINS[1]]})
+    with pytest.raises(OpportunityError, match="同一请求"):
+        save(owner="another-owner")
+    with pytest.raises(RevisionConflict):
+        save(token="stale-tab")
+    assert save(token="repeat", revision=saved["revision"])["opportunity"] == saved
+    expanded = save({**body, "asins": [ASINS[1]]}, token="another-asin", revision=saved["revision"])["opportunity"]
+    assert len(expanded["references"]) == 3 and len(expanded["research_results"]) == 1
+    assert len(calls) == 2
+
+    # The archived source remains resolvable after the short-lived lookup has
+    # expired and after a later user action moves this reference to history.
+    store.add_reference(identity, {"asin": ASINS[0], "note": "Different research action"},
+                        expected_revision=expanded["revision"], request_id="manual-after-bind")
+    backup_module().inspect_database(store.db.path)
+
+
+async def test_pool_selection_rejects_expired_wrong_scope_wrong_owner_and_concurrent_updates(pool):
+    import asyncio
+    from app.core.selection_db import RevisionConflict
+    from app.services.market_opportunity_service import OpportunityError
+
+    queue, store, calls, account = pool
+    catalog = await run_lookup(queue)
+    current = store.create({"keyword": KEYWORD}, request_id="current-target")["opportunity"]
+    archived = store.create({"keyword": KEYWORD}, request_id="archive-target")["opportunity"]
+    archived = store.update(archived["opportunity_id"], {"status": "archived"}, expected_revision=archived["revision"])["opportunity"]
+    mismatched = store.create({"keyword": "bathroom"}, request_id="scope-target")["opportunity"]
+    body = {"discovery_job_id": catalog["job_id"], "asins": [ASINS[0]]}
+
+    def save(target=current, payload=body, owner="owner", request_id="should-not-write"):
+        return store.bind_catalog_selection(target["opportunity_id"], payload, owner=owner,
+            expected_revision=target["revision"], request_id=request_id, queue=queue)
+
+    def ledger():
+        with store.db.read() as tx:
+            return tx.list(OPPORTUNITIES), tx.list(OPPORTUNITY_REQUESTS)
+
+    before = ledger()
+    with pytest.raises(OpportunityError) as error:
+        save(archived)
+    assert error.value.code == "OPPORTUNITY_ARCHIVED"
+    with pytest.raises(OpportunityError) as error:
+        save(mismatched)
+    assert error.value.code == "DISCOVERY_SCOPE_MISMATCH"
+    with pytest.raises(OpportunityError) as error:
+        save(payload={**body, "asins": ["B000000000"]})
+    assert error.value.code == "ASIN_NOT_IN_RESEARCH"
+    with pytest.raises(ResearchJobError, match="JOB_NOT_FOUND"):
+        save(owner="other-owner")
+    account["seller_id"] = "DIFFERENT"
+    with pytest.raises(ResearchJobError, match="CREDENTIAL_SCOPE_CHANGED"):
+        save()
+    account["seller_id"] = "SYNTHETICSELLER"
+    assert ledger() == before
+
+    identity = current["opportunity_id"]
+    def change_opportunity():
+        return store.update(identity, {"category": "bathroom"}, expected_revision=current["revision"])
+    concurrent = await asyncio.gather(
+        asyncio.to_thread(change_opportunity), asyncio.to_thread(save, request_id="concurrent"), return_exceptions=True,
+    )
+    assert sum(isinstance(item, RevisionConflict) for item in concurrent) == 1
+    after = store.get(identity)
+    assert after["revision"] == current["revision"] + 1
+    if isinstance(concurrent[0], RevisionConflict):
+        assert after["category"] == current["category"] and len(after["references"]) == 1
+    else:
+        assert after["category"] == "bathroom" and not after["references"]
+
+    now = datetime.now(timezone.utc)
+    with store.db.write() as tx:
+        row = tx.get(CATALOG_DISCOVERIES, catalog["catalog"]["result_id"])
+        tx.replace(CATALOG_DISCOVERIES, row.id, {**row.payload, "expires_at": (now - timedelta(seconds=1)).isoformat()},
+                   expected_revision=row.revision, updated_at=now.isoformat())
+    with pytest.raises(ResearchJobError, match="DISCOVERY_EXPIRED"):
+        save(after, request_id="expired")
+    assert store.get(identity) == after and len(calls) == 2
+
+
+async def test_pool_creates_from_matching_job_and_handles_http_revision_contract(pool, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi import FastAPI
+    from app.api.v1 import opportunities
+    from app.services.market_opportunity_service import OpportunityError
+
+    queue, store, calls, _ = pool
+    catalog = await run_lookup(queue)
+    other_catalog = await run_lookup(queue, request="other-lookup")
+    selection = {"kind": "catalog", "result_id": catalog["catalog"]["result_id"], "asins": [ASINS[1]],
+                 "discovery_job_id": catalog["job_id"]}
+    with pytest.raises(OpportunityError, match="目录与任务"):
+        store.create({"keyword": KEYWORD, "selection": {**selection, "result_id": other_catalog["catalog"]["result_id"]}},
+                     request_id="bad-catalog", catalog_owner="owner", queue=queue)
+
+    app = FastAPI()
+    app.include_router(opportunities.router, prefix="/api/v1/opportunities")
+    app.dependency_overrides[opportunities.require_owner] = lambda: SimpleNamespace(id="owner")
+    monkeypatch.setattr(opportunities, "market_opportunity_store", store)
+    monkeypatch.setattr(discovery, "opportunity_discovery_jobs", queue)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        base = "/api/v1/opportunities"
+        created = await client.post(base, json={"keyword": KEYWORD, "selection": selection, "request_id": "new-from-pool"})
+        assert created.status_code == 200, created.text
+        value = created.json()["data"]["opportunity"]
+        assert len(value["references"]) == 1
+        assert value["research_results"][0]["discovery_job_id"] == catalog["job_id"]
+        path = f"{base}/{value['opportunity_id']}/catalog-selection"
+        payload = {"discovery_job_id": catalog["job_id"], "asins": [ASINS[2]], "request_id": "add-more"}
+        absent = await client.post(path, json=payload)
+        assert absent.status_code == 428
+        update = await client.post(path, headers={"If-Match": '"1"'}, json=payload)
+        assert update.status_code == 200, update.text
+        assert len(update.json()["data"]["opportunity"]["research_results"]) == 1
+        retry = await client.post(path, headers={"If-Match": '"1"'}, json=payload)
+        assert retry.status_code == 200 and retry.json()["data"]["reused"]
+        conflict = await client.post(path, headers={"If-Match": '"1"'}, json={**payload, "request_id": "new-tab"})
+        assert conflict.status_code == 409 and conflict.json()["detail"]["code"] == "REVISION_CONFLICT"
     assert len(calls) == 2

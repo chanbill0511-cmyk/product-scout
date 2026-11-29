@@ -11,27 +11,28 @@ from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
 DEMAND_METRICS = {"SEARCH_VOLUME", "UNITS_SOLD", "CONVERSION_RATE"}
 
 
-def _demand_observations(queue, scope, opportunity_id, now):
+def _demand_observations(queue, scope, opportunity, now):
     observations = {}
     for report in MarketImportStore(queue.db.path).list(scope["marketplace"], scope["keyword"]):
         for metric in report["available_metrics"]:
             if _key(metric.get("keyword")) != scope["keyword"] or report.get("data_mode") != "observed":
                 continue
-            observations[metric["metric_id"]] = {
-                **metric, "evidence_id": metric["metric_id"], "import_id": report["import_id"],
+            identity = f'{report["import_id"]}:{metric["metric_id"]}'
+            observations[identity] = {
+                **metric, "evidence_id": identity, "import_id": report["import_id"],
                 "source_declaration": report["source_declaration"], "source_reference": report["source_reference"],
                 "captured_at": report["captured_at"],
             }
-    if opportunity_id:
-        opportunity = queue.store.get(opportunity_id)
-        current = (opportunity or {}).get("research_scope") or {}
+    if opportunity:
+        current = opportunity["research_scope"]
         if all(current.get(key) == value for key, value in scope.items()):
             for item in opportunity["demand_evidence"]:
                 if item.get("scope") != current or not item.get("is_demand_evidence"):
                     continue
                 metric = item.get("metric_snapshot") or {}
                 report = item.get("import_snapshot") or {}
-                identity = metric.get("metric_id") or item["evidence_id"]
+                import_id, metric_id = item.get("import_id"), metric.get("metric_id")
+                identity = f"{import_id}:{metric_id}" if import_id and metric_id else item["evidence_id"]
                 observations.setdefault(identity, {
                     **{key: item.get(key) for key in ("metric", "value", "period", "captured_at", "source_reference", "source_type")},
                     "evidence_id": identity, "import_id": item.get("import_id"), "unit": metric.get("unit"),
@@ -144,6 +145,15 @@ def read_pool(owner, job_id, *, pricing_job_id=None, opportunity_id=None, queue=
     for group in groups:
         for item in group["references"]:
             item["price"] = prices[item["asin"]]
+    opportunity = queue.store.get(opportunity_id) if opportunity_id else None
+    context = None
+    if opportunity:
+        current = opportunity["research_scope"]
+        context = {
+            "opportunity_id": opportunity["opportunity_id"], "keyword": opportunity["keyword"],
+            "revision": opportunity["revision"], "status": opportunity["status"],
+            "matches_query": all(current.get(key) == value for key, value in job["scope"].items()),
+        }
     return {
         "job_id": job_id, "query": job["scope"],
         "search_state": "candidates" if groups else "catalog_empty",
@@ -154,5 +164,6 @@ def read_pool(owner, job_id, *, pricing_job_id=None, opportunity_id=None, queue=
             "has_next_page": bool((result.get("pagination") or {}).get("nextToken")),
         },
         "groups": groups,
-        "demand": _demand_observations(queue, job["scope"], opportunity_id, now),
+        "demand": _demand_observations(queue, job["scope"], opportunity, now),
+        "opportunity": context,
     }

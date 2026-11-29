@@ -7,7 +7,7 @@ from pydantic import Field
 from app.core.selection_db import RevisionConflict, SelectionDatabaseError
 from app.schemas.common import APIResponse
 from app.schemas.opportunity import (
-    ASIN, OpportunityCreate, OpportunityUpdate, ReferenceCreate, ReferenceUpdate, ConceptCreate, DiscoverCatalog, CoverBatch,
+    ASIN, CatalogSelectionBinding, OpportunityCreate, OpportunityUpdate, ReferenceCreate, ReferenceUpdate, ConceptCreate, DiscoverCatalog, CoverBatch,
     SourcingMatchCreate, SourcingMatchUpdate, OpportunityQuoteCreate, OpportunityDemandCreate,
 )
 from app.services.market_opportunity_service import market_opportunity_store, OpportunityError
@@ -109,8 +109,9 @@ async def list_opportunities(status: Optional[str] = Query(default=None, pattern
 
 
 @router.post("")
-async def create_opportunity(payload: OpportunityCreate):
-    return APIResponse(data=market_opportunity_store.create(_body(payload), request_id=payload.request_id), source="manual")
+async def create_opportunity(payload: OpportunityCreate, owner: User = Depends(require_owner)):
+    return APIResponse(data=market_opportunity_store.create(
+        _body(payload), request_id=payload.request_id, catalog_owner=str(owner.id)), source="manual")
 
 
 @router.post("/discover")
@@ -144,6 +145,18 @@ async def profit_screen(opportunity_id: str, payload: ProfitScreenWrite, if_matc
 @router.patch("/{opportunity_id}")
 async def update_opportunity(opportunity_id: str, payload: OpportunityUpdate, if_match: IfMatch = None):
     result = market_opportunity_store.update(opportunity_id, payload.model_dump(mode="json", exclude_unset=True), expected_revision=_revision(if_match))
+    return APIResponse(data=result, source="manual")
+
+
+@router.post("/{opportunity_id}/catalog-selection")
+async def bind_catalog_selection(
+    opportunity_id: str, payload: CatalogSelectionBinding, if_match: IfMatch = None,
+    owner: User = Depends(require_owner),
+):
+    result = market_opportunity_store.bind_catalog_selection(
+        opportunity_id, _body(payload), owner=str(owner.id), expected_revision=_revision(if_match),
+        request_id=payload.request_id,
+    )
     return APIResponse(data=result, source="manual")
 
 

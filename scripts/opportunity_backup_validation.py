@@ -269,6 +269,29 @@ def validate_opportunity_ledger(payloads,revisions):
                 row.get("metric_id") == record["input"].get("metric_id") for row in report.get("available_metrics", [])
             ), "Demand series request source missing")
             continue
+        if operation == "catalog_selection":
+            submitted = record["input"]
+            source = registry["results"].get(entity) or {}
+            asins = submitted.get("asins")
+            require(source.get("operation") == "catalog_search"
+                    and isinstance(submitted.get("discovery_job_id"), str)
+                    and source.get("discovery_job_id") == submitted["discovery_job_id"]
+                    and isinstance(source.get("discovery_result_id"), str)
+                    and isinstance(submitted.get("discovery_owner"), str) and bool(submitted["discovery_owner"])
+                    and isinstance(asins, list) and 1 <= len(asins) <= 20
+                    and all(isinstance(asin, str) for asin in asins) and asins == sorted(set(asins))
+                    and type(record.get("based_on_revision")) is int
+                    and 1 <= record["based_on_revision"] <= revisions[("market_opportunities", owner)],
+                    "Catalog selection request has an invalid snapshot or selection")
+            by_asin = {item["asin"]: item for item in registry["references"].values()}
+            for asin in asins:
+                reference = by_asin.get(asin) or {}
+                require(any(item.get("asin") == asin and item.get("research_result_id") == entity
+                            and item.get("scope") == source["scope"]
+                            for item in [reference, *reference.get("evidence_history", [])]),
+                        "Catalog selection reference missing from current evidence or history")
+                covered[owner]["references"].add(reference["reference_id"])
+            continue
         if operation=='reference':collection=registry['references']
         elif isinstance(operation,str) and operation.startswith('concept:'):collection=registry['versions']
         elif operation=='sourcing_match':collection=registry['matches']

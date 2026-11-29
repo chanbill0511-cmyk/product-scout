@@ -305,13 +305,14 @@ def test_named_import_uses_stored_method_and_values_not_user_overrides(opportuni
 async def test_http_contract_cas_and_unknown_quote_validation(tmp_path, monkeypatch):
     import httpx
     from fastapi import FastAPI
+    from types import SimpleNamespace
     from app.api.v1 import opportunities as opportunity_api
     store = MarketOpportunityStore(tmp_path / "http.sqlite3")
     monkeypatch.setattr(opportunity_api, "market_opportunity_store", store)
     app = FastAPI()
     app.include_router(opportunity_api.router, prefix="/api/v1/opportunities")
-    # This fixture verifies routing/CAS only; the production aggregate router
-    # supplies the existing owner dependency and has separate boundary tests.
+    # This fixture checks the HTTP write contract with an isolated owner identity.
+    app.dependency_overrides[opportunity_api.require_owner] = lambda: SimpleNamespace(id="fixture-owner")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         created = await client.post("/api/v1/opportunities", json={"request_id": "http-create", "keyword": "silicone bags"})
         assert created.status_code == 200

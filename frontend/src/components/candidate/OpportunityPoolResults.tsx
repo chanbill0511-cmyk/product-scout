@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import OpportunityPoolSave from "@/components/candidate/OpportunityPoolSave";
 import ProductImage from "@/components/product/ProductImage";
 import { apiRequest } from "@/lib/api";
 import { currentPrice, filterPool, matchesPrice, priceBounds, PoolFilters, PoolPrice } from "@/lib/opportunityPool";
@@ -38,6 +39,7 @@ function QuoteEvidence({ price, bounds }: { price: PoolPrice; bounds: ReturnType
 export default function OpportunityPoolResults({ initial, filters, opportunityId, lookingUp }: {
   initial: PoolResult; filters: PoolFilters; opportunityId: string; lookingUp: boolean;
 }) {
+  const [selected, setSelected] = useState<string[]>([]);
   const [quoteResult, setQuoteResult] = useState<PoolResult | null>(null);
   const [quoteReadError, setQuoteReadError] = useState("");
   const [quoteReadRetry, setQuoteReadRetry] = useState(0);
@@ -51,7 +53,10 @@ export default function OpportunityPoolResults({ initial, filters, opportunityId
   const { completed } = quotes;
   const keyword = initial.query.keyword;
   useEffect(() => {
-    if (!completed || !["succeeded", "partial", "failed"].includes(completed.status)) return;
+    if (!completed || !["succeeded", "partial", "failed"].includes(completed.status)) {
+      setReadingQuotes(false);
+      return;
+    }
     const controller = new AbortController();
     const params = new URLSearchParams({ pricing_job_id: completed.job_id });
     if (opportunityId) params.set("opportunity_id", opportunityId);
@@ -83,6 +88,8 @@ export default function OpportunityPoolResults({ initial, filters, opportunityId
   const time = Math.max(clock, Date.now());
   const { groups, summary } = filterPool(result.groups, filters, time);
   const bounds = priceBounds(filters);
+  const visible = new Set(groups.flatMap(group => group.references.map(item => item.asin)));
+  const selection = selected.filter(asin => visible.has(asin));
   const allAsins = initial.groups.flatMap(group => group.references.map(item => item.asin));
   const quoteBusy = quotes.busy || readingQuotes;
 
@@ -140,6 +147,9 @@ export default function OpportunityPoolResults({ initial, filters, opportunityId
         <p className="text-sm text-slate-700">{group.reason}</p>
         <ul className="divide-y divide-slate-100">
           {group.references.map(item => <li key={item.asin} className="flex items-start gap-3 py-2">
+            <input className="mt-1.5 size-4 shrink-0" type="checkbox" aria-label={`选择参考 ${item.asin}`}
+              checked={selected.includes(item.asin)} disabled={lookingUp}
+              onChange={() => setSelected(values => values.includes(item.asin) ? values.filter(asin => asin !== item.asin) : [...values, item.asin])} />
             <ProductImage source="amazon" url={item.main_image_url} title={item.title || item.asin} className="h-12 w-12 shrink-0" />
             <div className="min-w-0 text-sm">
               <a className="break-words font-medium text-blue-700 underline" href={`https://www.amazon.com/dp/${item.asin}`}
@@ -154,5 +164,7 @@ export default function OpportunityPoolResults({ initial, filters, opportunityId
         <p className="text-xs text-slate-600">待验证 · {group.missing.join("、")}</p>
       </article>)}
     </div>
+    <OpportunityPoolSave result={initial} opportunityId={opportunityId} asins={selection}
+      hiddenCount={selected.length - selection.length} disabled={lookingUp} />
   </section>;
 }

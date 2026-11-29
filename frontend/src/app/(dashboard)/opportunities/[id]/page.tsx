@@ -738,7 +738,7 @@ export default function OpportunityDetail() {
               关键词研究
             </Link>
             <Link href={opportunityToolHref("/niche-finder")} className="text-blue-700">
-              发现细分市场
+              批量机会池
             </Link>
             <Link href={opportunityToolHref("/competitors")} className="text-blue-700">
               竞品资料

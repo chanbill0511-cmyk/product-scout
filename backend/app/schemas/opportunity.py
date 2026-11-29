@@ -14,11 +14,18 @@ class RequestIdentity(OpportunityModel):
 
 
 ASIN = Annotated[str, Field(pattern=r"^[A-Za-z0-9]{10}$")]
+DiscoveryId = Annotated[str, Field(pattern=r"^[a-f0-9-]{36}$")]
 
 
 class CatalogSelection(OpportunityModel):
     kind: Literal["catalog"]
-    result_id: str = Field(pattern=r"^[a-f0-9-]{36}$")
+    result_id: DiscoveryId
+    discovery_job_id: Optional[DiscoveryId] = None
+    asins: list[ASIN] = Field(min_length=1, max_length=20)
+
+
+class CatalogSelectionBinding(RequestIdentity):
+    discovery_job_id: DiscoveryId
     asins: list[ASIN] = Field(min_length=1, max_length=20)
 
 

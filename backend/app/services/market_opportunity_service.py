@@ -224,7 +224,7 @@ class MarketOpportunityStore:
 
     def save_profit_screen(self, opportunity_id, payload, *, expected_revision, request_id):
         from app.services.opportunity_profit_screen import calculate_profit_screen, screen_context
-        def change(value, data):
+        def change(value, data, _tx):
             version_id = data.get("concept_version_id")
             context, version = screen_context(value, version_id)
             if context is None:
@@ -234,12 +234,19 @@ class MarketOpportunityStore:
             return version_id or "draft", True
         return self._change(opportunity_id, expected_revision, "profit_screen", payload, change, request_id=request_id)
 
-    def create(self, payload, *, request_id):
+    def create(self, payload, *, request_id, catalog_owner=None, queue=None):
         from app.schemas.opportunity import OpportunityCreate
         payload = OpportunityCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
         payload = deepcopy(payload); payload.pop("request_id", None)
         if payload.get("selection") is None:
             payload.pop("selection", None)
+        selection = payload.get("selection") or {}
+        # Preserve the original idempotency signature for legacy catalog selections.
+        if selection.get("kind") == "catalog" and not selection.get("discovery_job_id"):
+            selection.pop("discovery_job_id", None)
+        discovery_owner = catalog_owner if selection.get("discovery_job_id") else None
+        if selection.get("discovery_job_id") and not discovery_owner:
+            raise OpportunityError("DISCOVERY_OWNER_REQUIRED", "请从当前账号重新打开目录结果", 403)
         if not payload.get("name_zh"):
             payload.pop("name_zh", None)
         if payload.get("marketplace", "US") != "US":
@@ -252,7 +259,7 @@ class MarketOpportunityStore:
                 raise OpportunityError("OPPORTUNITY_PURGED", "原机会已清空，请发起新的创建请求", 410)
             previous = tx.get(OPPORTUNITY_REQUESTS, request_key)
             if previous:
-                if previous.payload["signature"] != signature:
+                if previous.payload["signature"] != signature or previous.payload.get("discovery_owner") != discovery_owner:
                     raise OpportunityError("OPPORTUNITY_REQUEST_CONFLICT", "同一请求不能提交不同内容", 409)
                 row = tx.get(OPPORTUNITIES, previous.payload["opportunity_id"])
                 if not row: raise OpportunityError("OPPORTUNITY_TRASHED", "原机会在回收站，请先恢复", 409)
@@ -262,10 +269,14 @@ class MarketOpportunityStore:
                     "status": "active", "references": [], "concepts": [], "sourcing_matches": [],
                     "demand_evidence": [], "research_results": [], "conversions": []}
             if payload.get("selection"):
-                self._seed_discovery(tx, data, payload["selection"], request_id, now)
+                self._seed_discovery(tx, data, payload["selection"], request_id, now,
+                                     discovery_owner=discovery_owner, queue=queue)
             row = tx.insert(OPPORTUNITIES, identity, data, created_at=now)
-            tx.insert(OPPORTUNITY_REQUESTS, request_key, {"opportunity_id": identity, "operation": "create",
-                      "request_id": request_id, "signature": signature, "input": payload}, created_at=now)
+            request = {"opportunity_id": identity, "operation": "create",
+                       "request_id": request_id, "signature": signature, "input": payload}
+            if discovery_owner:
+                request["discovery_owner"] = discovery_owner
+            tx.insert(OPPORTUNITY_REQUESTS, request_key, request, created_at=now)
             return {"opportunity": opportunity_from_document(row), "reused": False}
 
     def _change(self, opportunity_id, expected_revision, operation, payload, change, *, request_id=None):
@@ -284,7 +295,7 @@ class MarketOpportunityStore:
             if document.revision != expected_revision:
                 raise RevisionConflict(expected_revision, document.revision)
             value = opportunity_from_document(document, include_decision=False)
-            entity_id, changed = change(value, payload)
+            entity_id, changed = change(value, payload, tx)
             now = _now()
             row = tx.replace(OPPORTUNITIES, opportunity_id, opportunity_storage_payload(value),
                              expected_revision=document.revision, updated_at=now) if changed else document
@@ -295,7 +306,7 @@ class MarketOpportunityStore:
             return {"opportunity": opportunity_from_document(row), "reused": not changed, "entity_id": entity_id}
 
     def update(self, opportunity_id, payload, *, expected_revision):
-        def change(value, patch):
+        def change(value, patch, _tx):
             for key in ("keyword", "category", "user_scenario", "fulfillment", "status"):
                 if key in patch and patch[key] is None:
                     raise OpportunityError("INVALID_OPPORTUNITY_FIELD", "此字段不能清空为 null")
@@ -318,7 +329,7 @@ class MarketOpportunityStore:
         if existing:
             if _hash(existing) != _hash(record): raise OpportunityError("RESEARCH_RESULT_CONFLICT", "研究原件标识不可覆盖", 409)
             return current
-        def change(value, data):
+        def change(value, data, _tx):
             if data.get("scope") != opportunity_research_scope(value):
                 raise OpportunityError("OPPORTUNITY_SCOPE_CHANGED", "研究范围已变化，请保留原结果并核对", 409)
             old = next((item for item in value["research_results"] if item["snapshot_id"] == data["snapshot_id"]), None)
@@ -349,7 +360,19 @@ class MarketOpportunityStore:
         return {**facts, "reference_id": identity, "asin": asin, "role": data.get("role", "direct"),
                 "note": data.get("note", ""), "research_result_id": source_id, "scope": scope, "added_at": _now()}
 
-    def _seed_discovery(self, tx, data, selection, request_id, stamp):
+    @staticmethod
+    def _catalog_selection_snapshot(result, scope, asins, *, catalog=None):
+        if scope["marketplace"] != "US" or scope["keyword"] != result["scope"]["keyword"]:
+            raise OpportunityError("DISCOVERY_SCOPE_MISMATCH", "保存的关键词须与本次美国站研究一致")
+        if not set(asins).issubset({item["asin"] for item in result["references"]}):
+            raise OpportunityError("ASIN_NOT_IN_RESEARCH", "所选 ASIN 不在该批发现结果中")
+        snapshot = scoped_catalog(result, scope)
+        if catalog:
+            snapshot["discovery_job_id"] = catalog["job_id"]
+            snapshot["discovery_result_id"] = catalog["catalog"]["result_id"]
+        return snapshot
+
+    def _seed_discovery(self, tx, data, selection, request_id, stamp, *, discovery_owner=None, queue=None):
         def record_request(operation, value, entity):
             token = _hash([request_id, operation, entity])
             key = _hash([data["opportunity_id"], operation, token])
@@ -364,16 +387,26 @@ class MarketOpportunityStore:
             data["demand_evidence"].append(record)
             record_request("demand_evidence", metric, record["evidence_id"])
             return
-        source = tx.get(CATALOG_DISCOVERIES, selection["result_id"])
-        if not source or source.payload["expires_at"] <= stamp:
-            raise OpportunityError("DISCOVERY_EXPIRED", "目录结果已过期，请重新查询", 409)
-        if source.payload["keyword"] != _key(data["keyword"]):
-            raise OpportunityError("DISCOVERY_SCOPE_MISMATCH", "保存的关键词须与本次研究一致")
+        catalog = None
+        if discovery_owner:
+            from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
+            catalog, result = (queue or opportunity_discovery_jobs).keyword_catalog(
+                discovery_owner, selection["discovery_job_id"], tx=tx,
+            )
+            if catalog["catalog"]["result_id"] != selection["result_id"]:
+                raise OpportunityError("DISCOVERY_SCOPE_MISMATCH", "所选目录与任务结果不一致")
+        else:
+            source = tx.get(CATALOG_DISCOVERIES, selection["result_id"])
+            if not source or source.payload["expires_at"] <= stamp:
+                raise OpportunityError("DISCOVERY_EXPIRED", "目录结果已过期，请重新查询", 409)
+            if source.payload["keyword"] != _key(data["keyword"]):
+                raise OpportunityError("DISCOVERY_SCOPE_MISMATCH", "保存的关键词须与本次研究一致")
+            if not set(asin.upper() for asin in selection["asins"]).issubset(source.payload["allowed_asins"]):
+                raise OpportunityError("ASIN_NOT_IN_RESEARCH", "所选 ASIN 不在该批发现结果中")
+            result = source.payload["result"]
         asins = list(dict.fromkeys(asin.upper() for asin in selection["asins"]))
-        if not set(asins).issubset(source.payload["allowed_asins"]):
-            raise OpportunityError("ASIN_NOT_IN_RESEARCH", "所选 ASIN 不在该批发现结果中")
         scope = opportunity_research_scope(data)
-        snapshot = scoped_catalog(source.payload["result"], scope)
+        snapshot = self._catalog_selection_snapshot(result, scope, asins, catalog=catalog)
         data["research_results"].append(snapshot)
         for asin in asins:
             value = {"asin": asin, "role": "direct", "research_result_id": snapshot["snapshot_id"]}
@@ -381,28 +414,71 @@ class MarketOpportunityStore:
             data["references"].append(record)
             record_request("reference", value, record["reference_id"])
 
+    @staticmethod
+    def _replace_reference_evidence(previous, record):
+        history = previous.get("evidence_history", [])
+        history.append({key: deepcopy(item) for key, item in previous.items() if key != "evidence_history"})
+        # Replace the prior evidence envelope so manual selections do not retain official fields.
+        previous.clear()
+        previous.update({**record, "evidence_history": history})
+
+    def bind_catalog_selection(self, opportunity_id, payload, *, owner, expected_revision, request_id, queue=None):
+        from app.schemas.opportunity import CatalogSelectionBinding
+        from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
+
+        submitted = CatalogSelectionBinding(**{**payload, "request_id": request_id})
+        data = {"discovery_job_id": submitted.discovery_job_id,
+                "asins": sorted(set(asin.upper() for asin in submitted.asins)), "discovery_owner": owner}
+        queue = queue or opportunity_discovery_jobs
+
+        def change(value, selection, tx):
+            if value.get("status") == "archived":
+                raise OpportunityError("OPPORTUNITY_ARCHIVED", "请先恢复机会，再加入参考", 409)
+            catalog, result = queue.keyword_catalog(owner, selection["discovery_job_id"], tx=tx)
+            scope = opportunity_research_scope(value)
+            asins = selection["asins"]
+            snapshot = next((item for item in value["research_results"]
+                             if item.get("discovery_job_id") == catalog["job_id"] and item.get("scope") == scope), None)
+            changed = snapshot is None
+            if changed:
+                snapshot = self._catalog_selection_snapshot(result, scope, asins, catalog=catalog)
+                value["research_results"].append(snapshot)
+            elif not set(asins).issubset({item["asin"] for item in snapshot["references"]}):
+                raise OpportunityError("ASIN_NOT_IN_RESEARCH", "所选 ASIN 不在该批发现结果中")
+            by_asin = {item["asin"]: item for item in value["references"]}
+            for asin in asins:
+                previous = by_asin.get(asin)
+                if previous and previous.get("research_result_id") == snapshot["snapshot_id"]:
+                    continue
+                source = {"research_result_id": snapshot["snapshot_id"]}
+                if previous:
+                    source.update(role=previous["role"], note=previous.get("note", ""))
+                record = self._reference_record(value, source, asin, scope, previous["reference_id"] if previous else str(uuid.uuid4()))
+                if previous:
+                    self._replace_reference_evidence(previous, record)
+                else:
+                    value["references"].append(record)
+                changed = True
+            return snapshot["snapshot_id"], changed
+
+        return self._change(opportunity_id, expected_revision, "catalog_selection", data, change, request_id=request_id)
+
     def add_reference(self, opportunity_id, payload, *, expected_revision, request_id):
         from app.schemas.opportunity import ReferenceCreate
         payload = ReferenceCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
-        def change(value, data):
+        def change(value, data, _tx):
             asin, scope = data["asin"].upper(), opportunity_research_scope(value)
             previous = next((r for r in value["references"] if r["asin"] == asin), None)
             record = self._reference_record(value, data, asin, scope, previous["reference_id"] if previous else str(uuid.uuid4()))
             if previous:
-                history = previous.get("evidence_history", [])
-                history.append({key: deepcopy(item) for key, item in previous.items() if key != "evidence_history"})
-                # A new observation replaces the current evidence envelope.  In
-                # particular a manual re-selection must not retain old official
-                # attributes, source IDs or relationship claims by dict.update.
-                previous.clear()
-                previous.update({**record, "evidence_history": history})
+                self._replace_reference_evidence(previous, record)
             else:
                 value["references"].append(record)
             return record["reference_id"], True
         return self._change(opportunity_id, expected_revision, "reference", payload, change, request_id=request_id)
 
     def update_reference(self, opportunity_id, reference_id, payload, *, expected_revision):
-        def change(value, data):
+        def change(value, data, _tx):
             item = next((r for r in value["references"] if r["reference_id"] == reference_id), None)
             if item is None: raise OpportunityError("REFERENCE_NOT_FOUND", "参考商品不存在", 404)
             if any(item is None for item in data.values()): raise OpportunityError("INVALID_REFERENCE", "角色或备注不能为 null")
@@ -414,7 +490,7 @@ class MarketOpportunityStore:
     def add_concept(self, opportunity_id, payload, *, expected_revision, request_id, concept_id=None):
         from app.schemas.opportunity import ConceptCreate
         payload = ConceptCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
-        def change(value, data):
+        def change(value, data, _tx):
             scope = opportunity_research_scope(value)
             reference_ids = list(dict.fromkeys(data.get("reference_ids", [])))
             selected = [item for item in value["references"] if item["reference_id"] in reference_ids and item["scope"] == scope and item["role"] != "excluded"]
@@ -463,7 +539,7 @@ class MarketOpportunityStore:
     def add_sourcing_match(self, opportunity_id, payload, *, expected_revision, request_id, verified_source=None):
         from app.schemas.opportunity import SourcingMatchCreate
         payload = SourcingMatchCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
-        def change(value, data):
+        def change(value, data, _tx):
             version = find_concept_version(value, data["concept_version_id"])
             if version is None or version["scope"] != opportunity_research_scope(value):
                 raise OpportunityError("CONCEPT_SCOPE_STALE", "请选择当前研究范围的方案版本")
@@ -500,7 +576,7 @@ class MarketOpportunityStore:
         return self._change(opportunity_id, expected_revision, "sourcing_match", payload, change, request_id=request_id)
 
     def update_sourcing_match(self, opportunity_id, match_id, payload, *, expected_revision):
-        def change(value, data):
+        def change(value, data, _tx):
             match = find_sourcing_match(value, match_id)
             if match is None: raise OpportunityError("SOURCE_MATCH_NOT_FOUND", "供货匹配不存在", 404)
             proposed = {**match, **data}
@@ -517,7 +593,7 @@ class MarketOpportunityStore:
     def add_quote(self, opportunity_id, match_id, payload, *, expected_revision, request_id):
         from app.schemas.opportunity import OpportunityQuoteCreate
         payload = OpportunityQuoteCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
-        def change(value, data):
+        def change(value, data, _tx):
             match = find_sourcing_match(value, match_id)
             if match is None: raise OpportunityError("SOURCE_MATCH_NOT_FOUND", "供货匹配不存在", 404)
             if match["scope"] != opportunity_research_scope(value): raise OpportunityError("CONCEPT_SCOPE_STALE", "旧范围报价只能保留历史，请选择当前方案")
@@ -569,7 +645,7 @@ class MarketOpportunityStore:
     def add_demand_evidence(self, opportunity_id, payload, *, expected_revision, request_id):
         from app.schemas.opportunity import OpportunityDemandCreate
         payload = OpportunityDemandCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
-        def change(value, data):
+        def change(value, data, _tx):
             record = self._demand_record(value, data)
             value["demand_evidence"].append(record)
             return record["evidence_id"], True
@@ -577,7 +653,7 @@ class MarketOpportunityStore:
 
     def bind_demand_series(self, opportunity_id, payload, *, expected_revision, request_id):
         from app.services.opportunity_demand_series import build_demand_series
-        def change(value, data):
+        def change(value, data, _tx):
             evidence = self._demand_record(value, {"source": "market_import", **data})
             series = build_demand_series(evidence)
             existing = value.setdefault("demand_series", [])

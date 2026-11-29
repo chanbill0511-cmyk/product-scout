@@ -6,6 +6,10 @@ export type PoolDemand = {
   evidence_id: string; metric: string; value: number; period: string; captured_at: string; data_cutoff: string;
   source_reference: string; source_declaration: string; state: "positive" | "zero" | "historical";
 };
+export type PoolOpportunity = {
+  opportunity_id: string; keyword: string; revision: number;
+  status: "active" | "watch" | "archived"; matches_query: boolean;
+};
 export type PoolResult = {
   job_id: string;
   query: { marketplace: "US"; keyword: string };
@@ -16,4 +20,5 @@ export type PoolResult = {
   };
   groups: { id: string; title: string; lead_asin: string; reason: string; references: PoolReference[]; missing: string[] }[];
   demand: PoolDemand[];
+  opportunity: PoolOpportunity | null;
 };

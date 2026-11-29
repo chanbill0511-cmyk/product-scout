@@ -49,7 +49,10 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
   }, [restoredBody]);
 
   useEffect(() => {
-    if (!completed?.catalog) return;
+    if (!completed?.catalog) {
+      setReading(false);
+      return;
+    }
     const controller = new AbortController();
     setReading(true);
     setResultError("");
