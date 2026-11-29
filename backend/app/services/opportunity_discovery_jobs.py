@@ -119,11 +119,11 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
             raise ResearchJobError("DISCOVERY_SCOPE_MISMATCH")
         return job, result
 
-    def pricing_result(self, catalog_job, pricing_job_id):
-        job = self._owned_result(catalog_job["owner"], pricing_job_id)
+    def pricing_result(self, catalog_job, pricing_job_id, *, tx=None):
+        job = self._owned_result(catalog_job["owner"], pricing_job_id, tx=tx)
         if job["operation"] != "pricing" or job.get("catalog_job_id") != catalog_job["job_id"]:
             raise ResearchJobError("DISCOVERY_SCOPE_MISMATCH")
-        self._guard(job)
+        self._guard(job, tx=tx)
         if self.public(job)["status"] not in {"succeeded", "partial", "failed"}:
             raise ResearchJobError("RESEARCH_RESULT_NOT_READY")
         return job
@@ -131,11 +131,11 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
     def _owns(self, tx, job, owner):
         return job.get("owner") == owner
 
-    def _guard(self, job):
+    def _guard(self, job, *, tx=None):
         if self.client.credential_scope != job["credential_generation"] or self.service.account() != job["account_scope"]:
             raise ResearchJobError("CREDENTIAL_SCOPE_CHANGED")
         if job.get("catalog_job_id"):
-            self.keyword_catalog(job["owner"], job["catalog_job_id"])
+            self.keyword_catalog(job["owner"], job["catalog_job_id"], tx=tx)
 
     def publish(self, job, result):
         if job["operation"] == "pricing":

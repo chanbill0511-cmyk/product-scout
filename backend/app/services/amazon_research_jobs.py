@@ -49,12 +49,14 @@ class AmazonResearchJobs:
     def public(row):return {key:deepcopy(value) for key,value in row.items() if key not in {'credential_generation','result','account_scope','signature'}}
     def get(self,opportunity_id,job_id):
         return self.public(self._owned_result(opportunity_id,job_id))
-    def _owned_result(self,opportunity_id,job_id):
-        with self.db.read() as tx:
-            row=tx.get(self.namespace,job_id)
-            if not row or not self._owns(tx, row.payload, opportunity_id):
-                raise ResearchJobError('RESEARCH_JOB_NOT_FOUND',404)
-            return row.payload
+    def _owned_result(self,opportunity_id,job_id,*,tx=None):
+        if tx is None:
+            with self.db.read() as read:
+                return self._owned_result(opportunity_id,job_id,tx=read)
+        row=tx.get(self.namespace,job_id)
+        if not row or not self._owns(tx, row.payload, opportunity_id):
+            raise ResearchJobError('RESEARCH_JOB_NOT_FOUND',404)
+        return row.payload
     def _owns(self, tx, job, opportunity_id):
         return job["opportunity_id"] == opportunity_id and tx.get("market_opportunities", opportunity_id) is not None
 

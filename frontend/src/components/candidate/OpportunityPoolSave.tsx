@@ -8,8 +8,8 @@ import { jobPath, opportunityError } from "@/lib/useDiscoveryJob";
 
 type PendingSave = { key: string; body: string; request_id: string };
 
-export default function OpportunityPoolSave({ result, opportunityId, asins, hiddenCount, disabled }: {
-  result: PoolResult; opportunityId: string; asins: string[]; hiddenCount: number; disabled: boolean;
+export default function OpportunityPoolSave({ result, opportunityId, asins, pricingJobId, quotedCount, hiddenCount, disabled }: {
+  result: PoolResult; opportunityId: string; asins: string[]; pricingJobId: string | null; quotedCount: number; hiddenCount: number; disabled: boolean;
 }) {
   const router = useRouter();
   const [current, setCurrent] = useState(result.opportunity);
@@ -23,7 +23,10 @@ export default function OpportunityPoolSave({ result, opportunityId, asins, hidd
   async function save() {
     const resultId = result.catalog_snapshot.result_id;
     if (!resultId || !asins.length || conflict || disabled || lock.current) return;
-    const selection = { discovery_job_id: result.job_id, asins: [...asins].sort() };
+    const selection = {
+      discovery_job_id: result.job_id, asins: [...asins].sort(),
+      ...(pricingJobId ? { pricing_job_id: pricingJobId } : {}),
+    };
     const payload = target ? selection : {
       keyword: result.query.keyword, selection: { kind: "catalog", result_id: resultId, ...selection },
     };
@@ -88,6 +91,7 @@ export default function OpportunityPoolSave({ result, opportunityId, asins, hidd
       <div>
         <p className="font-medium text-slate-900">已选 {asins.length} 个参考 ASIN</p>
         {hiddenCount > 0 && <p className="text-xs text-slate-600">有 {hiddenCount} 个已选参考被筛选隐藏，本次只保存可见选择。</p>}
+        {quotedCount > 0 && <p className="text-xs text-slate-600">同时归档 {quotedCount} 个所选参考的官方观察报价。</p>}
         {target && <p className="break-words text-xs text-slate-600">将官方目录证据加入「{target.keyword}」的参考区。</p>}
         {!target && opportunityId && <p className="text-xs text-slate-600">{current?.status === "archived" ? "当前机会已归档，可另建机会。" :
           current ? "本批关键词与当前机会不同，可另建机会。" : "当前机会不可用，可另建机会。"}</p>}

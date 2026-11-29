@@ -37,3 +37,22 @@ test("expired prices become pending and invalid bounds never qualify for a query
   assert.equal(priceBounds({ min: "", max: "", repeat: false }).active, false);
   assert.equal(priceBounds({ min: "0", max: "", repeat: false }).active, true);
 });
+
+test("comparison requires fresh observations, matching dimensions and packaging, and independent samples", () => {
+  const { comparableQuotes, representativeReferences } = fixture.exports;
+  const spec = { package_quantity: 2, item_dimensions_cm: { length: 20, width: 12, height: 10 } };
+  const row = (asin, family_key, overrides = {}) => ({
+    asin, family_key, is_parent: false, spec, price: { state: "observed", offer_points_usd: [25], expires_at: fresh },
+    ...overrides,
+  });
+  const first = { id: "stacked", references: [row("A", "family-x"), row("A2", "family-x"), row("P", "family-x", { is_parent: true })] };
+  const second = { id: "tray", references: [row("B", "family-y"), row("B2", "family-y"), row("C", "family-z", {
+    spec: { ...spec, package_quantity: 1 },
+  })] };
+  assert.deepEqual(representativeReferences(first, 2).map(item => item.asin), ["A"]);
+  assert.deepEqual(comparableQuotes([first, second], now)[0].map(item => item.reference.asin), ["A", "B"]);
+  assert.deepEqual(comparableQuotes([first, { ...second, references: [row("D", "family-y", {
+    spec: { ...spec, item_dimensions_cm: { length: 20, width: 12 } },
+  })] }], now), []);
+  assert.deepEqual(comparableQuotes([first, second], Date.parse(fresh)), []);
+});

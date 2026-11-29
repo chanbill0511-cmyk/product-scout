@@ -45,6 +45,25 @@ def _lowest_offer_prices(body):
     return prices
 
 
+def pricing_response_rows(component, asins):
+    """Yield verified US response rows and the consumer listing price points."""
+    success = component.get("last_success") or {}
+    responses = (success.get("payload") or {}).get("responses") or []
+    indices = success.get("valid_result_indices") or component.get("valid_result_indices") or []
+    for index in indices:
+        if type(index) is not int or not 0 <= index < len(responses):
+            continue
+        response = responses[index]
+        body = response.get("body") or {}
+        request = response.get("request") or {}
+        asin = body.get("asin") or request.get("asin")
+        market = body.get("marketplaceId") or request.get("marketplaceId")
+        if (asin in asins and market == US_MARKETPLACE_ID and request.get("asin", asin) == asin
+                and request.get("marketplaceId", market) == market
+                and (response.get("status") or {}).get("statusCode") == 200):
+            yield asin, response, _lowest_offer_prices(body)
+
+
 def _price_observations(results, scope, direct_asins, now, history=None, *, include_offer_points=False):
     observations = {}
     attempts = {}
@@ -62,22 +81,8 @@ def _price_observations(results, scope, direct_asins, now, history=None, *, incl
         observed_at = _timestamp(success.get("observed_at"))
         if observed_at and observed_at <= now and component.get("status") in {"available", "partial"}:
             expires_at = _timestamp(success.get("expires_at"))
-            responses = (success.get("payload") or {}).get("responses") or []
-            indices = success.get("valid_result_indices") or component.get("valid_result_indices") or []
-            for index in indices:
-                if type(index) is not int or not 0 <= index < len(responses):
-                    continue
-                response = responses[index]
-                body = response.get("body") or {}
-                request = response.get("request") or {}
-                asin = body.get("asin") or request.get("asin")
-                market = body.get("marketplaceId") or request.get("marketplaceId")
-                if (asin not in requested or market != US_MARKETPLACE_ID or request.get("asin", asin) != asin
-                        or request.get("marketplaceId", market) != market
-                        or (response.get("status") or {}).get("statusCode") != 200):
-                    continue
+            for asin, _, prices in pricing_response_rows(component, requested):
                 successful_asins.add(asin)
-                prices = _lowest_offer_prices(body)
                 state = "no_price" if not prices else "observed" if expires_at and now < expires_at else "historical"
                 point = {
                     "state": state,
@@ -119,22 +124,29 @@ def _price_observations(results, scope, direct_asins, now, history=None, *, incl
 def build_opportunity_decision(opportunity, *, now=None):
     now = now or datetime.now(timezone.utc)
     scope = opportunity["research_scope"]
-    direct = [item for item in opportunity["references"] if item.get("scope") == scope and item.get("role") == "direct"]
+    references = [item for item in opportunity["references"] if item.get("scope") == scope and item.get("role") != "excluded"]
     history = {}
-    prices = _price_observations(opportunity["research_results"], scope, {item["asin"] for item in direct}, now, history=history)
+    prices = _price_observations(opportunity["research_results"], scope, {item["asin"] for item in references}, now, history=history)
     rows = []
-    for item in direct:
+    reference_prices = []
+    for item in references:
+        asin = item["asin"]
         family = None
         if item.get("relationship_verified"):
             parents = item.get("parent_asins") or []
             if len(parents) == 1:
                 family = parents[0]
             elif not parents and item.get("variation_role") == "parent":
-                family = item["asin"]
-        rows.append({"asin": item["asin"], "title": item.get("title"), "brand": item.get("brand"),
-                     "family_asin": family, "price": prices[item["asin"]],
-                     "price_history": [point for _, point in sorted(history.get(item["asin"], {}).items(),
-                                                                  key=lambda pair: pair[0][1], reverse=True)[:12]]})
+                family = asin
+        price = prices[asin]
+        observation = {"asin": asin, "title": item.get("title"), "brand": item.get("brand"),
+                       "family_asin": family, "price": price,
+                       "price_history": [point for _, point in sorted(history.get(asin, {}).items(),
+                                                                    key=lambda pair: pair[0][1], reverse=True)[:12]]}
+        if item.get("role") == "direct":
+            rows.append(observation)
+        elif price["state"] != "unqueried":
+            reference_prices.append(observation)
 
     demand = {"state": "unknown"}
     # List order is the confirmed import/entry order. A newer zero or stale record
@@ -171,6 +183,6 @@ def build_opportunity_decision(opportunity, *, now=None):
         status = "needs_evidence"
     else:
         status = "continue"
-    return {"status": status, "next_step": next_step, "demand": demand, "competitors": rows,
+    return {"status": status, "next_step": next_step, "demand": demand, "competitors": rows, "reference_prices": reference_prices,
             "fresh_price_count": fresh_prices,
             "known_family_count": len({row["family_asin"] for row in rows if row["family_asin"]})}

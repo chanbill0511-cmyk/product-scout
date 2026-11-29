@@ -244,6 +244,8 @@ class MarketOpportunityStore:
         # Preserve the original idempotency signature for legacy catalog selections.
         if selection.get("kind") == "catalog" and not selection.get("discovery_job_id"):
             selection.pop("discovery_job_id", None)
+        if not selection.get("pricing_job_id"):
+            selection.pop("pricing_job_id", None)
         discovery_owner = catalog_owner if selection.get("discovery_job_id") else None
         if selection.get("discovery_job_id") and not discovery_owner:
             raise OpportunityError("DISCOVERY_OWNER_REQUIRED", "请从当前账号重新打开目录结果", 403)
@@ -387,12 +389,12 @@ class MarketOpportunityStore:
             data["demand_evidence"].append(record)
             record_request("demand_evidence", metric, record["evidence_id"])
             return
+        from app.services.opportunity_pool_pricing import attach_pool_pricing
         catalog = None
         if discovery_owner:
             from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
-            catalog, result = (queue or opportunity_discovery_jobs).keyword_catalog(
-                discovery_owner, selection["discovery_job_id"], tx=tx,
-            )
+            queue = queue or opportunity_discovery_jobs
+            catalog, result = queue.keyword_catalog(discovery_owner, selection["discovery_job_id"], tx=tx)
             if catalog["catalog"]["result_id"] != selection["result_id"]:
                 raise OpportunityError("DISCOVERY_SCOPE_MISMATCH", "所选目录与任务结果不一致")
         else:
@@ -413,6 +415,8 @@ class MarketOpportunityStore:
             record = self._reference_record(data, value, asin, scope, str(uuid.uuid4()))
             data["references"].append(record)
             record_request("reference", value, record["reference_id"])
+        if catalog:
+            attach_pool_pricing(data, queue, catalog, selection.get("pricing_job_id"), asins, scope, tx=tx)
 
     @staticmethod
     def _replace_reference_evidence(previous, record):
@@ -425,10 +429,13 @@ class MarketOpportunityStore:
     def bind_catalog_selection(self, opportunity_id, payload, *, owner, expected_revision, request_id, queue=None):
         from app.schemas.opportunity import CatalogSelectionBinding
         from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
+        from app.services.opportunity_pool_pricing import attach_pool_pricing
 
         submitted = CatalogSelectionBinding(**{**payload, "request_id": request_id})
         data = {"discovery_job_id": submitted.discovery_job_id,
                 "asins": sorted(set(asin.upper() for asin in submitted.asins)), "discovery_owner": owner}
+        if submitted.pricing_job_id:
+            data["pricing_job_id"] = submitted.pricing_job_id
         queue = queue or opportunity_discovery_jobs
 
         def change(value, selection, tx):
@@ -459,7 +466,10 @@ class MarketOpportunityStore:
                 else:
                     value["references"].append(record)
                 changed = True
-            return snapshot["snapshot_id"], changed
+            pricing_changed = attach_pool_pricing(
+                value, queue, catalog, selection.get("pricing_job_id"), asins, scope, tx=tx,
+            )
+            return snapshot["snapshot_id"], changed or pricing_changed
 
         return self._change(opportunity_id, expected_revision, "catalog_selection", data, change, request_id=request_id)
 

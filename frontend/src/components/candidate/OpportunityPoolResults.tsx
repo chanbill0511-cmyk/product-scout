@@ -1,10 +1,11 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import OpportunityPoolComparison, { describeSpec } from "@/components/candidate/OpportunityPoolComparison";
 import OpportunityPoolSave from "@/components/candidate/OpportunityPoolSave";
 import ProductImage from "@/components/product/ProductImage";
 import { apiRequest } from "@/lib/api";
-import { currentPrice, filterPool, matchesPrice, priceBounds, PoolFilters, PoolPrice } from "@/lib/opportunityPool";
+import { currentPrice, filterPool, matchesPrice, priceBounds, representativeReferences, PoolFilters, PoolPrice } from "@/lib/opportunityPool";
 import type { PoolResult } from "@/lib/opportunityPoolTypes";
 import { jobPath, opportunityError, useDiscoveryJob } from "@/lib/useDiscoveryJob";
 
@@ -40,6 +41,7 @@ export default function OpportunityPoolResults({ initial, filters, opportunityId
   initial: PoolResult; filters: PoolFilters; opportunityId: string; lookingUp: boolean;
 }) {
   const [selected, setSelected] = useState<string[]>([]);
+  const [compared, setCompared] = useState<string[]>([]);
   const [quoteResult, setQuoteResult] = useState<PoolResult | null>(null);
   const [quoteReadError, setQuoteReadError] = useState("");
   const [quoteReadRetry, setQuoteReadRetry] = useState(0);
@@ -65,7 +67,7 @@ export default function OpportunityPoolResults({ initial, filters, opportunityId
     apiRequest<PoolResult>(`${catalogUrl}/pool?${params}`, { signal: controller.signal })
       .then(data => {
         if (controller.signal.aborted) return;
-        if (data.job_id !== initial.job_id || data.query.keyword !== keyword) throw new Error("Unexpected quote result");
+        if (data.job_id !== initial.job_id || data.pricing_job_id !== completed.job_id || data.query.keyword !== keyword) throw new Error("Unexpected quote result");
         setClock(Date.now());
         setQuoteResult(data);
       })
@@ -90,7 +92,12 @@ export default function OpportunityPoolResults({ initial, filters, opportunityId
   const bounds = priceBounds(filters);
   const visible = new Set(groups.flatMap(group => group.references.map(item => item.asin)));
   const selection = selected.filter(asin => visible.has(asin));
-  const allAsins = initial.groups.flatMap(group => group.references.map(item => item.asin));
+  const comparedGroups = groups.filter(group => compared.includes(group.id));
+  const quoteTargets = [...new Set([...selection, ...initial.groups.flatMap(group =>
+    representativeReferences(group, 2).map(item => item.asin))])];
+  const quotedSelection = groups.flatMap(group => group.references).filter(item =>
+    selection.includes(item.asin) && !!item.price.offer_points_usd?.length);
+  const savedPricingJobId = quotedSelection.length ? result.pricing_job_id : null;
   const quoteBusy = quotes.busy || readingQuotes;
 
   return <section aria-label="目录结果" className="space-y-4">
@@ -103,11 +110,11 @@ export default function OpportunityPoolResults({ initial, filters, opportunityId
           {lookingUp ? " · 正在查询下一轮，以下为已取得的结果" : ""}
         </p>
       </div>
-      {allAsins.length > 0 && <button type="button" className="btn-light" disabled={quoteBusy || lookingUp}
-        onClick={() => void quotes.start({ asins: allAsins })}>核对官方报价</button>}
+      {quoteTargets.length > 0 && <button type="button" className="btn-light" disabled={quoteBusy || lookingUp}
+        onClick={() => void quotes.start({ asins: quoteTargets })}>核对官方报价</button>}
     </div>
-    {allAsins.length > 0 && <div className="space-y-2 text-sm text-slate-700">
-      <p>价格口径为美国站新品消费者商品报价（USD）。运费与套装件数另核。</p>
+    {result.catalog_snapshot.sample_count > 0 && <div className="space-y-2 text-sm text-slate-700">
+      <p>价格口径为美国站新品消费者商品报价（USD）。每个方向核对最多两个去重代表及已勾选参考，运费另核。</p>
       {bounds.active && <p role="status">当前价格范围 {bounds.min === null ? "不限下限" : usd(bounds.min)} – {bounds.max === null ? "不限上限" : usd(bounds.max)}
         {filters.repeat ? " · 复购偏好（待验证）" : ""} · 参考 ASIN 命中 {summary.matching} · 价格待核验 {summary.pending} · 按已知报价排除 {summary.excluded}</p>}
       {!bounds.active && filters.repeat && <p>复购偏好已记录，商品真实复购仍待验证。</p>}
@@ -141,9 +148,18 @@ export default function OpportunityPoolResults({ initial, filters, opportunityId
     {result.search_state === "candidates" && !groups.length && <p role="status" className="rounded-xl border border-slate-200 bg-white p-4 text-sm">
       本批目录有参考，当前价格筛选已排除全部参考。可调整或清除价格范围。
     </p>}
+    <OpportunityPoolComparison groups={comparedGroups} time={time} onClear={() => setCompared([])} />
     <div className="grid gap-4 lg:grid-cols-2">
       {groups.map(group => <article key={group.id} className="min-w-0 space-y-3 rounded-xl border border-slate-200 bg-white p-4">
-        <h3 className="break-words font-semibold text-slate-900">{group.references.some(item => item.asin === group.lead_asin) ? group.title : group.references[0].title || group.references[0].asin}</h3>
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <h3 className="min-w-0 break-words font-semibold text-slate-900">{group.kind === "form" || group.references.some(item => item.asin === group.lead_asin) ? group.title : group.references[0].title || group.references[0].asin}</h3>
+          <button type="button" className="btn-light" aria-pressed={compared.includes(group.id)}
+            disabled={!compared.includes(group.id) && comparedGroups.length >= 3} onClick={() => {
+              const active = comparedGroups.map(item => item.id);
+              setCompared(active.includes(group.id) ? active.filter(id => id !== group.id) : [...active, group.id]);
+            }}>{compared.includes(group.id) ? "移出对比" : "加入对比"}</button>
+        </div>
+        <p className="text-xs text-slate-600">{group.independent_samples} 个目录样本（已合并明确变体）</p>
         <p className="text-sm text-slate-700">{group.reason}</p>
         <ul className="divide-y divide-slate-100">
           {group.references.map(item => <li key={item.asin} className="flex items-start gap-3 py-2">
@@ -157,6 +173,7 @@ export default function OpportunityPoolResults({ initial, filters, opportunityId
               <p className="break-words text-slate-700">{item.title}</p>
               <p className="mt-1 text-xs text-slate-600">观察时间 <time dateTime={item.observed_at}>{item.observed_at.slice(0, 16).replace("T", " ")} UTC</time></p>
               <p className="break-all text-xs text-slate-600">目录证据 {item.source_evidence_id}</p>
+              <p className="mt-1 text-xs text-slate-600">{describeSpec(item.spec)}</p>
               <QuoteEvidence price={currentPrice(item.price, time)} bounds={bounds} />
             </div>
           </li>)}
@@ -165,6 +182,7 @@ export default function OpportunityPoolResults({ initial, filters, opportunityId
       </article>)}
     </div>
     <OpportunityPoolSave result={initial} opportunityId={opportunityId} asins={selection}
-      hiddenCount={selected.length - selection.length} disabled={lookingUp} />
+      pricingJobId={savedPricingJobId} quotedCount={quotedSelection.length}
+      hiddenCount={selected.length - selection.length} disabled={lookingUp || quoteBusy} />
   </section>;
 }

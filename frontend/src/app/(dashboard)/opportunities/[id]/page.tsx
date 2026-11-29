@@ -656,7 +656,7 @@ export default function OpportunityDetail() {
             references={refs}
             images={o.presentation?.reference_images || {}}
             scope={o.research_scope}
-            competitors={o.decision_analysis?.competitors || []}
+            competitors={[...(o.decision_analysis?.competitors || []), ...(o.decision_analysis?.reference_prices || [])]}
             selectedIds={refIds}
             comparableIds={selected?.comparable_reference_ids || []}
             salesUnit={selected?.sales_unit}

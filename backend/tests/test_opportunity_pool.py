@@ -369,3 +369,98 @@ async def test_pool_creates_from_matching_job_and_handles_http_revision_contract
         conflict = await client.post(path, headers={"If-Match": '"1"'}, json={**payload, "request_id": "new-tab"})
         assert conflict.status_code == 409 and conflict.json()["detail"]["code"] == "REVISION_CONFLICT"
     assert len(calls) == 2
+
+
+def test_groups_merge_only_catalog_shape_agreement_after_confirmed_variation_deduplication():
+    from app.services.amazon_market_research_service import normalize_references
+    from app.services.opportunity_pool_service import group_references
+
+    parent = "B012345688"
+    template = deepcopy(FIXTURE["catalog"]["items"][0])
+    items = [{"asin": asin, "productTypes": [{"marketplaceId": MARKET, "productType": "STORAGE_RACK"}],
+              "summaries": [{"marketplaceId": MARKET, "browseClassification": {
+                  "classificationId": "111", "displayName": "Bathroom Organizers",
+              }, "style": "Stackable", "itemName": asin, "packageQuantity": 2}],
+              "dimensions": [{"marketplaceId": MARKET, "item": {
+                  "length": {"unit": "inches", "value": 10}, "width": {"unit": "centimeters", "value": 12},
+                  "height": {"unit": "mm", "value": 110},
+              }}]} for asin in ASINS]
+    for item in items[:2]:
+        item["relationships"] = [{"marketplaceId": MARKET, "relationships": [{"parentAsins": [parent], "type": "VARIATION"}]}]
+    items[2]["summaries"][0]["style"] = " stackable "
+    items[3]["summaries"][0].pop("style")
+    items[3]["dimensions"] = template.get("dimensions") or []
+    payload = {"items": items}
+    evidence = {"source_evidence_id": "catalog_fixture", "evidence_version": "snapshot", "observed_at": "2026-11-29T09:00:00+00:00"}
+    references = normalize_references(payload, evidence, {"marketplace": "US", "keyword": KEYWORD})
+    form, separate = group_references(references, items)
+    assert form["kind"] == "form" and form["title"] == "Bathroom Organizers · Stackable"
+    assert form["independent_samples"] == 2
+    assert [item["family_key"] for item in form["references"]] == [f"family:{parent}", f"family:{parent}", f"asin:{ASINS[2]}"]
+    assert form["references"][0]["spec"]["item_dimensions_cm"] == {"length": 25.4, "width": 12, "height": 11}
+    assert form["references"][0]["spec"]["package_quantity"] == 2
+    assert separate["references"][0]["asin"] == ASINS[3] and separate["kind"] == "asin"
+    # One inconsistent child does not pull the entire family into a form.
+    items[1]["summaries"][0]["style"] = "Tray"
+    assert [group["kind"] for group in group_references(references, items)] == ["family", "form", "asin"]
+
+
+async def test_selected_prices_archive_only_verified_rows_and_deduplicate_with_reference_replay(pool):
+    from app.services.market_opportunity_service import OpportunityError
+    from test_opportunity_backup_integration import backup_module
+
+    queue, store, calls, _ = pool
+    catalog = await run_lookup(queue)
+    pricing = queue.submit_pricing("owner", catalog["job_id"], list(ASINS), "price-batch")
+    pricing = await queue.run_one(pricing["job_id"])
+    assert pricing["status"] == "partial"
+    current = store.create({"keyword": KEYWORD}, request_id="prices-target")["opportunity"]
+    current = store.add_reference(current["opportunity_id"], {"asin": ASINS[0], "role": "benchmark", "note": "keep"},
+                                  expected_revision=current["revision"], request_id="benchmark")["opportunity"]
+    identity = current["opportunity_id"]
+    selection = {"discovery_job_id": catalog["job_id"], "pricing_job_id": pricing["job_id"],
+                 "asins": [ASINS[0], ASINS[2], ASINS[3]]}
+    saved = store.bind_catalog_selection(identity, selection, owner="owner", expected_revision=current["revision"],
+                                         request_id="with-prices", queue=queue)["opportunity"]
+    price_record = saved["research_results"][1]
+    origin = price_record["pool_pricing_origin"]
+    success = price_record["components"]["competitive_summary"]["last_success"]
+    assert origin["job_id"] == pricing["job_id"] and origin["status"] == "partial"
+    assert price_record["reference_asins"] == [ASINS[0]]
+    assert [row["body"]["asin"] for row in success["payload"]["responses"]] == [ASINS[0]]
+    assert saved["decision_analysis"]["reference_prices"][0]["price"]["price_min_usd"] == 25
+    assert saved["decision_analysis"]["fresh_price_count"] == 0  # The selected priced sample remains a benchmark.
+    assert saved["references"][0]["role"] == "benchmark" and saved["references"][0]["note"] == "keep"
+    replay = store.bind_catalog_selection(identity, selection, owner="owner", expected_revision=current["revision"],
+                                          request_id="with-prices", queue=queue)
+    assert replay["reused"] and replay["opportunity"] == saved
+    for request in ("independent-repeat", "another-repeat"):
+        assert store.bind_catalog_selection(identity, selection, owner="owner", expected_revision=saved["revision"],
+                                            request_id=request, queue=queue)["opportunity"] == saved
+    with pytest.raises(OpportunityError, match="同一请求"):
+        store.bind_catalog_selection(identity, {**selection, "pricing_job_id": None}, owner="owner",
+                                    expected_revision=current["revision"], request_id="with-prices", queue=queue)
+    backup_module().inspect_database(store.db.path)
+    assert len(calls) == 3
+
+
+async def test_new_opportunity_quote_binding_checks_catalog_lineage_and_preserves_aged_quotes(pool):
+    queue, store, calls, _ = pool
+    catalog = await run_lookup(queue)
+    pricing = await queue.run_one(queue.submit_pricing("owner", catalog["job_id"], [ASINS[0]], "price-old")["job_id"])
+    other = await run_lookup(queue, request="other-catalog")
+    args = {"catalog_owner": "owner", "queue": queue}
+    selection = {"kind": "catalog", "result_id": catalog["catalog"]["result_id"],
+                 "discovery_job_id": catalog["job_id"], "pricing_job_id": pricing["job_id"], "asins": [ASINS[0]]}
+    size = len(store.list_opportunities())
+    with pytest.raises(ResearchJobError, match="SCOPE_MISMATCH"):
+        store.create({"keyword": KEYWORD, "selection": {**selection, "discovery_job_id": other["job_id"],
+                      "result_id": other["catalog"]["result_id"]}}, request_id="cross-job", **args)
+    assert len(store.list_opportunities()) == size
+    saved = store.create({"keyword": KEYWORD, "selection": selection}, request_id="new-prices", **args)["opportunity"]
+    assert saved["decision_analysis"]["competitors"][0]["price"]["price_min_usd"] == 25
+    from app.services.opportunity_decision import build_opportunity_decision
+    later = datetime.now(timezone.utc) + timedelta(minutes=16)
+    assert build_opportunity_decision(saved, now=later)["competitors"][0]["price"]["state"] == "historical"
+    assert store.create({"keyword": KEYWORD, "selection": selection}, request_id="new-prices", **args)["reused"]
+    assert len(calls) == 3

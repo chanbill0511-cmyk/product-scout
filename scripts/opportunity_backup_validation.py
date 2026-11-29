@@ -80,6 +80,45 @@ def research_record(record,owner):
     return references
 
 
+def validate_pool_pricing(record, payloads):
+    origin = record.get("pool_pricing_origin")
+    if origin is None:
+        return
+    component = (record.get("components") or {}).get("competitive_summary") or {}
+    evidence = component.get("last_success") or {}
+    rows = (evidence.get("payload") or {}).get("responses") or []
+    asins = record.get("reference_asins")
+    require(record.get("operation") == "pricing" and isinstance(origin, dict)
+            and isinstance(origin.get("job_id"), str) and isinstance(origin.get("snapshot_id"), str)
+            and isinstance(origin.get("payload_hash"), str) and bool(re.fullmatch(r"[0-9a-f]{64}", origin["payload_hash"]))
+            and origin.get("status") in {"succeeded", "partial"}
+            and isinstance(asins, list) and 1 <= len(asins) <= 20 and all(isinstance(asin, str) for asin in asins)
+            and asins == sorted(set(asins)) and len(rows) == len(asins)
+            and component.get("status") == "available" and component.get("marketplace") == "US"
+            and (component.get("inputs") or {}).get("asins") == asins
+            and evidence.get("valid_result_indices") == list(range(len(asins))),
+            "Opportunity pool pricing snapshot scope is invalid")
+    for asin, row in zip(asins, rows):
+        body, request = row.get("body") or {}, row.get("request") or {}
+        require((body.get("asin") or request.get("asin")) == asin and request.get("asin", asin) == asin
+                and (body.get("marketplaceId") or request.get("marketplaceId")) == "ATVPDKIKX0DER"
+                and (row.get("status") or {}).get("statusCode") == 200,
+                "Opportunity pool pricing row scope is invalid")
+    job = payloads.get(("opportunity_discovery_jobs", origin["job_id"]))
+    if job:
+        original = job.get("result") or {}
+        success = ((original.get("components") or {}).get("competitive_summary") or {}).get("last_success") or {}
+        source_rows = (success.get("payload") or {}).get("responses") or []
+        verified = [source_rows[i] for i in success.get("valid_result_indices") or []
+                    if type(i) is int and 0 <= i < len(source_rows)]
+        require(original.get("snapshot_id") == origin["snapshot_id"] and success.get("payload_hash") == origin["payload_hash"]
+                and evidence.get("source_evidence_id") == success.get("source_evidence_id")
+                and evidence.get("observed_at") == success.get("observed_at")
+                and evidence.get("expires_at") == success.get("expires_at")
+                and all((job.get("scope") or {}).get(key) == record["scope"].get(key) for key in ("marketplace", "keyword"))
+                and all(row in verified for row in rows), "Opportunity pool pricing differs from the official observation")
+
+
 def resolved_request(request,job):
     parameters=deepcopy(request['submitted_parameters']);operation=request['operation']
     if operation=='catalog_search':
@@ -141,7 +180,9 @@ def validate_opportunity_ledger(payloads,revisions):
         require(value.get('schema')=='market_opportunity.v1' and value.get('opportunity_id')==identity and value.get('marketplace')=='US','Invalid opportunity document')
         require(type(value.get('scope_version')) is int and value['scope_version']>=1,'Invalid opportunity scope version')
         results=keyed(value.get('research_results'),'snapshot_id')
-        for record in results.values():research_record(record,identity)
+        for record in results.values():
+            research_record(record,identity)
+            validate_pool_pricing(record,payloads)
         references=keyed(value.get('references'),'reference_id')
         def reference(item):
             require(scope_ok(item.get('scope'),identity),'Reference scope mismatch')

@@ -1,3 +1,5 @@
+import type { PoolGroup, PoolReference, PoolSpec } from "@/lib/opportunityPoolTypes";
+
 export type PoolFilters = { min: string; max: string; repeat: boolean };
 export const emptyPoolFilters: PoolFilters = { min: "", max: "", repeat: false };
 
@@ -47,4 +49,36 @@ export function filterPool<T extends { references: { price: PoolPrice }[] }>(gro
     return references.length ? [{ ...group, references: references as T["references"] }] : [];
   });
   return { groups: visible, summary };
+}
+
+export function priceSpecKey(spec: PoolSpec) {
+  const { package_quantity: count, item_dimensions_cm: { length, width, height } } = spec;
+  return count && length && width && height ? [count, length, width, height].join(":") : null;
+}
+
+export function representativeReferences(group: PoolGroup, limit: number) {
+  const families = new Set<string>();
+  return group.references.filter(item => !item.is_parent)
+    .sort((a, b) => Number(!!priceSpecKey(b.spec)) - Number(!!priceSpecKey(a.spec)))
+    .filter(item => {
+      if (families.has(item.family_key)) return false;
+      families.add(item.family_key);
+      return true;
+    }).slice(0, limit);
+}
+
+export function comparableQuotes(groups: PoolGroup[], time: number) {
+  const bySpec = new Map<string, { group: PoolGroup; reference: PoolReference }[]>();
+  for (const group of groups) {
+    for (const reference of group.references) {
+      const key = priceSpecKey(reference.spec);
+      const price = currentPrice(reference.price, time);
+      if (!key || reference.is_parent || price.state !== "observed" || !price.offer_points_usd?.length) continue;
+      const rows = bySpec.get(key) || [];
+      if (rows.some(row => row.reference.family_key === reference.family_key)) continue;
+      rows.push({ group, reference });
+      bySpec.set(key, rows);
+    }
+  }
+  return [...bySpec.values()].filter(rows => new Set(rows.map(row => row.group.id)).size > 1);
 }
