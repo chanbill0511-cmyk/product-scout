@@ -72,21 +72,13 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
     return () => controller.abort();
   }, [completed, opportunityId, resultRetry]);
 
-  const legacyQuery = new URLSearchParams();
-  if (keyword.trim()) legacyQuery.set("keyword", keyword.trim());
-  if (opportunityId) legacyQuery.set("opportunity_id", opportunityId);
-  if (returnTo) legacyQuery.set("return_to", returnTo);
-
   return <main className="mx-auto max-w-6xl space-y-5">
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div>
         <h1 className="text-3xl font-bold text-slate-900">批量机会池</h1>
         <p className="mt-1 text-sm text-slate-600">用关键词查找 Amazon 美国站商品参考。</p>
       </div>
-      <div className="flex flex-wrap gap-3 text-sm">
-        {returnTo && <Link className="btn-light" href={returnTo}>返回当前机会</Link>}
-        <Link className="btn-light" href={`/niche-finder/legacy?${legacyQuery}`}>旧版研究与竞品导入</Link>
-      </div>
+      {returnTo && <Link className="btn-light" href={returnTo}>返回当前机会</Link>}
     </header>
 
     <form className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5" onSubmit={event => {
