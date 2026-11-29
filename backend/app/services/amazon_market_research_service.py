@@ -206,6 +206,7 @@ class AmazonMarketResearchService:
                 from app.services.amazon_official_evidence_service import amazon_official_evidence_service
                 self.official_service=amazon_official_evidence_service
             for asin in parameters['asins']:
+                review_options = {'include_review_impact': True} if parameters.get('include_review_impact') else {}
                 async def enrich(asin=asin):
                     async def nested(bundle):
                         record['components']['reference_'+asin]['checkpoint']=deepcopy(bundle)
@@ -215,8 +216,8 @@ class AmazonMarketResearchService:
                             existing={x['reference_id']:x for x in record['references']}
                             existing.update({x['reference_id']:x for x in references});record['references']=list(existing.values())
                         await emit()
-                    return await self.official_service.refresh(asin=asin,marketplace='US',on_component=nested)
-                component=await collect('reference_'+asin,dict(asin=asin),enrich,timedelta(hours=1))
+                    return await self.official_service.refresh(asin=asin,marketplace='US',on_component=nested,**review_options)
+                component=await collect('reference_'+asin,dict(asin=asin,**review_options),enrich,timedelta(hours=1))
                 evidence=component.get('last_success')
                 if evidence:
                     bundle=evidence['payload']

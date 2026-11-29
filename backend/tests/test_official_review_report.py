@@ -1,0 +1,103 @@
+import asyncio
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from app.services import official_review_reports as reports
+from app.services.opportunity_review_insights import _review_trends
+from app.core.selection_db import SelectionDB
+
+ASIN = "B0FYLYCM5X"
+
+
+def feedback(snapshot="first"):
+    def topic(index, topic, polarity, mentions, impact, *, kind="item_review_topics", entity=ASIN):
+        return {
+            "collection": "review_topics", "topic": topic, "sentiment": polarity, "entity_type": "asin",
+            "entity_id": entity, "index": index, "observed_at": "2026-11-29T00:00:00Z",
+            "metrics": {"asin": {"numberOfMentions": mentions, "starRatingImpact": impact},
+                        "parent_asin": {"numberOfMentions": 900}},
+            "evidence_id": "source-" + kind, "historical": False, "endpoint": kind,
+        }
+
+    return {"asin": ASIN, "snapshot_id": snapshot, "component_key": "reference_" + ASIN,
+            "statuses": {"review_topics": "observed", "review_impact": "observed", "review_trends": "unavailable"},
+            "topics": [
+                topic(0, "Organizing Capabilities", "positive", 17, .4),
+                topic(1, "Organizing Capabilities", "positive", 17, .4, kind="item_review_topics_impact"),
+                topic(2, "Stability", "negative", 15, -.06),
+                topic(3, "Durability", "negative", 7, -1.3, kind="item_review_topics_impact"),
+                topic(4, "Wrong subject", "negative", 999, -9, entity="B012345678"),
+            ]}
+
+
+def test_report_priority_deduplicates_both_rankings_and_uses_own_metrics(tmp_path):
+    db = SelectionDB(tmp_path / "reports.sqlite3")
+    report = reports.read_report(db, "owner", ["credential", {}], feedback())
+    assert report["mode"] == "rules" and report["available_topics"] == 3
+    assert report["strengths"][0]["label"] == "收纳整理"
+    assert report["strengths"][0]["mentions"] == 17
+    assert report["strengths"][0]["orders"] == ["impact", "mentions"]
+    assert [row["priority"] for row in report["pain_points"]] == [["提及最多"], ["评分影响突出"]]
+    assert report["pain_points"][1]["selection"]["index"] == 3
+
+
+@pytest.mark.asyncio
+async def test_report_cache_shared_by_same_owner_evidence_not_outer_job(monkeypatch, tmp_path):
+    db = SelectionDB(tmp_path / "reports.sqlite3")
+    calls = []
+
+    async def interpret(facts):
+        calls.append(facts)
+        await asyncio.sleep(0)
+        return {"items": [{"id": row["id"], "label": "收纳与使用体验", "insight": "买家关心商品使用体验。",
+                           "hypothesis": "核对设计是否易用。", "action": "请供应商提供样品并试装。"} for row in facts]
+                + [{"id": "unknown", "label": "禁止接受"}]}
+
+    monkeypatch.setattr(reports, "external_calls_disabled", lambda: False)
+    monkeypatch.setattr(reports, "local_interpret", interpret)
+    authority = ["credential", {}]
+    results = await asyncio.gather(
+        reports.generate_report(db, "owner", authority, feedback()),
+        reports.generate_report(db, "owner", authority, feedback("second")),
+    )
+    assert len(calls) == 1
+    assert results[0]["mode"] == "ai" and results[0]["model_state"] == "complete"
+    assert results[0]["report_id"] == results[1]["report_id"]
+    assert results[1]["strengths"][0]["selection"]["snapshot_id"] == "second"
+    assert reports.read_report(db, "other", authority, feedback())["mode"] == "rules"
+    assert reports.read_report(db, "owner", ["new", {}], feedback())["mode"] == "rules"
+
+
+@pytest.mark.asyncio
+async def test_invalid_model_output_preserves_observations_and_allows_retry(monkeypatch, tmp_path):
+    db = SelectionDB(tmp_path / "reports.sqlite3")
+    async def interpret(facts):
+        return {"items": [{"id": facts[0]["id"], "label": "收纳", "insight": "销量900件",
+                           "hypothesis": "实际", "action": "实际"}]}
+    monkeypatch.setattr(reports, "local_interpret", interpret)
+    monkeypatch.setattr(reports, "external_calls_disabled", lambda: False)
+    result = await reports.generate_report(db, "owner", ["credential", {}], feedback())
+    assert result["mode"] == "rules" and result["model_state"] == "unavailable"
+    assert result["strengths"][0]["mentions"] == 17
+    assert reports.read_report(db, "owner", ["credential", {}], feedback())["model_state"] is None
+
+
+def test_trends_keep_exact_asin_dates_and_zero_and_ignore_parent_facts():
+    now = datetime(2026, 11, 30, tzinfo=timezone.utc)
+    evidence = {"source_evidence_id": "trend", "observed_at": (now-timedelta(hours=1)).isoformat(),
+                "expires_at": (now+timedelta(days=1)).isoformat(),
+                "payload": {"asin": ASIN, "marketplaceId": "ATVPDKIKX0DER", "reviewTrends": {"positiveTopics": [
+                    {"topic": "Organizing Capabilities", "trendMetrics": [
+                        {"dateRange": {"startDate": "2026-08-01", "endDate": "2026-08-31"},
+                         "asinMetrics": {"occurrencePercentage": 0}, "parentAsinMetrics": {"occurrencePercentage": 32}},
+                        {"dateRange": {"startDate": "2026-10-01", "endDate": "2026-10-31"},
+                         "asinMetrics": {"occurrencePercentage": 22.6}},
+                    ]}
+                ]}}}
+    points = _review_trends(evidence, ASIN, now)[0]["points"]
+    assert [(row["start"], row["value"]) for row in points] == [("2026-08-01", 0), ("2026-10-01", 22.6)]
+    foreign = deepcopy(evidence)
+    foreign["payload"]["asin"] = "B012345678"
+    assert _review_trends(foreign, ASIN, now) == []

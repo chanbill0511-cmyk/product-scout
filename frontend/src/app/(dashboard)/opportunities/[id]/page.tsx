@@ -37,6 +37,7 @@ export default function OpportunityDetail() {
   const [reuseReadFailed, setReuseReadFailed] = useState(false);
   const [researchEntry, setResearchEntry] = useState<{ value: string } | null>(null);
   const [reviewAsin, setReviewAsin] = useState("");
+  const [reviewKickoff, setReviewKickoff] = useState(0);
   const [comparableRefIds, setComparableRefIds] = useState<string[]>([]);
   const rev = useRef(0);
   const routeOpRef=useRef(opId);routeOpRef.current=opId;
@@ -100,6 +101,7 @@ export default function OpportunityDetail() {
     const review = (query.get("review_asin") || "").toUpperCase();
     const validReview = (value.references || []).some((ref: any) => ref.asin === review && ref.role !== "excluded" && sameOpportunityScope(ref.scope, value.research_scope));
     setReviewAsin(validReview ? review : "");
+    setReviewKickoff(0);
     setPendingAnchor((["opportunity-settings","opportunity-references","opportunity-demand","opportunity-concepts","opportunity-sourcing","opportunity-candidate","opportunity-research"].includes(anchor || "") || anchor === "opportunity-feedback" && validReview) ? anchor || "" : "");
     const entry = query.get("decision_research");
     setResearchEntry(entry ? { value: entry } : null);
@@ -127,6 +129,7 @@ export default function OpportunityDetail() {
   };
   const showReviews = (asin: string) => {
     setReviewAsin(asin);
+    setReviewKickoff(asin ? 1 : 0);
     const current = new URL(window.location.href);
     if (asin) current.searchParams.set("review_asin", asin);
     else {
@@ -523,7 +526,7 @@ export default function OpportunityDetail() {
       setConceptError("此方案版本来自旧研究范围。主题引用已清空；新版本保存前请重新选择当前范围的研究依据。");
     }
   };
-  const addTopicSelection = (selection: any) => {
+  const addTopicSelection = (selection: any, hypothesis?: string) => {
     if (!selection?.snapshot_id || !selection?.component_key || !Number.isInteger(selection.index) || selection.index < 0) return;
     const asin = String(selection.component_key).startsWith("reference_") ? String(selection.component_key).slice("reference_".length) : "";
     const reference = refs.find((item: any) => item.asin === asin && item.role !== "excluded" && refIds.includes(item.reference_id));
@@ -537,6 +540,16 @@ export default function OpportunityDetail() {
       return;
     }
     setTopicSelections((items) => items.some((item) => sameTopicSelection(item, selection)) ? items : [...items, selection]);
+    const draft = hypothesis?.trim();
+    if (draft) {
+      const line = `待验证：${draft}`;
+      if (!diff.includes(line) && diff.trim().length + line.length + 1 <= 3000) {
+        setDiff((current) => current.includes(line) ? current : [current.trim(), line].filter(Boolean).join("\n"));
+      } else if (!diff.includes(line)) {
+        setNotice("主题已加入草稿。差异化说明已接近字数上限，可整理后补充核验动作。");
+        return;
+      }
+    }
     setNotice("主题已加入方案草稿；保存方案版本后才会归档。");
   };
   const removeTopicSelection = (selection: any) => setTopicSelections((items) => items.filter((item) => !sameTopicSelection(item, selection)));
@@ -694,7 +707,7 @@ export default function OpportunityDetail() {
             reviewAsin={reviewAsin}
             onShowReviews={showReviews}
             renderReviews={(objectAsin) => <OpportunityOfficialReview key={`${opId}:${objectAsin}`} asin={objectAsin}
-              opportunityId={opId} busy={busy || reuseBusy || conflict} write={write} onReload={load} onClose={() => showReviews("")}
+              opportunityId={opId} kickoff={reviewKickoff} busy={busy || reuseBusy || conflict} write={write} onReload={load} onClose={() => showReviews("")}
               onAdopt={refs.some((ref: any) => ref.asin === objectAsin && refIds.includes(ref.reference_id)) ? addTopicSelection : undefined}
               selectedTopics={topicSelections} />}
             onSourcing={() => openOpportunityNextStep("SOURCE_MISSING")}
@@ -765,7 +778,7 @@ export default function OpportunityDetail() {
               竞品资料
             </Link>
             <Link href={opportunityToolHref("/review-analyzer")} className="text-blue-700">
-              手动分析评论文件
+              独立评论分析
             </Link>
           </div>
         </section>

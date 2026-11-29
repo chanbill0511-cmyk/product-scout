@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import OpportunityToolContext from "@/components/research/OpportunityToolContext";
+import { StandaloneOfficialReview } from "@/components/candidate/OfficialReviewPanel";
 import { apiFetch as fetch } from "@/lib/api";
 import {
   MessageSquare,
@@ -73,8 +74,14 @@ const DEFAULT_MOCK_REVIEWS = `{"rating": 5, "title": "Great product!", "content"
 {"rating": 1, "title": "Terrible quality", "content": "Leaked on first use, returned immediately.", "date": "2025-10-05"}`;
 
 export default function ReviewAnalyzerPage() {
+  const [mode, setMode] = useState<"official" | "manual">("official");
+  const [submittedAsin, setSubmittedAsin] = useState("");
+  const [attempt, setAttempt] = useState(0);
   const [asin, setAsin] = useState("");
-  useEffect(() => { const value=new URLSearchParams(window.location.search).get("asin");if(value)setAsin(value.toUpperCase()); }, []);
+  useEffect(() => {
+    const value = (new URLSearchParams(window.location.search).get("asin") || "").toUpperCase();
+    if (/^[A-Z0-9]{10}$/.test(value)) { setAsin(value); setSubmittedAsin(value); }
+  }, []);
   const [reviewsText, setReviewsText] = useState("");
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<AnalysisResult | null>(null);
@@ -197,8 +204,31 @@ export default function ReviewAnalyzerPage() {
       {/* Header */}
       <div className="mb-6">
         <h2 className="text-3xl font-bold text-slate-900">评论分析</h2>
-        <p className="text-slate-500 mt-1">分析手动粘贴的评论。官方主题可在「发现商品」或「市场与竞品」的商品旁核对。</p>
+        <p className="text-slate-500 mt-1">输入美国站商品 ASIN，整理官方评价主题、痛点和可验证的改进方向。</p>
       </div>
+
+      <nav className="mb-4 flex flex-wrap gap-2" aria-label="评论分析方式">
+        <button type="button" aria-pressed={mode === "official"} className={mode === "official" ? "btn-dark" : "btn-light"} onClick={() => setMode("official")}>按 ASIN 分析</button>
+        <button type="button" aria-pressed={mode === "manual"} className={mode === "manual" ? "btn-dark" : "btn-light"} onClick={() => setMode("manual")}>粘贴评论</button>
+      </nav>
+      {mode === "official" ? <div className="space-y-4">
+        <form className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4" onSubmit={event => {
+          event.preventDefault();
+          const value = asin.trim().toUpperCase();
+          if (!/^[A-Z0-9]{10}$/.test(value)) return;
+          const url = new URL(window.location.href);
+          url.searchParams.set("asin", value);
+          window.history.replaceState(window.history.state, "", url.pathname + url.search);
+          setSubmittedAsin(value);
+          setAttempt(current => current + 1);
+        }}>
+          <label className="min-w-0 flex-1 text-sm font-medium">美国站 ASIN
+            <input className="field mt-1 w-full" value={asin} onChange={event => setAsin(event.target.value.toUpperCase())} maxLength={10} required placeholder="例如 B0FYLYCM5X" />
+          </label>
+          <button className="btn-dark" disabled={!/^[A-Z0-9]{10}$/.test(asin.trim())}>分析此 ASIN</button>
+        </form>
+        {submittedAsin && <StandaloneOfficialReview key={submittedAsin} asin={submittedAsin} kickoff={attempt} />}
+      </div> : <>
 
       {/* Input Section */}
       <div className="bg-white rounded-xl border border-slate-200 p-6 mb-6">
@@ -529,6 +559,7 @@ export default function ReviewAnalyzerPage() {
           </div>
         </div>
       )}
+      </>}
     </div>
   );
 }

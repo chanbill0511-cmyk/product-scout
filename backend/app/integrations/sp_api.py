@@ -619,6 +619,7 @@ class SPAPIClient:
     async def get_customer_feedback_component_official(self, operation: str, *, marketplace_id: str, entity_id: str):
         paths = {
             "item_review_topics": ("items", "reviews/topics"),
+            "item_review_topics_impact": ("items", "reviews/topics"),
             "item_review_trends": ("items", "reviews/trends"),
             "browse_node_review_topics": ("browseNodes", "reviews/topics"),
             "browse_node_review_trends": ("browseNodes", "reviews/trends"),
@@ -632,6 +633,8 @@ class SPAPIClient:
         params = {"marketplaceId": marketplace_id}
         if operation in {"item_review_topics", "browse_node_review_topics"}:
             params["sortBy"] = "MENTIONS"
+        elif operation == "item_review_topics_impact":
+            params["sortBy"] = "STAR_RATING_IMPACT"
         result = await self._feedback_request(
             f"/customerFeedback/2024-06-01/{prefix}/{entity_id}/{suffix}",
             params=params, base_url=self._endpoint_for_marketplace(marketplace_id))

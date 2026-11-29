@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import json
+from math import isfinite
 import re
 
 import httpx
@@ -16,6 +17,12 @@ ENDPOINTS = {
     "return_topics": ("browse_node_return_topics", "browse_node"),
 }
 
+RANKED_ENDPOINTS = {
+    "review_topics": ENDPOINTS["review_topics"],
+    "review_impact": ("item_review_topics_impact", "asin"),
+    "return_topics": ENDPOINTS["return_topics"],
+}
+
 
 def _project(record, asin, now, *, archived=False):
     if record.get("operation") != "reference_enrichment":
@@ -28,7 +35,8 @@ def _project(record, asin, now, *, archived=False):
     if bundle and (bundle.get("asin") != asin or bundle.get("marketplace") != "US"):
         return None
     topics, statuses, errors = [], {}, {}
-    for collection, (endpoint, entity_type) in ENDPOINTS.items():
+    for bucket, (endpoint, entity_type) in RANKED_ENDPOINTS.items():
+        collection = "review_topics" if bucket == "review_impact" else bucket
         nested = (bundle.get("components") or {}).get(endpoint) or {}
         evidence = nested.get("last_success") or {}
         entity = asin if entity_type == "asin" else bundle.get("browse_node_id")
@@ -39,11 +47,10 @@ def _project(record, asin, now, *, archived=False):
             state = "observed" if now < expires and nested.get("status") in {"available", "empty", "partial"} else "historical"
             rows = bundle.get(collection)
             if isinstance(rows, list):
+                rows = [(index, topic) for index, topic in enumerate(rows) if isinstance(topic, dict) and topic.get("endpoint") == endpoint]
                 if not rows and state == "observed":
                     state = "empty"
-                for index, topic in enumerate(rows):
-                    if not isinstance(topic, dict):
-                        continue
+                for index, topic in rows:
                     label = topic.get("topic")
                     if (not isinstance(label, str) or not label.strip() or topic.get("entity_id") != entity
                             or topic.get("entity_type") != entity_type or topic.get("endpoint") != endpoint
@@ -53,16 +60,53 @@ def _project(record, asin, now, *, archived=False):
                     topics.append({"topic": label, "collection": collection, "index": index, "topic_id": topic.get("topic_id"),
                                    "sentiment": topic.get("sentiment"), "entity_id": entity, "entity_type": entity_type,
                                    "metrics": topic.get("metrics"), "evidence_id": evidence_id, "observed_at": evidence["observed_at"],
-                                   "report_period": topic.get("report_period"),
+                                   "report_period": topic.get("report_period"), "endpoint": endpoint,
                                    "historical": state == "historical"})
             else:
                 state = "unavailable"
-        statuses[collection] = state
+        statuses[bucket] = state
         error = (nested.get("last_attempt") or component.get("last_attempt") or {}).get("error_code")
         if isinstance(error, str) and re.fullmatch(r"[A-Z0-9_]{1,80}", error):
-            errors[collection] = error
+            errors[bucket] = error
+    trend_component = (bundle.get("components") or {}).get("item_review_trends") or {}
+    trend_evidence = trend_component.get("last_success") or {}
+    trends = _review_trends(trend_evidence, asin, now) if trend_component.get("status") in {"available", "empty"} else []
+    statuses["review_trends"] = "observed" if trends else "empty" if trend_component.get("status") == "empty" else "unavailable"
     return {"asin": asin, "snapshot_id": record.get("snapshot_id"), "component_key": key, "archived": archived,
-            "topics": topics, "statuses": statuses, "errors": errors, "partial": component.get("status") == "partial"}
+            "topics": topics, "trends": trends, "statuses": statuses, "errors": errors, "partial": component.get("status") == "partial"}
+
+
+def _review_trends(evidence, asin, now):
+    payload = evidence.get("payload") or {}
+    observed = _timestamp(evidence.get("observed_at"))
+    expires = _timestamp(evidence.get("expires_at"))
+    if (payload.get("asin") != asin or payload.get("marketplaceId") != US_MARKETPLACE_ID
+            or not evidence.get("source_evidence_id") or not observed or not expires or not observed <= now < expires):
+        return []
+    results = []
+    body = payload.get("reviewTrends") or {}
+    for name, polarity in (("positiveTopics", "positive"), ("negativeTopics", "negative")):
+        for item in body.get(name, []) if isinstance(body, dict) and isinstance(body.get(name), list) else []:
+            if not isinstance(item, dict) or not isinstance(item.get("topic"), str):
+                continue
+            points = {}
+            for raw in item.get("trendMetrics") or []:
+                if not isinstance(raw, dict):
+                    continue
+                period, metrics = raw.get("dateRange") or {}, raw.get("asinMetrics") or {}
+                if not isinstance(period, dict) or not isinstance(metrics, dict):
+                    continue
+                start, end = _timestamp(period.get("startDate")), _timestamp(period.get("endDate"))
+                value = metrics.get("occurrencePercentage")
+                if start and end and start <= end <= now and type(value) in (float, int) and isfinite(value) and 0 <= value <= 100:
+                    pair = (start.date().isoformat(), end.date().isoformat())
+                    points.setdefault(pair, set()).add(value)
+            valid = [{"start": start, "end": end, "value": next(iter(values))}
+                     for (start, end), values in sorted(points.items()) if len(values) == 1]
+            if valid:
+                results.append({"topic": item["topic"], "sentiment": polarity, "points": valid[-6:],
+                                "evidence_id": evidence["source_evidence_id"], "observed_at": evidence.get("observed_at")})
+    return results
 
 
 def opportunity_feedback(queue, opportunity_id, asin, job_id=None):
@@ -82,10 +126,30 @@ def opportunity_feedback(queue, opportunity_id, asin, job_id=None):
         result = job.get("result") or {}
         archived = any(item.get("snapshot_id") == result.get("snapshot_id") for item in archives)
         return _project(result, asin, now, archived=archived) if result.get("scope") == scope else None
-    options = [result for row in archives if row.get("scope") == scope
-               for result in [_project(row, asin, now, archived=True)] if result]
-    return max(options, key=lambda item: (item["statuses"]["review_topics"] in {"observed", "empty"},
-                                          max((topic["observed_at"] for topic in item["topics"]), default="")), default=None)
+    generation, account = queue.client.credential_scope, queue.service.account()
+    with queue.db.read() as tx:
+        authorized = {(row.payload.get("result") or {}).get("snapshot_id") for row in tx.list(queue.namespace)
+                      if row.payload.get("opportunity_id") == opportunity_id
+                      and row.payload.get("operation") == "reference_enrichment"
+                      and row.payload.get("credential_generation") == generation
+                      and row.payload.get("account_scope") == account}
+    options = []
+    for row in archives:
+        if row.get("scope") != scope:
+            continue
+        result = _project(row, asin, now, archived=True)
+        if result:
+            if result["snapshot_id"] not in authorized:
+                result["trends"] = []
+                result["statuses"] = {key: "historical" if value in {"observed", "empty"} else value for key, value in result["statuses"].items()}
+                for topic in result["topics"]:
+                    topic["historical"] = True
+            options.append(result)
+    return max(options, key=lambda item: (
+        any(topic["collection"] == "review_topics" and not topic["historical"] for topic in item["topics"]),
+        max((topic["observed_at"] for topic in item["topics"]), default=""),
+        item["statuses"].get("review_impact") in {"observed", "empty"},
+    ), default=None)
 
 
 def catalog_feedback(queue, owner, catalog_job_id, asin, job_id):
@@ -97,6 +161,11 @@ def catalog_feedback(queue, owner, catalog_job_id, asin, job_id):
         raise ResearchJobError("DISCOVERY_SCOPE_MISMATCH")
     feedback = job.get("result") or {}
     return _project(feedback, asin, datetime.now(timezone.utc)) if feedback.get("scope") == catalog["scope"] else None
+
+
+def standalone_feedback(queue, owner, asin, job_id=None):
+    record = queue.asin_review_record(owner, asin, job_id)
+    return _project(record, asin, datetime.now(timezone.utc)) if record else None
 
 
 async def summarize_feedback(review):

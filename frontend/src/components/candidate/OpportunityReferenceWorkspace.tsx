@@ -146,7 +146,7 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
           {canSource && <button type="button" className="btn-light" aria-expanded={reviewAsin === current.asin} onClick={() => {
             setActiveId(current.reference_id);
             onShowReviews(reviewAsin === current.asin ? "" : current.asin);
-          }}>看官方评论</button>}
+          }}>{reviewAsin === current.asin ? "收起报告" : "生成评论分析"}</button>}
           {canSource && sourcingPlans.options.length > 0 && <label className="min-w-0 max-w-full text-xs text-slate-600">找货方案
             <select className="field mt-1 max-w-full" value={sourcingPlans.selectedId} disabled={busy} onChange={(event) => sourcingPlans.onSelect(event.target.value)}>
               <option value="">暂不指定方案</option>

@@ -48,7 +48,7 @@ class AmazonOfficialEvidenceService:
 
     async def refresh(self, *, asin: str, marketplace: str = "US", seller_account_alias: str = "default",
                       browse_node_id: str = "", product_type: str = "", force_refresh: bool = False,
-                      on_component=None) -> dict:
+                      on_component=None, include_review_impact: bool = False) -> dict:
         marketplace = str(marketplace or "US").strip().upper()
         marketplace_id = MARKETPLACE_IDS.get(marketplace, marketplace)
         alias = str(seller_account_alias or "default").strip().replace("|", "_")[:100] or "default"
@@ -68,6 +68,7 @@ class AmazonOfficialEvidenceService:
         definitions = {
             "catalog": ("asin", asin, timedelta(hours=24)),
             "item_review_topics": ("asin", asin, timedelta(days=7)),
+            **({"item_review_topics_impact": ("asin", asin, timedelta(days=7))} if include_review_impact else {}),
             "item_review_trends": ("asin", asin, timedelta(days=7)),
             "browse_node_review_topics": ("browse_node", browse_node_id, timedelta(days=7)),
             "browse_node_review_trends": ("browse_node", browse_node_id, timedelta(days=7)),

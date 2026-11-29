@@ -112,6 +112,7 @@ class PoolResearchCreate(RequestIdentity):
     selling_price: Optional[float] = Field(default=None, gt=0, le=1e7)
     shipping_price: Optional[float] = Field(default=None, ge=0, le=1e7)
     fulfillment: Optional[Literal["FBA", "FBM"]] = None
+    include_review_impact: bool = False
 
 
 @router.post("/discover/jobs/{job_id}/evidence", status_code=202)
@@ -124,6 +125,7 @@ async def submit_pool_evidence(job_id: str, payload: PoolResearchCreate, owner: 
                 "fulfillment": payload.fulfillment}
     return APIResponse(data=opportunity_discovery_jobs.submit_pool_research(
         str(owner.id), job_id, payload.operation, payload.asins, payload.request_id, fee_inputs=fees,
+        include_review_impact=payload.include_review_impact,
     ), source="real")
 
 

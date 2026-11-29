@@ -1,147 +1,289 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { MessageSquare } from "lucide-react";
+import { ArrowRight, MessageSquare, Sparkles } from "lucide-react";
 import { apiRequest } from "@/lib/api";
 import { formatOfficialTopicMetrics } from "@/lib/officialTopicMetrics";
 import { jobPath, opportunityError, useDiscoveryJob } from "@/lib/useDiscoveryJob";
 
 const path = "/api/v1/review-analyzer/official";
-type Topic = { topic: string; collection: string; index: number; topic_id?: string; sentiment?: string; entity_id: string; entity_type: string; metrics?: Record<string, unknown>; evidence_id: string; observed_at: string; historical: boolean; report_period?: {label?: string; start_date?: string; end_date?: string}[] };
-type Review = { snapshot_id: string; component_key: string; archived: boolean; topics: Topic[]; statuses: Record<string, string>; errors: Record<string, string>; partial: boolean };
-type Suggestion = { topic: string; evidence_id: string; note: string };
-type ResearchJob = { job_id: string; status: string; phase?: string; result_available?: boolean; operation?: string; parameters?: { asins?: string[] }; error_code?: string; binding_status?: string };
+type Topic = {
+  topic: string; collection: string; index: number; topic_id?: string; sentiment?: string;
+  entity_id: string; entity_type: string; metrics?: Record<string, unknown>; evidence_id: string;
+  observed_at: string; historical: boolean; endpoint?: string;
+  report_period?: { label?: string; start_date?: string; end_date?: string }[];
+};
+type Review = { snapshot_id: string; archived: boolean; topics: Topic[]; statuses: Record<string, string>; errors: Record<string, string> };
 type TopicSelection = { snapshot_id: string; component_key: string; collection: string; index: number; topic_id?: string };
+type ReportRow = {
+  id: string; label: string; topic: string; insight?: string; hypothesis?: string; action?: string;
+  mentions?: number | null; percentage?: number | null; impact?: number | null; historical: boolean;
+  priority: string[]; orders: string[]; sources: Topic[]; selection: TopicSelection;
+  trend?: { evidence_id: string; observed_at: string; points: { start: string; end: string; value: number }[] } | null;
+};
+type Report = {
+  snapshot_id: string; report_id: string; mode: "rules" | "ai"; model?: string; model_state?: string;
+  generated_at?: string; summary: string; strengths: ReportRow[]; pain_points: ReportRow[];
+  statuses: Record<string, string>; can_generate: boolean; available_topics: number;
+};
+type ResearchJob = { job_id: string; status: string; phase?: string; result_available?: boolean; operation?: string; parameters?: { asins?: string[] }; error_code?: string; binding_status?: string };
 type Scope = { asin: string; opportunity_id?: string; catalog_job_id?: string; job_id?: string };
-type CommonProps = { asin: string; onClose: () => void };
-const active = (status?: string) => status === "queued" || status === "running";
-const checking = (job?: ResearchJob) => Boolean(job && (active(job.status) || job.phase === "binding" || job.phase === "collected" && job.result_available && ["succeeded", "partial"].includes(job.status)));
+type Common = { asin: string; onClose?: () => void };
+type Adopt = (topic: TopicSelection, hypothesis?: string) => void;
+const checking = (job?: ResearchJob) => Boolean(job && (["queued", "running"].includes(job.status) ||
+  job.phase === "binding" || job.phase === "collected" && job.result_available && ["succeeded", "partial"].includes(job.status)));
 const errors: Record<string, string> = {
   HTTP_401: "Amazon 授权失效", HTTP_403: "Amazon 未授权此研究", HTTP_429: "Amazon 查询限流",
+  HTTP_400: "Amazon 无法查询此 ASIN，请核对美国站子体 ASIN",
+  HTTP_404: "Amazon 未找到商品反馈，请核对美国站 ASIN",
   INTEGRATION_BUDGET_EXHAUSTED: "当日 Amazon 调用额度已用完", CANCELLED: "查询已取消",
   PROCESS_INTERRUPTED: "任务因服务重启中断", REVISION_CONFLICT: "机会有更新，所取主题尚未归档",
 };
-const states: Record<string, string> = { observed: "当前观察", historical: "历史观察", empty: "本次未返回主题", unavailable: "未取得" };
+const states: Record<string, string> = { observed: "已取得", historical: "历史", empty: "已查，未返回主题", unavailable: "未取得" };
+const labels: Record<string, string> = {
+  review_topics: "提及量榜", review_impact: "评分影响榜", review_trends: "商品主题趋势", return_topics: "类目退货",
+};
+function isSelected(first: TopicSelection, second: TopicSelection) {
+  return first.snapshot_id === second.snapshot_id && first.component_key === second.component_key &&
+    first.collection === second.collection && first.index === second.index;
+}
+function Evidence({ topic, scoped = false }: { topic: Topic; scoped?: boolean }) {
+  const metrics = Object.entries(topic.metrics || {}).filter(([entity]) => !scoped || entity === topic.entity_type);
+  return <div className="min-w-0 space-y-1 border-t border-slate-100 py-2 text-xs text-slate-600">
+    <p className="break-words font-medium text-slate-800">{topic.topic} · {topic.entity_type === "asin" ? "商品" : "类目节点"} {topic.entity_id}</p>
+    <p>{topic.endpoint === "item_review_topics_impact" ? "评分影响排序" : topic.collection === "review_topics" ? "提及量排序" : "类目退货"} · {topic.observed_at.slice(0, 10)}{topic.historical && " · 历史"}</p>
+    {Array.isArray(topic.report_period) && topic.report_period.map((period, index) => <p key={index}>{period.label || [period.start_date, period.end_date].filter(Boolean).join(" 至 ")}</p>)}
+    {metrics.flatMap(([entity, value]) => formatOfficialTopicMetrics(entity, value)).map((line, index) => <p key={index}>{line}</p>)}
+    <p className="break-all">证据 {topic.evidence_id}</p>
+  </div>;
+}
 
-function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, onAdopt, selectedTopics = [] }: CommonProps & {
-  scope: Scope | null; pending: boolean; actionError?: string; actions: React.ReactNode;
-  onAdopt?: (topic: TopicSelection) => void; selectedTopics?: TopicSelection[];
+function ReportGroup({ title, rows, adopt, selected }: { title: string; rows: ReportRow[]; adopt?: Adopt; selected: TopicSelection[] }) {
+  return <section className="min-w-0 overflow-hidden rounded-xl border border-slate-200 bg-white">
+    <h4 className="border-b border-slate-100 px-4 py-3 text-sm font-semibold text-slate-900">{title}</h4>
+    {!rows.length && <p className="p-4 text-xs text-slate-600">当前证据未覆盖此项。</p>}
+    <ul className="divide-y divide-slate-100">
+      {rows.map(row => <li key={row.id} className="space-y-2 p-4 text-xs">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <p className="break-words text-sm font-semibold text-slate-900">{row.label}</p>
+          {row.historical && <span className="text-amber-800">历史观察</span>}
+          {row.priority.map(label => <span className="rounded bg-teal-50 px-1.5 py-0.5 text-teal-900" key={label}>{label}</span>)}
+        </div>
+        <p className="text-slate-600">
+          {[row.mentions != null && `提及 ${row.mentions} 次`, row.percentage != null && `占比 ${row.percentage}%`,
+            row.impact != null && `评分影响 ${row.impact}`].filter(Boolean).join(" · ") || "官方未提供此主题的商品指标"}
+        </p>
+        {row.insight && <p className="leading-relaxed text-slate-800">{row.insight}</p>}
+        {row.hypothesis && <div className="space-y-1 rounded-lg bg-slate-50 p-2.5 leading-relaxed text-slate-700">
+          <p><b>待验证方向</b>　{row.hypothesis}</p><p><b>核验动作</b>　{row.action}</p>
+        </div>}
+        {!!row.trend?.points.length && <details className="text-teal-800">
+          <summary className="cursor-pointer">查看已返回的 {row.trend.points.length} 期主题趋势</summary>
+          <ul className="mt-1 space-y-1 text-slate-600">{row.trend.points.map(point => <li key={point.start}>{point.start} 至 {point.end} · {point.value}%</li>)}</ul>
+          <p className="mt-1 break-all text-slate-600">证据 {row.trend.evidence_id}</p>
+        </details>}
+        <details className="text-primary-700"><summary className="cursor-pointer">展开官方证据{row.orders.length > 1 && " · 两种排序"}</summary>
+          {row.sources.map(source => <Evidence key={source.evidence_id} topic={source} scoped />)}
+        </details>
+        {adopt && !row.historical && (selected.some(item => isSelected(item, row.selection)) ?
+          <p className="text-teal-800">已加入方案草稿</p> :
+          <button type="button" className="inline-flex items-center gap-1 font-medium text-primary-700 underline" onClick={() => adopt(row.selection, row.action || row.hypothesis)}>加入方案草稿 <ArrowRight size={12} /></button>)}
+      </li>)}
+    </ul>
+  </section>;
+}
+
+function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, collect, intentKey, kickoff = 0, onAdopt, selectedTopics = [] }: Common & {
+  scope: Scope | null; pending: boolean; actionError?: string; actions?: React.ReactNode; collect: () => Promise<void>;
+  intentKey: string; kickoff?: number; onAdopt?: Adopt; selectedTopics?: TopicSelection[];
 }) {
   const [review, setReview] = useState<Review | null>(null);
+  const [report, setReport] = useState<Report | null>(null);
   const [readError, setReadError] = useState("");
-  const [reading, setReading] = useState(false);
+  const [reading, setReading] = useState(Boolean(scope));
+  const [generating, setGenerating] = useState(false);
+  const [intent, setIntent] = useState<{ after: string } | null>(null);
   const [retry, setRetry] = useState(0);
-  const [summary, setSummary] = useState<{ snapshot: string; state: string; suggestions: Suggestion[] }>();
   const localAI = useRef<AbortController | null>(null);
+  const seenKickoff = useRef(0);
+  const currentIntent = useRef(intent);
+  currentIntent.current = intent;
   const scopeKey = scope ? JSON.stringify(scope) : "";
+
+  const remember = (value: { after: string } | null) => {
+    setIntent(value);
+    try {
+      if (value) sessionStorage.setItem(intentKey, JSON.stringify(value));
+      else sessionStorage.removeItem(intentKey);
+    } catch { /* Current page can retain the request in memory. */ }
+  };
+  useEffect(() => {
+    try {
+      const value = JSON.parse(sessionStorage.getItem(intentKey) || "null");
+      if (value && typeof value.after === "string") setIntent(value);
+    } catch { /* Ignore an older session. */ }
+  }, [intentKey]);
   useEffect(() => {
     const abort = new AbortController();
-    setReview(null);
     setReadError("");
     setReading(Boolean(scopeKey));
     if (!scopeKey) return;
     const params = new URLSearchParams(JSON.parse(scopeKey));
-    apiRequest<{ review: Review | null }>(`${path}?${params}`, { signal: abort.signal })
-      .then(result => { if (!abort.signal.aborted) setReview(result.review); })
-      .catch(error => { if (!abort.signal.aborted) setReadError(opportunityError(error, "当前 ASIN 的官方主题暂时无法读取。")); })
+    apiRequest<{ review: Review | null; report: Report | null }>(`${path}?${params}`, { signal: abort.signal })
+      .then(result => {
+        if (!abort.signal.aborted) {
+          setReview(result.review);
+          setReport(previous => result.report || previous);
+        }
+      })
+      .catch(error => { if (!abort.signal.aborted) setReadError(opportunityError(error, "暂时无法读取此 ASIN 的证据与报告。")); })
       .finally(() => { if (!abort.signal.aborted) setReading(false); });
     return () => abort.abort();
   }, [scopeKey, retry]);
-  useEffect(() => () => localAI.current?.abort(), [scopeKey]);
+  useEffect(() => () => localAI.current?.abort(), []);
 
-  async function summarize() {
-    if (!review || !scope || summary?.snapshot === review.snapshot_id && summary.state === "working") return;
-    const snapshot = review.snapshot_id;
+  async function generate(activeReport: Report) {
+    if (!scope || localAI.current) return;
+    if (activeReport.mode === "ai") { remember(null); return; }
     const controller = new AbortController();
-    localAI.current?.abort();
     localAI.current = controller;
-    setSummary({ snapshot, state: "working", suggestions: [] });
+    setGenerating(true);
+    setReadError("");
     try {
-      const result = await apiRequest<{ status: string; suggestions: Suggestion[] }>(`${path}/summary`, {
-        method: "POST", body: JSON.stringify({ ...scope, snapshot_id: snapshot }), signal: controller.signal,
-      }, 30_000);
-      if (!controller.signal.aborted) setSummary({ snapshot, state: result.status, suggestions: result.suggestions });
+      const data = await apiRequest<Report>(`${path}/report`, {
+        method: "POST", body: JSON.stringify({ ...scope, snapshot_id: activeReport.snapshot_id }), signal: controller.signal,
+      }, 76_000);
+      if (!controller.signal.aborted) setReport(data);
     } catch {
-      if (!controller.signal.aborted) setSummary({ snapshot, state: "unavailable", suggestions: [] });
+      if (!controller.signal.aborted) setReadError("AI 报告暂未完成，仍可查看已取得的证据并从同一快照重试。");
+    } finally {
+      if (localAI.current === controller) localAI.current = null;
+      if (!controller.signal.aborted) { setGenerating(false); remember(null); }
     }
   }
 
-  const groups = [
-    { title: "商品好评", collection: "review_topics", topics: review?.topics.filter(item => item.collection === "review_topics" && item.sentiment === "positive") },
-    { title: "商品痛点", collection: "review_topics", topics: review?.topics.filter(item => item.collection === "review_topics" && item.sentiment === "negative") },
-    { title: "其他评价主题", collection: "review_topics", topics: review?.topics.filter(item => item.collection === "review_topics" && item.sentiment !== "positive" && item.sentiment !== "negative") },
-    { title: "类目退货主题", collection: "return_topics", topics: review?.topics.filter(item => item.collection === "return_topics") },
-  ];
-  const currentSummary = summary?.snapshot === review?.snapshot_id ? summary : undefined;
-  const canSummarize = review?.topics.some(item => item.collection === "review_topics" && !item.historical && ["positive", "negative"].includes(item.sentiment || ""));
-  return <section id="opportunity-feedback" tabIndex={-1} className="scroll-mt-20 rounded-xl border border-teal-200 bg-white p-4" aria-label={`官方评论分析 ${asin}`}>
-    <header className="flex flex-wrap items-start justify-between gap-3">
-      <div>
-        <h3 className="flex items-center gap-2 text-sm font-semibold text-slate-900"><MessageSquare size={16} className="text-teal-700" />官方评论分析</h3>
-        <p className="mt-1 text-xs text-slate-600">{asin} · Amazon Customer Feedback · 美国站</p>
+  async function begin(recheck = false) {
+    if (reading || pending || localAI.current) return;
+    if (scope && report?.can_generate && !recheck) {
+      remember({ after: "" });
+      void generate(report);
+      return;
+    }
+    remember({ after: report?.snapshot_id || "" });
+    try { await collect(); }
+    catch { remember(null); }
+  }
+
+  useEffect(() => {
+    if (!kickoff || kickoff === seenKickoff.current || pending || reading || generating) return;
+    seenKickoff.current = kickoff;
+    if (!currentIntent.current) void begin();
+  }, [kickoff, pending, reading, generating, scopeKey, report]);
+  useEffect(() => {
+    if (!intent || pending || reading || generating) return;
+    if (actionError && (!report || report.snapshot_id === intent.after)) { remember(null); return; }
+    if (report?.can_generate && report.snapshot_id !== intent.after && report.snapshot_id === review?.snapshot_id) {
+      void generate(report);
+    } else if (review?.snapshot_id && report?.snapshot_id === review.snapshot_id && review.snapshot_id !== intent.after) {
+      remember(null);
+    }
+  }, [intent, pending, reading, generating, report, review, actionError, scopeKey]);
+
+  const returnTopics = review?.topics.filter(item => item.collection === "return_topics") || [];
+  const relatedScopes = review?.topics.filter(item => item.collection === "review_topics" && Object.keys(item.metrics || {}).some(key => key !== "asin" && item.metrics?.[key])) || [];
+  const busy = pending || reading || generating;
+  return <section id="opportunity-feedback" tabIndex={-1} className="min-w-0 scroll-mt-20 overflow-hidden rounded-xl border border-teal-200 bg-white" aria-label={`官方评论分析 ${asin}`}>
+    <header className="space-y-3 border-b border-teal-100 bg-teal-50/80 p-4 sm:p-5">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="flex items-center gap-2 text-base font-semibold text-slate-900"><MessageSquare size={16} className="text-teal-700" />商品评论分析</h3>
+          <p className="mt-1 text-xs text-slate-600">{asin} · Amazon 美国站{review?.archived && " · 已归档至此机会"}</p>
+        </div>
+        {onClose && <button type="button" onClick={onClose} className="text-xs text-slate-600 underline">收起评论分析</button>}
       </div>
-      <button type="button" onClick={onClose} className="text-xs text-slate-600 underline">收起评论分析</button>
+      {report && <>
+        <p className="flex items-center gap-2 text-xs font-medium text-teal-800">
+          {report.mode === "ai" && <Sparkles size={14} />}{report.mode === "ai" ? "本地 AI 评论报告" : "官方证据快览"}
+          {report.mode === "ai" && report.model_state === "partial" && " · 部分主题已有 AI 解读"}
+        </p>
+        <p className="break-words text-sm font-semibold leading-relaxed text-slate-900">{report.summary}</p>
+      </>}
+      <div className="flex flex-wrap gap-2">
+        {report?.mode !== "ai" && <button type="button" className="btn-dark" disabled={busy} onClick={() => void begin()}>
+          {generating ? "正在生成 AI 报告…" : report?.model_state === "unavailable" ? "重试 AI 分析" : "生成评论分析"}
+        </button>}
+        {!!report && <button type="button" className="btn-light" disabled={busy} onClick={() => void begin(true)}>重新核对官方证据</button>}
+        {actions}
+      </div>
+      {(pending || reading || generating) && <p role="status" className="text-xs text-slate-600">
+        {pending ? "后台正在核对商品评价。完成后会继续生成报告。" : generating ? "本地模型正在归纳卖点、痛点和核验动作。" : "正在读取已归档证据…"}
+      </p>}
+      {actionError && <p role="alert" className="text-xs text-amber-800">{actionError}</p>}
+      {readError && <p role="alert" className="text-xs text-amber-800">{readError} <button className="underline" type="button" onClick={() => setRetry(value => value + 1)}>重读证据</button></p>}
+      {!report && !busy && !actionError && <p className="text-xs text-slate-600">生成后可查看商品卖点、主要痛点和验证方向。</p>}
+      {report?.model_state === "unavailable" && <p role="status" className="text-xs text-amber-800">本地模型暂未返回可用报告，当前展示官方证据快览。</p>}
     </header>
-    <div className="mt-3 flex flex-wrap gap-2">{actions}{canSummarize && <button type="button" className="btn-light" disabled={pending || currentSummary?.state === "working"} onClick={() => void summarize()}>{currentSummary?.state === "working" ? "本地整理中…" : "用本地 AI 整理"}</button>}</div>
-    {(pending || reading) && <p role="status" className="mt-2 text-xs text-slate-600">{pending ? "官方研究任务正在后台运行。" : "读取已取得的官方主题…"}</p>}
-    {actionError && <p role="alert" className="mt-2 text-xs text-amber-800">{actionError}</p>}
-    {readError && <p role="alert" className="mt-2 text-xs text-amber-800">{readError} <button className="underline" type="button" onClick={() => setRetry(value => value + 1)}>重读证据</button></p>}
-    {!review && !reading && !pending && !readError && <p className="mt-2 text-xs text-slate-600">暂无此 ASIN 的官方评论观察。可先核对评论主题。</p>}
-    {review && <div className="mt-3 space-y-3">
-      <p className="text-xs text-slate-600">商品评价 · {states[review.statuses.review_topics] || "待核对"} · {review.archived ? "已归档至此机会" : "研究观察"}
-        {review.partial && " · 部分组件未取得"}</p>
-      {Object.entries(review.errors).map(([collection, code]) => <p key={collection} className="text-xs text-amber-800">{collection === "return_topics" ? "类目退货" : "商品评价"} · {errors[code] || code}</p>)}
-      {groups.map(group => {
-        const topics = group.topics || [];
-        if (!topics.length && group.collection !== "return_topics") return null;
-        return <div key={group.title} className="border-l-2 border-teal-100 pl-3">
-          <h4 className="text-xs font-semibold">{group.title}</h4>
-          {!topics.length && <p className="mt-1 text-xs text-slate-600">{states[review.statuses[group.collection]] || "未取得"}</p>}
-          <ul className="mt-1 divide-y divide-slate-100">
-            {topics.map(topic => {
-              const selection = { snapshot_id: review.snapshot_id, component_key: review.component_key, collection: topic.collection, index: topic.index, ...(topic.topic_id ? { topic_id: topic.topic_id } : {}) };
-              const selected = selectedTopics.some(item => item.snapshot_id === selection.snapshot_id && item.component_key === selection.component_key && item.collection === selection.collection && item.index === selection.index);
-              return <li key={topic.index} className="py-1.5 text-xs">
-                <p className="break-words font-medium">{topic.topic}</p>
-                <p className="text-slate-600">{topic.entity_type === "browse_node" ? `类目节点 ${topic.entity_id} · ` : ""}{topic.historical ? "历史 · " : ""}{topic.observed_at.slice(0, 10)}{Object.entries(topic.metrics || {}).flatMap(([entity, value]) => formatOfficialTopicMetrics(entity, value)).map(text => ` · ${text}`)}</p>
-                <details className="break-all text-slate-500"><summary className="cursor-pointer">官方证据</summary>{topic.evidence_id}
-                  {Array.isArray(topic.report_period) && topic.report_period.map((period, index) => <p key={index} className="mt-1">{period.label || [period.start_date, period.end_date].filter(Boolean).join(" 至 ")}</p>)}
-                </details>
-                {review.archived && onAdopt && !topic.historical && (topic.collection === "return_topics" || ["positive", "negative"].includes(topic.sentiment || "")) &&
-                  (selected ? <p className="mt-1 text-emerald-700">已加入方案草稿</p> : <button type="button" className="mt-1 text-primary-700 underline" onClick={() => onAdopt(selection)}>把主题加入方案草稿</button>)}
-              </li>;
-            })}
-          </ul>
-        </div>;
-      })}
-    </div>}
-    {currentSummary?.state === "unavailable" && <p role="status" className="mt-3 text-xs text-amber-800">本地模型未返回可用整理，官方主题仍可查看。请核对本机 Ollama 与 qwen2.5:7b。</p>}
-    {currentSummary?.state === "no_observations" && <p role="status" className="mt-3 text-xs text-slate-600">暂无可用于整理的当前商品主题。</p>}
-    {!!currentSummary?.suggestions.length && <div className="mt-3 rounded-lg bg-teal-50 p-3">
-      <h4 className="text-xs font-semibold text-teal-900">本地 AI 整理 · 待验证建议</h4>
-      <ul className="mt-2 space-y-2">{currentSummary.suggestions.map(item => <li key={item.topic} className="break-words text-xs">
-        <p>{item.note}</p><p className="mt-0.5 text-slate-600">依据主题：{item.topic} · {item.evidence_id}</p>
-      </li>)}</ul>
+
+    {report && <div className="space-y-3 p-3 sm:p-4">
+      <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600" aria-label="证据覆盖">
+        {Object.entries(labels).map(([key, label]) => <span key={key}>{label} · {states[report.statuses[key]] || "待核对"}</span>)}
+      </div>
+      {review && Object.entries(review.errors).filter(([key, code]) => key in labels && code !== "PARTIAL_RESULT")
+        .map(([key, code]) => <p key={key} className="text-xs text-amber-800">{labels[key]} · {errors[code] || code}</p>)}
+      <div className="grid gap-3 min-[1280px]:grid-cols-2">
+        <ReportGroup title="值得保留的卖点" rows={report.strengths} adopt={review?.archived ? onAdopt : undefined} selected={selectedTopics} />
+        <ReportGroup title="优先核对的痛点" rows={report.pain_points} adopt={review?.archived ? onAdopt : undefined} selected={selectedTopics} />
+      </div>
+      {review?.archived && !onAdopt && <p className="text-xs text-slate-600">将此商品设为「用于方案」后，可把结论依据带入方案草稿。</p>}
+      {relatedScopes.length > 0 && <details className="rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-700">
+        <summary className="cursor-pointer font-medium">商品主题的父子变体与类目指标</summary>
+        <p className="my-2 text-slate-600">这些指标按各自范围展示。</p>
+        {relatedScopes.map(topic => <Evidence key={`${topic.evidence_id}:${topic.index}`} topic={topic} />)}
+      </details>}
+      <details className="rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-700">
+        <summary className="cursor-pointer font-medium">类目退货主题 · {states[report.statuses.return_topics] || "待核对"}</summary>
+        {returnTopics.map(topic => <Evidence key={topic.index} topic={topic} />)}
+      </details>
+      <details className="rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-700">
+        <summary className="cursor-pointer font-medium">全部已取得的商品主题 · {report.available_topics}</summary>
+        {review?.topics.filter(topic => topic.collection === "review_topics").map(topic => <Evidence key={topic.index} topic={topic} scoped />)}
+      </details>
     </div>}
   </section>;
 }
 
-export function CatalogOfficialReview({ asin, catalogJob, onClose }: CommonProps & { catalogJob: string }) {
-  const task = useDiscoveryJob<{ operation: "reference_enrichment"; asins: string[] }>(
-    `productscout.discovery.review:${catalogJob}:${asin}`, `${jobPath}/${catalogJob}/evidence`);
-  const scope = task.completed && ["succeeded", "partial", "failed"].includes(task.completed.status)
-    ? { asin, catalog_job_id: catalogJob, job_id: task.completed.job_id } : null;
-  return <ReviewPanel asin={asin} onClose={onClose} scope={scope} pending={task.busy} actionError={task.error}
+function DiscoveryReview({ asin, onClose, catalogJob, kickoff }: Common & { catalogJob?: string; kickoff?: number }) {
+  const [submitting, setSubmitting] = useState(false);
+  const task = useDiscoveryJob<{ asin: string } | { operation: "reference_enrichment"; asins: string[]; include_review_impact: true }>(
+    `productscout.review-report.job:${catalogJob || "standalone"}:${asin}`, catalogJob ? `${jobPath}/${catalogJob}/evidence` : `${path}/jobs`);
+  const finished = task.completed && ["succeeded", "partial", "failed"].includes(task.completed.status);
+  const scope = catalogJob ? finished ? { asin, catalog_job_id: catalogJob, job_id: task.completed!.job_id } : null
+    : { asin, ...(finished ? { job_id: task.completed!.job_id } : {}) };
+  return <ReviewPanel asin={asin} onClose={onClose} scope={scope} pending={task.busy || submitting}
+    kickoff={kickoff} intentKey={`productscout.review-report.intent:${catalogJob || "standalone"}:${asin}`}
+    actionError={task.error || (task.completed?.error_code ? errors[task.completed.error_code] : undefined)}
+    collect={async () => {
+      setSubmitting(true);
+      try { await task.start(catalogJob ? { operation: "reference_enrichment", asins: [asin], include_review_impact: true } : { asin }); }
+      finally { setSubmitting(false); }
+    }}
     actions={<>
-      <button type="button" className="btn-dark" disabled={task.busy} onClick={() => void task.start({ operation: "reference_enrichment", asins: [asin] })}>核对官方评论</button>
       {task.job && <button type="button" className="btn-light" onClick={() => void task.cancel()}>取消核对</button>}
       {task.pollError && <button type="button" className="btn-light" onClick={task.resume}>继续读取</button>}
     </>} />;
 }
 
-export function OpportunityOfficialReview({ asin, onClose, opportunityId, busy, write, onReload, onAdopt, selectedTopics }: CommonProps & {
+export function CatalogOfficialReview(props: Common & { catalogJob: string }) {
+  return <DiscoveryReview {...props} />;
+}
+
+export function StandaloneOfficialReview(props: { asin: string; kickoff: number }) {
+  return <DiscoveryReview {...props} />;
+}
+
+export function OpportunityOfficialReview({ asin, onClose, opportunityId, busy, write, onReload, onAdopt, selectedTopics, kickoff }: Common & {
   opportunityId: string; busy: boolean; write: (path: string, data: object) => Promise<{ job?: ResearchJob } | null>;
-  onReload: () => Promise<void>; onAdopt?: (topic: TopicSelection) => void; selectedTopics?: TopicSelection[];
+  onReload: () => Promise<void>; onAdopt?: Adopt; selectedTopics?: TopicSelection[]; kickoff?: number;
 }) {
   const [job, setJob] = useState<ResearchJob>();
   const [error, setError] = useState("");
@@ -165,9 +307,10 @@ export function OpportunityOfficialReview({ asin, onClose, opportunityId, busy, 
       try {
         const result = await apiRequest<{ job: ResearchJob }>(`${base}/${jobId}`, { signal: controller.signal });
         if (controller.signal.aborted) return;
+        if (!checking(result.job) && result.job.binding_status === "bound") await onReload().catch(() => {});
+        if (controller.signal.aborted) return;
         setJob(result.job);
         if (checking(result.job)) timer = setTimeout(poll, 1200);
-        else if (result.job.binding_status === "bound") void onReload().catch(() => {});
       } catch {
         if (!controller.signal.aborted) setError("暂时无法读取任务状态，可继续读取。");
       }
@@ -175,21 +318,24 @@ export function OpportunityOfficialReview({ asin, onClose, opportunityId, busy, 
     void poll();
     return () => { controller.abort(); clearTimeout(timer); };
   }, [base, jobId, isActive, pollRevision]);
+
   const resultJob = jobId && !isActive && !["cancelled", "interrupted"].includes(job?.status || "") ? jobId : undefined;
   return <ReviewPanel asin={asin} onClose={onClose} scope={{ asin, opportunity_id: opportunityId, ...(resultJob ? { job_id: resultJob } : {}) }}
-    pending={isActive} actionError={error || (job?.error_code ? errors[job.error_code] || job.error_code : undefined)}
+    intentKey={`productscout.review-report.intent:${opportunityId}:${asin}`}
+    kickoff={kickoff}
+    pending={isActive || busy} actionError={error || (job?.error_code ? errors[job.error_code] || job.error_code : undefined)}
     onAdopt={onAdopt} selectedTopics={selectedTopics}
+    collect={async () => {
+      if (submitPending.current) return;
+      submitPending.current = true;
+      setError("");
+      try {
+        const result = await write("/research-jobs", { operation: "reference_enrichment", parameters: { asins: [asin], include_review_impact: true } });
+        if (result?.job) setJob(result.job);
+        else { setError("查询未提交，请核对机会状态后再试。"); throw new Error("Submission unavailable"); }
+      } finally { submitPending.current = false; }
+    }}
     actions={<>
-      <button type="button" className="btn-dark" disabled={busy || isActive} onClick={async () => {
-        if (submitPending.current) return;
-        submitPending.current = true;
-        setError("");
-        try {
-          const result = await write("/research-jobs", { operation: "reference_enrichment", parameters: { asins: [asin] } });
-          if (result?.job) setJob(result.job);
-          else setError("查询未提交，请核对机会状态后再试。");
-        } finally { submitPending.current = false; }
-      }}>核对官方评论</button>
       {isActive && <button className="btn-light" type="button" onClick={async () => {
         try {
           const result = await apiRequest<{ job: ResearchJob }>(`${base}/${jobId}/cancel`, { method: "POST" });

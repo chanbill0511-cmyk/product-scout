@@ -6,11 +6,12 @@ from pydantic import BaseModel, Field
 from app.api.v1.auth import require_owner
 from app.api.v1.opportunity_research import guarded
 from app.schemas.common import APIResponse
-from app.schemas.opportunity import ASIN, DiscoveryId
+from app.schemas.opportunity import ASIN, DiscoveryId, RequestIdentity
 from app.services.ai_task_service import ai_task_service
 from app.services.amazon_research_jobs import amazon_research_jobs
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
-from app.services.opportunity_review_insights import catalog_feedback, opportunity_feedback, summarize_feedback
+from app.services.official_review_reports import generate_report, read_report
+from app.services.opportunity_review_insights import catalog_feedback, opportunity_feedback, standalone_feedback, summarize_feedback
 
 router = APIRouter()
 
@@ -18,18 +19,37 @@ OpportunityId = Annotated[str, Field(min_length=1, max_length=100)]
 
 
 def _official_review(owner, asin, opportunity_id, catalog_job_id, job_id):
-    if bool(opportunity_id) == bool(catalog_job_id) or (catalog_job_id and not job_id):
+    if (opportunity_id and catalog_job_id) or (catalog_job_id and not job_id):
         raise HTTPException(422, detail={"code": "INVALID_REVIEW_SCOPE"})
     if opportunity_id:
         return guarded(lambda: opportunity_feedback(amazon_research_jobs, opportunity_id, asin, job_id))
-    return guarded(lambda: catalog_feedback(opportunity_discovery_jobs, str(owner.id), catalog_job_id, asin, job_id))
+    if catalog_job_id:
+        return guarded(lambda: catalog_feedback(opportunity_discovery_jobs, str(owner.id), catalog_job_id, asin, job_id))
+    return guarded(lambda: standalone_feedback(opportunity_discovery_jobs, str(owner.id), asin, job_id))
+
+
+def _authority():
+    queue = opportunity_discovery_jobs
+    return [queue.client.credential_scope, queue.service.account()]
+
+
+class OfficialReviewJobRequest(RequestIdentity):
+    asin: ASIN
+
+
+@router.post("/official/jobs", status_code=202)
+def submit_official_review(req: OfficialReviewJobRequest, owner=Depends(require_owner)):
+    task = guarded(lambda: opportunity_discovery_jobs.submit_asin_review(str(owner.id), req.asin, req.request_id))
+    return APIResponse(data=task, source="real")
 
 
 @router.get("/official")
 def official_review(asin: Annotated[str, Query(pattern=r"^[A-Z0-9]{10}$")],
                     owner=Depends(require_owner), opportunity_id: Optional[OpportunityId] = None,
                     catalog_job_id: Optional[DiscoveryId] = None, job_id: Optional[DiscoveryId] = None):
-    return APIResponse(data={"review": _official_review(owner, asin, opportunity_id, catalog_job_id, job_id)}, source="real")
+    review = _official_review(owner, asin, opportunity_id, catalog_job_id, job_id)
+    report = read_report(opportunity_discovery_jobs.db, str(owner.id), _authority(), review) if review else None
+    return APIResponse(data={"review": review, "report": report}, source="real")
 
 
 class OfficialSummaryRequest(BaseModel):
@@ -38,6 +58,21 @@ class OfficialSummaryRequest(BaseModel):
     catalog_job_id: Optional[DiscoveryId] = None
     job_id: Optional[DiscoveryId] = None
     snapshot_id: DiscoveryId
+
+
+@router.post("/official/report")
+async def official_review_report(req: OfficialSummaryRequest, owner=Depends(require_owner)):
+    authority = _authority()
+    review = _official_review(owner, req.asin.upper(), req.opportunity_id, req.catalog_job_id, req.job_id)
+    if not review or review["snapshot_id"] != req.snapshot_id:
+        raise HTTPException(409, detail={"code": "REVIEW_EVIDENCE_CHANGED"})
+    report = await generate_report(opportunity_discovery_jobs.db, str(owner.id), authority, review)
+    if authority != _authority():
+        raise HTTPException(409, detail={"code": "CREDENTIAL_SCOPE_CHANGED"})
+    current = _official_review(owner, req.asin.upper(), req.opportunity_id, req.catalog_job_id, req.job_id)
+    if not current or current["snapshot_id"] != req.snapshot_id:
+        raise HTTPException(409, detail={"code": "REVIEW_EVIDENCE_CHANGED"})
+    return APIResponse(data=report, source="derived")
 
 
 @router.post("/official/summary")

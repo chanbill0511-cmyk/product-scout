@@ -64,12 +64,14 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
     def submit_pricing(self, owner, catalog_job_id, asins, request_id):
         return self.submit_pool_research(owner, catalog_job_id, "pricing", asins, request_id)
 
-    def submit_pool_research(self, owner, catalog_job_id, operation, asins, request_id, *, fee_inputs=None):
+    def submit_pool_research(self, owner, catalog_job_id, operation, asins, request_id, *, fee_inputs=None, include_review_impact=False):
         asins = sorted(set(asin.upper() for asin in asins))
         limit = 20 if operation == "pricing" else 3
         if operation not in {"pricing", "reference_enrichment", "fees", "restrictions"} or not 1 <= len(asins) <= limit:
             raise ResearchJobError("POOL_RESEARCH_SAMPLE_LIMIT", 422)
         parameters = {"asins": asins}
+        if include_review_impact and operation == "reference_enrichment":
+            parameters["include_review_impact"] = True
         if operation == "fees":
             parameters = {"quotes": [
                 {"asin": asin, "quote_id": "pool-" + asin, "currency": "USD", **fee_inputs}
@@ -85,6 +87,32 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
         if operation == "restrictions" and not self.service.account().get("seller_id"):
             raise ResearchJobError("SELLER_ID_REQUIRED", 422)
         return self._submit(owner, request_id, operation, parameters, catalog["scope"], signature, catalog=catalog)
+
+    def submit_asin_review(self, owner, asin, request_id):
+        asin = asin.upper()
+        scope = {"marketplace": "US", "keyword": asin.lower()}
+        parameters = {"asins": [asin], "include_review_impact": True}
+        signature = digest(["standalone-review", scope, parameters])
+        return self._submit(owner, request_id, "reference_enrichment", parameters, scope, signature)
+
+    def asin_review_record(self, owner, asin, job_id=None):
+        scope = {"marketplace": "US", "keyword": asin.lower()}
+        if job_id:
+            job = self._owned_result(owner, job_id)
+            self._guard(job)
+            if (job["operation"] != "reference_enrichment" or job.get("catalog_job_id") or job["scope"] != scope
+                    or job["parameters"].get("asins") != [asin]):
+                raise ResearchJobError("DISCOVERY_SCOPE_MISMATCH")
+            return job.get("result")
+        generation, account = self.client.credential_scope, self.service.account()
+        with self.db.read() as tx:
+            jobs = [row.payload for row in tx.list(self.namespace) if row.payload.get("owner") == owner
+                    and row.payload.get("scope") == scope and row.payload.get("operation") == "reference_enrichment"
+                    and not row.payload.get("catalog_job_id") and row.payload.get("parameters", {}).get("asins") == [asin]
+                    and row.payload.get("credential_generation") == generation
+                    and row.payload.get("account_scope") == account and row.payload.get("phase") == "finished"
+                    and (row.payload.get("result") or {}).get("observed_at")]
+        return jobs[0]["result"] if jobs else None
 
     def _submit(self, owner, request_id, operation, parameters, scope, signature, *, catalog=None):
         key = digest([owner, request_id])

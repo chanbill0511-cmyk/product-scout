@@ -76,8 +76,9 @@ class AmazonResearchJobs:
         parameters=deepcopy(parameters)
         submitted_parameters=deepcopy(parameters)
         submitted_max_attempts=max_attempts
-        allowed={'catalog_search':{'keyword','asins','page_token','page_size'},'reference_enrichment':{'asins'},'pricing':{'asins'},'fees':{'quotes'},'restrictions':{'asins'}}[operation]
+        allowed={'catalog_search':{'keyword','asins','page_token','page_size'},'reference_enrichment':{'asins','include_review_impact'},'pricing':{'asins'},'fees':{'quotes'},'restrictions':{'asins'}}[operation]
         if not isinstance(parameters,dict) or set(parameters)-allowed:raise ResearchJobError('INVALID_RESEARCH_PARAMETERS',422)
+        if 'include_review_impact' in parameters and parameters['include_review_impact'] is not True:raise ResearchJobError('INVALID_RESEARCH_PARAMETERS',422)
         if operation!='catalog_search' and operation!='fees':
             parameters['asins']=SPAPIClient._research_asins(parameters.get('asins'))
             if operation=='reference_enrichment' and len(parameters['asins'])>5:raise ResearchJobError('INSIGHTS_ASIN_LIMIT',422)
@@ -99,7 +100,7 @@ class AmazonResearchJobs:
             if parameters.get('keyword') is not None and (not isinstance(parameters['keyword'],str) or not parameters['keyword'].strip() or len(parameters['keyword'])>200):raise ResearchJobError('INVALID_KEYWORD',422)
             if type(parameters.get('page_size',20)) is not int or not 1<=parameters.get('page_size',20)<=20:raise ResearchJobError('INVALID_PAGE_SIZE',422)
             if parameters.get('page_token') is not None and (not isinstance(parameters['page_token'],str) or len(parameters['page_token'])>4000):raise ResearchJobError('INVALID_PAGE_TOKEN',422)
-        if max_attempts is None:max_attempts=min(len(parameters['asins'])*12,50) if operation=='reference_enrichment' else len(parameters['asins'])+2 if operation=='restrictions' else 12
+        if max_attempts is None:max_attempts=min(len(parameters['asins'])*(16 if parameters.get('include_review_impact') else 12),50) if operation=='reference_enrichment' else len(parameters['asins'])+2 if operation=='restrictions' else 12
         signature=digest(dict(operation=operation,parameters=submitted_parameters,max_attempts=submitted_max_attempts))
         key=digest([opportunity_id,request_id])
         with self.db.read() as tx:
