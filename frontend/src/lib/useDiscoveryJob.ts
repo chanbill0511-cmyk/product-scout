@@ -5,7 +5,16 @@ import { ApiError, apiRequest } from "@/lib/api";
 
 export const jobPath = "/api/v1/opportunities/discover/jobs";
 
-export type ResultRow = { asin: string; title?: string | null; brand?: string; main_image_url?: string | null; dimensions?: unknown[] };
+type Measurement = { value?: number; unit?: string };
+type Measurements = Partial<Record<"length" | "width" | "height" | "weight", Measurement>>;
+type Classification = { classificationId?: string; displayName?: string };
+export type ResultRow = {
+  asin: string; title?: string | null; brand?: string; main_image_url?: string | null;
+  marketplace?: string; product_type?: string | null; variation_role?: string;
+  observed_at?: string; source_evidence_id?: string; catalog_classification?: Classification | null;
+  browse_nodes?: { marketplaceId?: string; classifications?: Classification[] }[];
+  dimensions?: { marketplaceId?: string; item?: Measurements; package?: Measurements }[];
+};
 export type Catalog = { result_id: string | null; products: ResultRow[]; observed_at: string; cache_hit: boolean };
 export type DiscoveryJob = {
   job_id: string; status: string; catalog?: Catalog; error_code?: string;

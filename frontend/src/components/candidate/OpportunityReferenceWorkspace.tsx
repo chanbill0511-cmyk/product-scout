@@ -28,9 +28,10 @@ type Props = {
   sourcingPlans: { selectedId: string; options: { id: string; label: string }[]; onSelect: (id: string) => void };
   busy: boolean; onRole: (id: string, role: Role) => void; onUse: (id: string, selected: boolean) => void;
   onResearch: (snapshotId: string) => void; onFindImage: (asin: string) => void; onSourcing: () => void;
+  reviewAsin: string; onShowReviews: (asin: string) => void; renderReviews: (asin: string) => React.ReactNode;
 };
 
-export default function OpportunityReferenceWorkspace({ references, images, scope, competitors, selectedIds, comparableIds, salesUnit, matches, feedback, supplierHref, sourcingPlans, busy, onRole, onUse, onResearch, onFindImage, onSourcing }: Props) {
+export default function OpportunityReferenceWorkspace({ references, images, scope, competitors, selectedIds, comparableIds, salesUnit, matches, feedback, supplierHref, sourcingPlans, busy, onRole, onUse, onResearch, onFindImage, onSourcing, reviewAsin, onShowReviews, renderReviews }: Props) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("current");
   const [activeId, setActiveId] = useState("");
@@ -46,7 +47,7 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
     const imageSource = rawImage === row.main_image_url ? row.research_result_id : archived?.snapshot_id;
     return [{ ...row, current, rawImage, imageSource, offer: current ? offers.get(row.asin) : undefined }];
   });
-  const current = rows.find((row) => row.reference_id === activeId) ?? rows[0];
+  const current = rows.find((row) => row.asin === reviewAsin && row.current && row.role !== "excluded") ?? rows.find((row) => row.reference_id === activeId) ?? rows[0];
   const price = current?.offer?.price;
   const history = current?.offer?.price_history || [];
   const cues = current?.current ? feedback.filter((item) => item.asins.includes(current.asin)).slice(0, 2) : [];
@@ -82,6 +83,7 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
           <tbody>{rows.map((row) => <tr key={row.reference_id} data-active={row.reference_id === current?.reference_id}>
             <td><button type="button" aria-pressed={row.reference_id === current?.reference_id} onClick={() => {
               setActiveId(row.reference_id);
+              if (reviewAsin && row.asin !== reviewAsin) onShowReviews("");
               if (window.matchMedia("(max-width: 820px)").matches) requestAnimationFrame(() => {
                 inspectorRef.current?.scrollIntoView({ block: "start" });
                 inspectorRef.current?.focus({ preventScroll: true });
@@ -141,6 +143,10 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
         </section>}
         <div className="mt-4 flex flex-wrap items-end gap-3">
           <button type="button" className={used ? "btn-light" : "btn-dark"} disabled={busy || current.role === "excluded" || !current.current} onClick={() => onUse(current.reference_id, !used)}>{used ? "从方案移除" : "用于方案"}</button>
+          {canSource && <button type="button" className="btn-light" aria-expanded={reviewAsin === current.asin} onClick={() => {
+            setActiveId(current.reference_id);
+            onShowReviews(reviewAsin === current.asin ? "" : current.asin);
+          }}>看官方评论</button>}
           {canSource && sourcingPlans.options.length > 0 && <label className="min-w-0 max-w-full text-xs text-slate-600">找货方案
             <select className="field mt-1 max-w-full" value={sourcingPlans.selectedId} disabled={busy} onChange={(event) => sourcingPlans.onSelect(event.target.value)}>
               <option value="">暂不指定方案</option>
@@ -152,6 +158,7 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
             {Object.entries(roles).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select></label>
         </div>
+        {canSource && reviewAsin === current.asin && <div className="mt-4">{renderReviews(current.asin)}</div>}
       </> : <p className="py-6 text-sm text-slate-600">选择列表中的商品，查看主图、报价和来源。</p>}
     </section>
   </div>;

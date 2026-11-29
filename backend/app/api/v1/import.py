@@ -57,13 +57,13 @@ async def preview_market_import(
     file: UploadFile = File(...), import_type: str = Form(...), keyword: str = Form(...),
     marketplace: str = Form(default="US"), sheet_name: Optional[str] = Form(default=None),
     column_mapping: str = Form(default=""),
-    data_mode: str = Form(default="unknown"), source_reference: Optional[str] = Form(default=None),
+    data_mode: str = Form(default="unknown"), source_reference: Optional[str] = Form(default=None), amazon_report: Optional[str] = Form(default=None),
 ):
     content = await _market_file(file)
     try:
         result = preview_market_file(content, filename=file.filename or "report.csv", import_type=import_type,
                                      keyword=keyword, marketplace=marketplace, sheet_name=sheet_name or None,
-                                     column_mapping=_market_mapping(column_mapping), data_mode=data_mode, source_reference=source_reference)
+                                     column_mapping=_market_mapping(column_mapping), data_mode=data_mode, source_reference=source_reference, amazon_report=amazon_report)
     except MarketImportError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return APIResponse(data=result, source="manual")
@@ -74,14 +74,14 @@ async def commit_market_import(
     file: UploadFile = File(...), import_type: str = Form(...), keyword: str = Form(...), report_date: str = Form(...),
     marketplace: str = Form(default="US"), sheet_name: Optional[str] = Form(default=None),
     column_mapping: str = Form(default=""), display_name: Optional[str] = Form(default=None),
-    data_mode: str = Form(default="unknown"), source_reference: Optional[str] = Form(default=None),
+    data_mode: str = Form(default="unknown"), source_reference: Optional[str] = Form(default=None), amazon_report: Optional[str] = Form(default=None),
 ):
     content = await _market_file(file)
     try:
         result = market_import_store.commit(content, filename=file.filename or "report.csv", import_type=import_type,
                                             keyword=keyword, marketplace=marketplace, sheet_name=sheet_name or None,
                                             column_mapping=_market_mapping(column_mapping), report_date=report_date,
-                                            display_name=display_name, data_mode=data_mode, source_reference=source_reference)
+                                            display_name=display_name, data_mode=data_mode, source_reference=source_reference, amazon_report=amazon_report)
     except MarketImportError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (SelectionDatabaseError, OSError) as exc:

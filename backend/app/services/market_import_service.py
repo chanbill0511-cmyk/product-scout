@@ -20,6 +20,7 @@ import zipfile
 from typing import Optional
 
 from app.core.selection_db import SelectionDB, SelectionDatabaseError
+from app.services.amazon_keyword_reports import REPORT_TYPES, TOP_FIELDS, official_json_matrix, period_window, ranked_rows
 
 SCHEMA_VERSION = "market_import.v1"
 PARSER_VERSION = "market-import-v2"
@@ -32,8 +33,8 @@ MAX_COLUMNS = 200
 DEFAULT_ARCHIVE_DIR = Path(__file__).resolve().parents[3] / "data" / "market_imports"
 
 FIELDS = {
-    "keyword": ("关键词", ("keyword", "search term", "search_term", "niche", "关键词", "搜索词", "细分市场")),
-    "search_volume": ("搜索量", ("search_volume", "search volume", "monthly searches", "customer searches", "搜索量", "月搜索量")),
+    "keyword": ("关键词", ("keyword", "search term", "search_term", "search query", "searchquery", "niche", "关键词", "搜索词", "细分市场")),
+    "search_volume": ("搜索量", ("search_volume", "search volume", "search query volume", "searchqueryvolume", "monthly searches", "customer searches", "搜索量", "月搜索量")),
     "units_sold": ("销量", ("units_sold", "units sold", "monthly sales", "purchases", "销量", "月销量")),
     "conversion_rate": ("转化率", ("conversion_rate", "conversion rate", "purchase conversion", "购买转化率", "转化率")),
     "search_frequency_rank": ("搜索频率排名", ("search_frequency_rank", "search frequency rank", "aba_rank", "aba rank", "搜索频率排名", "aba排名")),
@@ -42,7 +43,7 @@ FIELDS = {
     "asin_units_sold": ("ASIN 范围的销量", ("asin_units_sold", "asin units sold", "asin销量")),
     "asin_conversion_rate": ("ASIN 范围的转化率", ("asin_conversion_rate", "asin conversion rate", "asin转化率")),
     "period": ("统计周期", ("period", "reporting period", "统计周期", "数据周期", "周期")),
-    "asin": ("ASIN", ("asin",)),
+    "asin": ("ASIN", ("asin", "clickedasin", "clicked asin")),
     "title": ("商品名称", ("title", "product title", "product name", "商品名称", "产品名称", "标题")),
     "brand": ("品牌", ("brand", "品牌")),
     "price": ("售价（USD）", ("price", "price usd", "price (usd)", "售价", "价格", "美元售价")),
@@ -50,6 +51,7 @@ FIELDS = {
     "review_count": ("评论数", ("review_count", "review count", "reviews", "number of reviews", "评论数", "评论数量")),
     "currency": ("币种", ("currency", "price currency", "price_currency", "币种", "货币")),
     "marketplace": ("站点", ("marketplace", "market", "站点", "商城")),
+    **TOP_FIELDS,
 }
 METRICS = {
     "search_volume": ("SEARCH_VOLUME", "searches"),
@@ -193,8 +195,14 @@ def _matrix(content: bytes, filename: str, sheet_name: Optional[str]):
     return columns, rows, sheets, sheet_name, suffix, source_rows
 
 
-def _mapping(columns: list[str], import_type: str, supplied: Optional[dict]) -> dict:
-    allowed = set(FIELDS) if import_type == "competition" else TRAFFIC_FIELDS
+def _allowed_fields(import_type, amazon_report):
+    if amazon_report == "search_terms":
+        return {"keyword", "period", "marketplace", "asin", "title", *TOP_FIELDS}
+    return set(FIELDS) - TOP_FIELDS.keys() if import_type == "competition" else TRAFFIC_FIELDS
+
+
+def _mapping(columns: list[str], import_type: str, supplied: Optional[dict], amazon_report=None) -> dict:
+    allowed = _allowed_fields(import_type, amazon_report)
     result = {}
     for key in allowed:
         matches = [column for column in columns if column.lower() in FIELDS[key][1]]
@@ -210,7 +218,7 @@ def _mapping(columns: list[str], import_type: str, supplied: Optional[dict]) -> 
                 result.pop(key, None)
             else:
                 result[key] = column
-    if import_type == "traffic_keywords" and ASIN_METRICS.keys().isdisjoint(result):
+    if import_type == "traffic_keywords" and amazon_report != "search_terms" and ASIN_METRICS.keys().isdisjoint(result):
         result.pop("asin", None)
     if len(set(result.values())) != len(result):
         raise MarketImportError("同一个原列不能映射成多个不同指标")
@@ -251,14 +259,17 @@ def _number(value, *, integer=False, ratio=False, positive=False, allow_currency
     return int(number) if integer else float(number)
 
 
+def is_us_market(value):
+    return str(value or "").strip().lower() in {"us", "usa", "united states", "amazon.com", "美国", "美国站", "atvpdkikx0der"}
+
+
 def _analyze(rows, mapping, import_type, keyword, source_rows, data_mode):
     warnings, metrics, asin_metrics, competitors = [], [], [], {}
     matching = 0
     metric_values = {}
-    us_labels = {"us", "usa", "united states", "amazon.com", "美国", "美国站"}
     for row_index, row in zip(source_rows, rows):
         get = lambda key: row.get(mapping.get(key)) if mapping.get(key) else None
-        if mapping.get("marketplace") and str(get("marketplace") or "").lower() not in us_labels:
+        if mapping.get("marketplace") and not is_us_market(get("marketplace")):
             warnings.append(f"第{row_index}行站点不明确或不是美国站，未纳入分析")
             continue
         if mapping.get("keyword") and normalize_keyword(get("keyword")) != keyword:
@@ -350,14 +361,25 @@ def _analyze(rows, mapping, import_type, keyword, source_rows, data_mode):
 
 def preview_market_file(content: bytes, *, filename: str, import_type: str, keyword: str,
                         marketplace: str = "US", sheet_name: Optional[str] = None, column_mapping: Optional[dict] = None,
-                        data_mode: str = "unknown", source_reference: Optional[str] = None) -> dict:
+                        data_mode: str = "unknown", source_reference: Optional[str] = None, amazon_report=None) -> dict:
     keyword, marketplace = _scope(import_type, keyword, marketplace)
+    if amazon_report and (amazon_report not in REPORT_TYPES or import_type != "traffic_keywords" or data_mode != "observed"):
+        raise MarketImportError("官方关键词报表需选择受支持的来源和实际观察口径")
     data_mode, source_reference = _provenance(data_mode, source_reference)
     required = {"keyword"} if import_type == "traffic_keywords" else {"asin"}
-    allowed = set(FIELDS) if import_type == "competition" else TRAFFIC_FIELDS
+    if amazon_report:
+        required.add("period")
+        if amazon_report != "search_terms":
+            required.add("search_volume")
+    allowed = _allowed_fields(import_type, amazon_report)
     fields = [{"key": key, "label": label, "required": key in required} for key, (label, _) in FIELDS.items() if key in allowed]
     try:
-        columns, rows, sheets, chosen, suffix, source_rows = _matrix(content, filename, sheet_name)
+        if Path(filename).suffix.lower() == ".json" and amazon_report in {"search_query_performance", "search_terms"}:
+            if not content or len(content) > MAX_BYTES or sheet_name or column_mapping:
+                raise MarketImportError("请直接上传不超过 10MB 的原始 JSON，无需选择工作表或重映射字段")
+            columns, rows, sheets, chosen, suffix, source_rows = official_json_matrix(content, amazon_report, keyword)
+        else:
+            columns, rows, sheets, chosen, suffix, source_rows = _matrix(content, filename, sheet_name)
     except SheetSelectionRequired as exc:
         return {"columns": [], "sheets": exc.sheets, "sheet_name": None, "sheet_selection_required": True,
                 "mapping": {}, "available_fields": fields, "preview_rows": [], "preview_source_rows": [],
@@ -365,9 +387,20 @@ def preview_market_file(content: bytes, *, filename: str, import_type: str, keyw
                 "missing_fields": ["sheet_name"], "mapping_conflicts": {}, "available_metrics": [], "asin_metrics": [],
                 "competition_summary": None, "marketplace": marketplace, "keyword": keyword,
                 "import_type": import_type, "file_format": "xlsx", "data_mode": data_mode, "source_reference": source_reference}
-    mapping = _mapping(columns, import_type, column_mapping)
+    mapping = _mapping(columns, import_type, column_mapping, amazon_report)
+    if amazon_report and str(mapping.get("keyword", "")).lower() in {"niche", "细分市场"}:
+        raise MarketImportError("请映射实际搜索词列；细分市场名称没有同词搜索量口径")
     missing = required - set(mapping)
     metrics, asin_metrics, summary, matching, warnings, warning_count = _analyze(rows, mapping, import_type, keyword, source_rows, data_mode)
+    top_products = []
+    if amazon_report == "search_terms":
+        warnings = [text for text in warnings if "可用定量指标" not in text]
+        top_products, details = ranked_rows(rows, source_rows, mapping, keyword, data_mode)
+        warnings.extend(details[:50])
+        warning_count = len(warnings)
+    elif amazon_report and not any(row["metric"] == "SEARCH_VOLUME" and row["source_type"] == "OBSERVED" and period_window(row["period"]) for row in metrics):
+        warnings.append("未取得有明确周期的同词搜索量。请使用 YYYY-MM 或起止日期；频率排名不进入趋势。")
+        warning_count += 1
     conflicts = {}
     for key in mapping:
         matches = [column for column in columns if column.lower() in FIELDS[key][1]]
@@ -384,7 +417,8 @@ def preview_market_file(content: bytes, *, filename: str, import_type: str, keyw
             "warning_count": warning_count + bool(missing) + len(conflicts), "missing_fields": sorted(missing), "mapping_conflicts": conflicts,
             "available_metrics": metrics, "asin_metrics": asin_metrics, "competition_summary": summary, "marketplace": marketplace,
             "keyword": keyword, "import_type": import_type, "file_format": suffix[1:],
-            "data_mode": data_mode, "source_reference": source_reference}
+            "data_mode": data_mode, "source_reference": source_reference,
+            **({"amazon_report": amazon_report, "keyword_top_products": top_products} if amazon_report else {})}
 
 
 class MarketImportStore:
@@ -414,10 +448,10 @@ class MarketImportStore:
 
     def commit(self, content: bytes, *, filename: str, import_type: str, keyword: str, report_date: str,
                marketplace="US", sheet_name=None, column_mapping=None, display_name=None,
-               data_mode="unknown", source_reference=None):
+               data_mode="unknown", source_reference=None, amazon_report=None):
         preview = preview_market_file(content, filename=filename, import_type=import_type, keyword=keyword,
                                       marketplace=marketplace, sheet_name=sheet_name, column_mapping=column_mapping,
-                                      data_mode=data_mode, source_reference=source_reference)
+                                      data_mode=data_mode, source_reference=source_reference, amazon_report=amazon_report)
         if preview["missing_fields"] or not preview["matching_row_count"]:
             raise MarketImportError("必要字段或当前范围的资料缺失，请先完成字段映射")
         if preview["mapping_conflicts"]:
@@ -437,6 +471,8 @@ class MarketImportStore:
         content_id = "mc_" + hashlib.sha256(json.dumps(content_identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         identity = {**content_identity, "parser_version": PARSER_VERSION,
                     "data_mode": preview["data_mode"], "source_reference": preview["source_reference"]}
+        if amazon_report:
+            identity["amazon_report"] = amazon_report
         import_id = "mi_" + hashlib.sha256(json.dumps(identity, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         suffix = "." + preview["file_format"]
         self.archive_dir.mkdir(parents=True, exist_ok=True)
@@ -468,6 +504,8 @@ class MarketImportStore:
                   "warning_count": preview["warning_count"],
                   "available_metrics": preview["available_metrics"], "asin_metrics": preview["asin_metrics"], "competition_summary": preview["competition_summary"],
                   "date_source": "USER_CONFIRMED_DATA_CUTOFF"}
+        if amazon_report:
+            record.update(amazon_report=amazon_report, keyword_top_products=preview["keyword_top_products"])
         with self.db.write() as tx:
             existing = tx.get(NAMESPACE, import_id)
             if existing:
@@ -493,7 +531,7 @@ class MarketImportStore:
         self._public(record, document.id)
         raw_hash = str(record.get("raw_file_hash") or "").removeprefix("sha256:")
         suffix = record.get("file_format")
-        if not re.fullmatch(r"[a-f0-9]{64}", raw_hash) or suffix not in {"csv", "xlsx"}:
+        if not re.fullmatch(r"[a-f0-9]{64}", raw_hash) or suffix not in {"csv", "xlsx", "json"}:
             raise SelectionDatabaseError("市场报告原件引用无效")
         from app.core.archive_paths import ArchivePathError, resolve_archive_path
         try:

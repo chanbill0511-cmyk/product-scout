@@ -38,6 +38,7 @@ export default function Opportunities() {
   const pending = useRef<{ key: string; requestId: string } | null>(null);
   const submitting = useRef(false);
   const [sourceQuery, setSourceQuery] = useState("");
+  const [discoveryKeyword, setDiscoveryKeyword] = useState("");
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
     const out = new URLSearchParams();
@@ -46,6 +47,7 @@ export default function Opportunities() {
       if (value) out.set(key, value);
     }
     setSourceQuery(out.toString());
+    setDiscoveryKeyword((q.get("keyword") || "").slice(0, 200));
     if (out.size || q.get("view") === "saved") setPanel("saved");
   }, []);
   useEffect(() => {
@@ -126,7 +128,7 @@ export default function Opportunities() {
         <button type="button" className="work-tab" aria-current={panel === "discover" ? "page" : undefined} onClick={() => setPanel("discover")}>发现商品</button>
         <button type="button" className="work-tab" aria-current={panel === "saved" ? "page" : undefined} onClick={() => setPanel("saved")}>我的机会</button>
       </nav>
-      <div hidden={panel !== "discover"}><OpportunityDiscovery /></div>
+      <div hidden={panel !== "discover"}><OpportunityDiscovery key={discoveryKeyword} initialKeyword={discoveryKeyword} /></div>
       <div hidden={panel !== "saved"}>
       <form onSubmit={create} className="mt-5 flex flex-wrap gap-3">
         <label className="min-w-64 flex-1">
@@ -197,6 +199,8 @@ export default function Opportunities() {
                   </span>
                 </Link>
                 <div className="flex flex-wrap items-center gap-2">
+                  {o.presentation?.lookup_asin && <Link className="rounded px-2 py-1 text-sm text-primary-700 hover:bg-primary-50"
+                    href={`/opportunities/${o.opportunity_id}?workspace=references&anchor=opportunity-feedback&review_asin=${encodeURIComponent(o.presentation.lookup_asin)}`}>看官方评论</Link>}
                   {!cover && o.presentation?.lookup_asin && <Link className="rounded px-2 py-1 text-sm text-primary-700 hover:bg-primary-50"
                     href={`/opportunities/${o.opportunity_id}?workspace=references&anchor=opportunity-research&decision_research=${encodeURIComponent(`cover:${o.presentation.lookup_asin}`)}`}>补查图片</Link>}
                   <MoveToTrashButton kind="opportunities" id={o.opportunity_id} revision={o.revision} name={title}

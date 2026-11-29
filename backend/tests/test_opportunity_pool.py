@@ -104,6 +104,27 @@ async def run_lookup(queue, keyword=KEYWORD, request="lookup", asins=None):
     return await queue.run_one(task["job_id"])
 
 
+async def test_review_reuses_asin_catalog_without_broadening_keyword_pool_access(pool):
+    queue, _, _, _ = pool
+    lookup = await run_lookup(queue, asins=[ASINS[0]])
+    assert lookup["status"] == "succeeded"
+    catalog_id = lookup["job_id"]
+    with pytest.raises(ResearchJobError, match="POOL_KEYWORD_JOB_REQUIRED"):
+        queue.keyword_catalog("owner", catalog_id)
+    with pytest.raises(ResearchJobError, match="ASIN_NOT_IN_RESEARCH"):
+        queue.submit_pool_research("owner", catalog_id, "reference_enrichment", [ASINS[1]], "not-listed")
+    with pytest.raises(ResearchJobError, match="RESEARCH_JOB_NOT_FOUND"):
+        queue.submit_pool_research("other", catalog_id, "reference_enrichment", [ASINS[0]], "not-owner")
+    task = queue.submit_pool_research("owner", catalog_id, "reference_enrichment", [ASINS[0]], "review")
+    assert task["operation"] == "reference_enrichment" and task["parameters"]["asins"] == [ASINS[0]]
+    assert queue.submit_pool_research("owner", catalog_id, "reference_enrichment", [ASINS[0]], "review")["job_id"] == task["job_id"]
+
+    keyword = await run_lookup(queue, request="keyword")
+    price = queue.submit_pricing("owner", keyword["job_id"], [ASINS[0]], "price")
+    review = queue.submit_pool_research("owner", keyword["job_id"], "reference_enrichment", [ASINS[0]], "review-keyword")
+    assert price["job_id"] != review["job_id"]
+
+
 async def test_pool_keyword_only_uses_one_catalog_call_and_archived_evidence(pool):
     queue, store, calls, _ = pool
     count = len(store.list_opportunities())

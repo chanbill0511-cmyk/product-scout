@@ -13,6 +13,7 @@ import OpportunityResearch from "@/components/candidate/OpportunityResearch";
 import OpportunityDemand from "@/components/candidate/OpportunityDemand";
 import OpportunityDecision from "@/components/candidate/OpportunityDecision";
 import OpportunityReferenceWorkspace from "@/components/candidate/OpportunityReferenceWorkspace";
+import { OpportunityOfficialReview } from "@/components/candidate/OfficialReviewPanel";
 import { useParams, useRouter } from "next/navigation";
 import { apiRequest, ApiError } from "@/lib/api";
 const id = () => crypto.randomUUID();
@@ -35,6 +36,7 @@ export default function OpportunityDetail() {
   const [reuseBusy, setReuseBusy] = useState(false);
   const [reuseReadFailed, setReuseReadFailed] = useState(false);
   const [researchEntry, setResearchEntry] = useState<{ value: string } | null>(null);
+  const [reviewAsin, setReviewAsin] = useState("");
   const [comparableRefIds, setComparableRefIds] = useState<string[]>([]);
   const rev = useRef(0);
   const routeOpRef=useRef(opId);routeOpRef.current=opId;
@@ -95,7 +97,10 @@ export default function OpportunityDetail() {
   const restoreLocation = (value:any) => {
     const query=new URLSearchParams(window.location.search);
     const anchor=query.get("anchor");
-    setPendingAnchor(["opportunity-settings","opportunity-references","opportunity-demand","opportunity-concepts","opportunity-sourcing","opportunity-candidate","opportunity-research"].includes(anchor || "") ? anchor || "" : "");
+    const review = (query.get("review_asin") || "").toUpperCase();
+    const validReview = (value.references || []).some((ref: any) => ref.asin === review && ref.role !== "excluded" && sameOpportunityScope(ref.scope, value.research_scope));
+    setReviewAsin(validReview ? review : "");
+    setPendingAnchor((["opportunity-settings","opportunity-references","opportunity-demand","opportunity-concepts","opportunity-sourcing","opportunity-candidate","opportunity-research"].includes(anchor || "") || anchor === "opportunity-feedback" && validReview) ? anchor || "" : "");
     const entry = query.get("decision_research");
     setResearchEntry(entry ? { value: entry } : null);
     const resolved=resolveOpportunityLocation(value,query);
@@ -119,6 +124,16 @@ export default function OpportunityDetail() {
     if(resolved.invalid.length)setNotice(`链接中的${resolved.invalid.join("、")}已过期或不属于当前机会，已清除，请重新选择。`);
     locationOwner.current=opId;
     window.history.replaceState(window.history.state,"",opportunityLocationHref(opId,location,query.toString()));
+  };
+  const showReviews = (asin: string) => {
+    setReviewAsin(asin);
+    const current = new URL(window.location.href);
+    if (asin) current.searchParams.set("review_asin", asin);
+    else {
+      current.searchParams.delete("review_asin");
+      if (current.searchParams.get("anchor") === "opportunity-feedback") current.searchParams.delete("anchor");
+    }
+    window.history.replaceState(window.history.state, "", current.pathname + current.search);
   };
   const apply = (x: any) => {
     if(x?.opportunity_id!==routeOpRef.current || (opportunityRef.current?.opportunity_id===x.opportunity_id && x.revision<rev.current))return;
@@ -152,7 +167,7 @@ export default function OpportunityDetail() {
   };
   useEffect(() => {
     locationOwner.current="";opportunityRef.current=null;rev.current=0;topicScope.current=null;pendingReuseRequest.current=null;
-    setO(null);setError("");setNotice("");setConflict(false);setBusy(false);invalidateReusePreview();
+    setO(null);setError("");setNotice("");setConflict(false);setBusy(false);setReviewAsin("");invalidateReusePreview();
     setExistingProject("");setReuseCandidate("");setConceptError("");
     setVersion("");setMatch("");setQuote("");setPrimary("");setSupplier("");setPrice("");setCurrency("");setMoq("");setDate("");setReference("");setMinQty("");setMaxQty("");setLead("");setReason("");setConfirmed(false);
     setRefIds([]);setComparableRefIds([]);setTopicSelections([]);setConcept("");setConceptBaseVersion("");setConceptMode("new");setName("");setDiff("");setVariant("");setAttributes([]);setUnit("");setPieces("1");setTargetPrice("");
@@ -676,6 +691,12 @@ export default function OpportunityDetail() {
             }}
             onResearch={(snapshotId) => openOpportunityNextStep("COMPETITOR_PRICE_MISSING", snapshotId)}
             onFindImage={(objectAsin) => openOpportunityNextStep("COMPETITOR_PRICE_MISSING", `cover:${objectAsin}`)}
+            reviewAsin={reviewAsin}
+            onShowReviews={showReviews}
+            renderReviews={(objectAsin) => <OpportunityOfficialReview key={`${opId}:${objectAsin}`} asin={objectAsin}
+              opportunityId={opId} busy={busy || reuseBusy || conflict} write={write} onReload={load} onClose={() => showReviews("")}
+              onAdopt={refs.some((ref: any) => ref.asin === objectAsin && refIds.includes(ref.reference_id)) ? addTopicSelection : undefined}
+              selectedTopics={topicSelections} />}
             onSourcing={() => openOpportunityNextStep("SOURCE_MISSING")}
             supplierHref={(objectAsin) => opportunitySupplierHref(opId, objectAsin, selected?.version_id)}
             sourcingPlans={{
@@ -744,7 +765,7 @@ export default function OpportunityDetail() {
               竞品资料
             </Link>
             <Link href={opportunityToolHref("/review-analyzer")} className="text-blue-700">
-              评论分析
+              手动分析评论文件
             </Link>
           </div>
         </section>

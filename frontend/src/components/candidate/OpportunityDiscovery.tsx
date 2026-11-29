@@ -5,6 +5,8 @@ import { Grid2X2, List, Search } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { apiRequest } from "@/lib/api";
 import ProductImage from "@/components/product/ProductImage";
+import CatalogPreview from "@/components/candidate/CatalogPreview";
+import { CatalogOfficialReview } from "@/components/candidate/OfficialReviewPanel";
 
 import { Catalog, jobPath, opportunityError, ResultRow, useDiscoveryJob } from "@/lib/useDiscoveryJob";
 export { opportunityError } from "@/lib/useDiscoveryJob";
@@ -21,10 +23,10 @@ function migrateDiscoverySession(input: unknown) {
 }
 const metricNames: Record<string, string> = { SEARCH_VOLUME: "搜索量", UNITS_SOLD: "销量", CONVERSION_RATE: "转化率", SEARCH_FREQUENCY_RANK: "搜索频率排名", TOP_ASIN_CLICK_SHARE: "头部 ASIN 点击占比" };
 
-export default function OpportunityDiscovery() {
+export default function OpportunityDiscovery({ initialKeyword = "" }: { initialKeyword?: string }) {
   const router = useRouter();
   const [mode, setMode] = useState<"keyword" | "asin" | "report">("keyword");
-  const [keyword, setKeyword] = useState("");
+  const [keyword, setKeyword] = useState(initialKeyword);
   const [asins, setAsins] = useState("");
   const [catalog, setCatalog] = useState<Catalog | null>(null);
   const [reports, setReports] = useState<Report[] | null>(null);
@@ -32,6 +34,9 @@ export default function OpportunityDiscovery() {
   const [metric, setMetric] = useState<{ import_id: string; metric_id: string } | null>(null);
   const [name, setName] = useState("");
   const [layout, setLayout] = useState<"table" | "grid">("table");
+  const [activeAsin, setActiveAsin] = useState("");
+  const [reviewAsin, setReviewAsin] = useState("");
+  const reviewDialog = useRef<HTMLDialogElement>(null);
   const [brand, setBrand] = useState("");
   const [onlyPhotos, setOnlyPhotos] = useState(false);
   const [onlyDimensions, setOnlyDimensions] = useState(false);
@@ -62,16 +67,20 @@ export default function OpportunityDiscovery() {
 
   useEffect(() => {
     if (!restoredBody) return;
+    if (initialKeyword && restoredBody.keyword !== initialKeyword) { lookup.clear(); return; }
     setKeyword(restoredBody.keyword);
     setAsins(restoredBody.asins.join(" "));
     if (restoredBody.asins.length) setMode("asin");
-  }, [restoredBody]);
+  }, [restoredBody, initialKeyword]);
 
   useEffect(() => {
     if (completed?.catalog) setCatalog(completed.catalog);
   }, [completed]);
+  useEffect(() => {
+    if (reviewAsin && !reviewDialog.current?.open) reviewDialog.current?.showModal();
+  }, [reviewAsin]);
 
-  const resetResults = () => { setCatalog(null); setReports(null); setSelection([]); setMetric(null); setError(""); };
+  const resetResults = () => { setCatalog(null); setReports(null); setSelection([]); setActiveAsin(""); setMetric(null); setError(""); };
   const toggle = (asin: string) => setSelection((previous) => previous.includes(asin) ? previous.filter(item => item !== asin) : [...previous, asin]);
 
   async function search(event: React.FormEvent) {
@@ -86,6 +95,8 @@ export default function OpportunityDiscovery() {
     setError("");
     if (mode !== "report") {
       setSelection([]);
+      setActiveAsin("");
+      setCatalog(null);
       await lookup.start({ keyword: seed, asins: identifiers });
       return;
     }
@@ -122,6 +133,10 @@ export default function OpportunityDiscovery() {
   const rows = (catalog?.products || []).filter(row =>
     (!onlyPhotos || !!row.main_image_url) && (!onlyDimensions || !!row.dimensions?.length)
     && (!brand.trim() || (row.brand || "").toLowerCase().includes(brand.trim().toLowerCase())));
+  const activeRow = rows.find(row => row.asin === activeAsin);
+  const preview = activeRow && <CatalogPreview row={activeRow} observedAt={catalog?.observed_at || ""}
+    selected={selection.includes(activeRow.asin)} onSelect={() => toggle(activeRow.asin)}
+    onReviews={completed?.job_id ? () => setReviewAsin(activeRow.asin) : undefined} />;
   const renderProduct = (row: ResultRow, grid = false) => <>
     <ProductImage source="amazon" url={row.main_image_url} title={row.title || row.asin} className={grid ? "mx-auto aspect-square h-40 w-full" : "h-14 w-14"} detail={grid} />
     <span className="min-w-0 flex-1">
@@ -181,24 +196,29 @@ export default function OpportunityDiscovery() {
         {filterNotice && <span role="status" className="text-xs text-slate-600">{filterNotice}</span>}
       </div>
       {!rows.length && <p className="border-t border-slate-200 py-6 text-sm text-slate-600">{catalog.products.length ? "当前筛选没有商品。" : "Amazon 目录没有返回匹配商品。"}</p>}
-      {rows.length > 0 && (layout === "grid" ? <ul className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        {rows.map(row => <li key={row.asin} className="rounded-lg border border-slate-200 p-3">
-          <label className="flex cursor-pointer flex-col gap-2">
-            {renderProduct(row, true)}
-            <span className="flex items-center gap-2 text-xs"><input type="checkbox" aria-label={`选择 ${row.asin}`} checked={selection.includes(row.asin)} onChange={() => toggle(row.asin)} />加入机会</span>
-          </label>
-        </li>)}
-      </ul> : <div className="reference-table-scroll">
-        <table className="reference-table">
-          <thead><tr><th scope="col">商品 / ASIN</th><th scope="col">尺寸资料</th><th scope="col">选入</th></tr></thead>
-          <tbody>{rows.map(row => <tr key={row.asin} data-active={selection.includes(row.asin)}>
-            <td><div className="flex items-center gap-3">{renderProduct(row)}</div></td>
-            <td>{row.dimensions?.length ? "有记录" : "待核对"}</td>
-            <td><input type="checkbox" aria-label={`选择 ${row.asin}`} checked={selection.includes(row.asin)} onChange={() => toggle(row.asin)} /></td>
-          </tr>)}</tbody>
-        </table>
-      </div>)}
+      {rows.length > 0 && <div className={`grid items-start gap-4 ${activeRow ? "lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]" : ""}`}>
+        <ul className={layout === "grid" ? "grid grid-cols-2 gap-3 lg:grid-cols-3" : "min-w-0 divide-y divide-slate-200 rounded-lg border border-slate-200"}>
+          {rows.map(row => <li key={row.asin} className={`min-w-0 p-3 ${layout === "grid" ? "rounded-lg border border-slate-200" : ""} ${activeAsin === row.asin ? `bg-teal-50 ${layout === "grid" ? "col-span-2 lg:col-span-1" : ""}` : ""}`}>
+            <div className={layout === "grid" ? "space-y-2" : "flex items-center gap-3"}>
+              <button type="button" aria-label={`查看商品概况 ${row.asin}`} aria-expanded={activeAsin === row.asin}
+                className={`min-w-0 flex-1 text-left hover:text-teal-800 ${layout === "grid" ? "flex w-full flex-col gap-2" : "flex items-center gap-3"}`}
+                onClick={() => setActiveAsin(current => current === row.asin ? "" : row.asin)}>{renderProduct(row, layout === "grid")}</button>
+              <label className="flex shrink-0 items-center gap-2 text-xs text-slate-700">
+                <input type="checkbox" aria-label={`选择 ${row.asin}`} checked={selection.includes(row.asin)} onChange={() => toggle(row.asin)} />
+                <span className={layout === "grid" ? "" : "hidden sm:inline"}>选入</span>
+              </label>
+            </div>
+            {activeAsin === row.asin && <div className="mt-3 lg:hidden">{preview}</div>}
+          </li>)}
+        </ul>
+        {preview && <aside className="sticky top-20 hidden min-w-0 lg:block">{preview}</aside>}
+      </div>}
     </>}
+    {reviewAsin && completed?.job_id && <dialog ref={reviewDialog} aria-label="商品评论研究"
+      className="max-h-[90dvh] w-[min(95vw,42rem)] overflow-y-auto rounded-xl bg-white p-0 shadow-xl backdrop:bg-slate-950/35"
+      onCancel={event => { event.preventDefault(); setReviewAsin(""); }}>
+      <CatalogOfficialReview key={`${completed.job_id}:${reviewAsin}`} catalogJob={completed.job_id} asin={reviewAsin} onClose={() => setReviewAsin("")} />
+    </dialog>}
 
     {reports && <section className="mt-4 border-b border-slate-200">
       <h2 className="text-lg font-semibold">匹配的市场报告</h2>
@@ -215,7 +235,7 @@ export default function OpportunityDiscovery() {
       </div>)}
     </section>}
 
-    {(selection.length > 0 || metric) && <div className="sticky bottom-0 mt-4 flex flex-wrap items-end gap-3 border-y border-slate-200 bg-white py-3">
+    {(selection.length > 0 || metric) && <div className="bottom-0 mt-4 flex flex-wrap items-end gap-3 border-y border-slate-200 bg-white py-3 sm:sticky">
       <span role="status" className="mr-auto self-center text-sm font-medium">{metric ? "已选 1 项报告指标" : `已选 ${selection.length} 件商品`}</span>
       <label className="w-56 max-w-full text-xs text-slate-600">产品中文名（选填）
         <input className="field mt-1" value={name} onChange={(event) => setName(event.target.value)} maxLength={200} />

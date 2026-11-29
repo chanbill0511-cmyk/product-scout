@@ -51,7 +51,7 @@ def normalize_references(payload,evidence,scope):
             main_image_url=main,parent_asins=sorted(set(parent)),child_asins=sorted(set(child)),
             variation_role='child' if parent else 'parent' if child else 'unknown',
             product_type=next((x.get('productType') for x in item.get('productTypes') or [] if x.get('marketplaceId') in (None,US)),None),
-            browse_nodes=deepcopy(item.get('classifications') or []),sales_ranks=deepcopy(item.get('salesRanks') or []),
+            browse_nodes=deepcopy(item.get('classifications') or []),catalog_classification=deepcopy(summary.get('browseClassification')),sales_ranks=deepcopy(item.get('salesRanks') or []),
             dimensions=deepcopy(item.get('dimensions') or []),retrieval_position=position,
             source_evidence_id=evidence['source_evidence_id'],evidence_version=evidence['evidence_version'],observed_at=evidence['observed_at'],
             marketplace='US',source_type='OBSERVED',is_demand_evidence=False))

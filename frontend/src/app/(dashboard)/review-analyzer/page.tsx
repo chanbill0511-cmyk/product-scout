@@ -108,6 +108,11 @@ export default function ReviewAnalyzerPage() {
     setLoading(true);
 
     const reviews = parseReviews();
+    if (!reviews.length) {
+      setError("请粘贴至少一条有效评论，再开始手动分析。");
+      setLoading(false);
+      return;
+    }
 
     try {
       const res = await fetch("/api/v1/review-analyzer/analyze", {
@@ -192,7 +197,7 @@ export default function ReviewAnalyzerPage() {
       {/* Header */}
       <div className="mb-6">
         <h2 className="text-3xl font-bold text-slate-900">评论分析</h2>
-        <p className="text-slate-500 mt-1">AI 驱动的评论情感分析与洞察提取</p>
+        <p className="text-slate-500 mt-1">分析手动粘贴的评论。官方主题可在「发现商品」或「市场与竞品」的商品旁核对。</p>
       </div>
 
       {/* Input Section */}
@@ -222,13 +227,13 @@ export default function ReviewAnalyzerPage() {
             className="w-full px-4 py-2.5 rounded-lg border border-slate-200 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary transition resize-y"
           />
           <p className="text-xs text-slate-400 mt-1.5">
-            每行一条 JSON：{"{"}rating, title, content, date{"}"}，留空将使用默认示例数据
+            每行一条 JSON，包含评分、标题、内容和日期。输入框中的文字仅为格式示例。
           </p>
         </div>
 
         <button
           onClick={handleAnalyze}
-          disabled={loading}
+          disabled={loading || !reviewsText.trim()}
           className="flex items-center gap-2 px-6 py-2.5 bg-primary text-white rounded-lg font-medium hover:bg-primary-700 disabled:opacity-50 transition"
         >
           {loading ? (

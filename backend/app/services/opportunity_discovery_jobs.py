@@ -79,7 +79,7 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
         previous = self._replay(owner, request_id, signature)
         if previous is not None:
             return previous
-        catalog, result = self.keyword_catalog(owner, catalog_job_id)
+        catalog, result = self.keyword_catalog(owner, catalog_job_id, allow_asins=operation == "reference_enrichment")
         if not set(asins).issubset({row["asin"] for row in result["references"]}):
             raise ResearchJobError("ASIN_NOT_IN_RESEARCH", 422)
         if operation == "restrictions" and not self.service.account().get("seller_id"):
@@ -101,8 +101,7 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
         if catalog and (catalog["credential_generation"] != generation or catalog["account_scope"] != account):
             raise ResearchJobError("CREDENTIAL_SCOPE_CHANGED")
         catalog_job_id = catalog["job_id"] if catalog else None
-        fingerprint = digest([owner, scope, generation, account, parameters, catalog_job_id]) if catalog else digest(
-            [owner, scope, generation, account, parameters])
+        fingerprint = digest([owner, scope, generation, account, operation, parameters, catalog_job_id])
         stamp, job_id = now(), str(uuid.uuid4())
         record = dict(job_id=job_id, owner=owner, operation=operation, parameters=parameters, scope=scope,
                       input_hash=fingerprint, credential_generation=generation, account_scope=account,
@@ -133,15 +132,15 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
             self._wake.set()
         return self.public(record)
 
-    def keyword_catalog(self, owner, job_id, *, tx=None):
+    def keyword_catalog(self, owner, job_id, *, tx=None, allow_asins=False):
         if tx is None:
             with self.db.read() as read:
-                return self.keyword_catalog(owner, job_id, tx=read)
+                return self.keyword_catalog(owner, job_id, tx=read, allow_asins=allow_asins)
         row = tx.get(self.namespace, job_id)
         if row is None or not self._owns(tx, row.payload, owner):
             raise ResearchJobError("RESEARCH_JOB_NOT_FOUND", 404)
         job = row.payload
-        if job["operation"] != "catalog_search" or job["scope"]["marketplace"] != "US" or job["parameters"].get("asins"):
+        if job["operation"] != "catalog_search" or job["scope"]["marketplace"] != "US" or (not allow_asins and job["parameters"].get("asins")):
             raise ResearchJobError("POOL_KEYWORD_JOB_REQUIRED", 422)
         self._guard(job, tx=tx)
         public = self.public(job)
@@ -193,7 +192,8 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
         if self.client.credential_scope != job["credential_generation"] or self.service.account() != job["account_scope"]:
             raise ResearchJobError("CREDENTIAL_SCOPE_CHANGED")
         if job.get("catalog_job_id"):
-            self.keyword_catalog(job["owner"], job["catalog_job_id"], tx=tx)
+            self.keyword_catalog(job["owner"], job["catalog_job_id"], tx=tx,
+                                 allow_asins=job["operation"] == "reference_enrichment")
 
     def publish(self, job, result):
         if job["operation"] != "catalog_search":

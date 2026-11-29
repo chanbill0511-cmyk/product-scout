@@ -1,11 +1,51 @@
 """AI 评论分析 API"""
 import json
-from fastapi import APIRouter
+from typing import Annotated, Optional
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
+from app.api.v1.auth import require_owner
+from app.api.v1.opportunity_research import guarded
 from app.schemas.common import APIResponse
+from app.schemas.opportunity import ASIN, DiscoveryId
 from app.services.ai_task_service import ai_task_service
+from app.services.amazon_research_jobs import amazon_research_jobs
+from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
+from app.services.opportunity_review_insights import catalog_feedback, opportunity_feedback, summarize_feedback
 
 router = APIRouter()
+
+OpportunityId = Annotated[str, Field(min_length=1, max_length=100)]
+
+
+def _official_review(owner, asin, opportunity_id, catalog_job_id, job_id):
+    if bool(opportunity_id) == bool(catalog_job_id) or (catalog_job_id and not job_id):
+        raise HTTPException(422, detail={"code": "INVALID_REVIEW_SCOPE"})
+    if opportunity_id:
+        return guarded(lambda: opportunity_feedback(amazon_research_jobs, opportunity_id, asin, job_id))
+    return guarded(lambda: catalog_feedback(opportunity_discovery_jobs, str(owner.id), catalog_job_id, asin, job_id))
+
+
+@router.get("/official")
+def official_review(asin: Annotated[str, Query(pattern=r"^[A-Z0-9]{10}$")],
+                    owner=Depends(require_owner), opportunity_id: Optional[OpportunityId] = None,
+                    catalog_job_id: Optional[DiscoveryId] = None, job_id: Optional[DiscoveryId] = None):
+    return APIResponse(data={"review": _official_review(owner, asin, opportunity_id, catalog_job_id, job_id)}, source="real")
+
+
+class OfficialSummaryRequest(BaseModel):
+    asin: ASIN
+    opportunity_id: Optional[OpportunityId] = None
+    catalog_job_id: Optional[DiscoveryId] = None
+    job_id: Optional[DiscoveryId] = None
+    snapshot_id: DiscoveryId
+
+
+@router.post("/official/summary")
+async def official_review_summary(req: OfficialSummaryRequest, owner=Depends(require_owner)):
+    review = _official_review(owner, req.asin.upper(), req.opportunity_id, req.catalog_job_id, req.job_id)
+    if not review or review["snapshot_id"] != req.snapshot_id:
+        raise HTTPException(409, detail={"code": "REVIEW_EVIDENCE_CHANGED"})
+    return APIResponse(data=await summarize_feedback(review), source="derived")
 
 
 class ReviewAnalyzeRequest(BaseModel):
