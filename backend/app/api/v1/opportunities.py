@@ -3,10 +3,11 @@ from typing import Annotated, Optional
 import re
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.routing import APIRoute
+from pydantic import Field
 from app.core.selection_db import RevisionConflict, SelectionDatabaseError
 from app.schemas.common import APIResponse
 from app.schemas.opportunity import (
-    OpportunityCreate, OpportunityUpdate, ReferenceCreate, ReferenceUpdate, ConceptCreate, DiscoverCatalog, CoverBatch,
+    ASIN, OpportunityCreate, OpportunityUpdate, ReferenceCreate, ReferenceUpdate, ConceptCreate, DiscoverCatalog, CoverBatch,
     SourcingMatchCreate, SourcingMatchUpdate, OpportunityQuoteCreate, OpportunityDemandCreate,
 )
 from app.services.market_opportunity_service import market_opportunity_store, OpportunityError
@@ -78,8 +79,23 @@ async def get_catalog_job(job_id: str, owner: User = Depends(require_owner)):
 
 
 @router.get("/discover/jobs/{job_id}/pool")
-async def get_opportunity_pool(job_id: str, owner: User = Depends(require_owner)):
-    return APIResponse(data=read_pool(str(owner.id), job_id), source="real")
+async def get_opportunity_pool(
+    job_id: str, owner: User = Depends(require_owner),
+    pricing_job_id: Optional[str] = Query(default=None, max_length=100),
+    opportunity_id: Optional[str] = Query(default=None, max_length=100),
+):
+    return APIResponse(data=read_pool(str(owner.id), job_id, pricing_job_id=pricing_job_id,
+                                     opportunity_id=opportunity_id), source="real")
+
+
+class PoolPricingCreate(RequestIdentity):
+    asins: list[ASIN] = Field(min_length=1, max_length=20)
+
+
+@router.post("/discover/jobs/{job_id}/pricing", status_code=202)
+async def submit_pool_pricing(job_id: str, payload: PoolPricingCreate, owner: User = Depends(require_owner)):
+    return APIResponse(data=opportunity_discovery_jobs.submit_pricing(str(owner.id), job_id,
+        payload.asins, payload.request_id), source="real")
 
 
 @router.post("/discover/jobs/{job_id}/cancel")

@@ -16,6 +16,8 @@ type StoredJob = { body: string; request_id: string; job?: string };
 const errors: Record<string, string> = {
   TIMEOUT: "Amazon 查询超时，可以重新查询。",
   HTTP_429: "Amazon 查询达到限流，请稍后重试。",
+  CATALOG_RESPONSE_INVALID: "Amazon 目录返回的数据无法核验，请稍后重试。",
+  HTTP_401: "Amazon 授权未通过，请核对账号和凭证。",
   HTTP_403: "Amazon 拒绝访问，请核对当前操作所需的授权角色。",
   SP_API_UNCONFIGURED: "请先配置 Amazon SP-API。",
   INTEGRATION_DISABLED: "Amazon SP-API 已停用。",

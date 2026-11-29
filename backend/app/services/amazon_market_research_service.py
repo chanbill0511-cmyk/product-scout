@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 import uuid
 from copy import deepcopy
 from datetime import datetime,timedelta,timezone
@@ -25,6 +26,14 @@ LIMITATIONS={
 def now():return datetime.now(timezone.utc).isoformat()
 def digest(value):return hashlib.sha256(json.dumps(value,sort_keys=True,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode()).hexdigest()
 
+def valid_catalog_items(payload):
+    items = payload.get("items")
+    return isinstance(items, list) and all(
+        isinstance(item, dict) and isinstance(item.get("asin"), str)
+        and re.fullmatch(r"[A-Z0-9]{10}", item["asin"]) for item in items
+    )
+
+
 def normalize_references(payload,evidence,scope):
     references=[]
     for position,item in enumerate(payload.get('items') or [],1):
@@ -36,6 +45,7 @@ def normalize_references(payload,evidence,scope):
         for group in item.get('relationships') or []:
             if not isinstance(group,dict) or group.get('marketplaceId') not in (None,US):continue
             for relation in group.get('relationships') or []:
+                if not isinstance(relation, dict) or relation.get('type') != 'VARIATION': continue
                 parent.extend(relation.get('parentAsins') or []);child.extend(relation.get('childAsins') or [])
         references.append(dict(reference_id='ref_'+digest([scope,asin])[:24],asin=asin,title=summary.get('itemName'),brand=summary.get('brand'),
             main_image_url=main,parent_asins=sorted(set(parent)),child_asins=sorted(set(child)),
@@ -112,12 +122,16 @@ class AmazonMarketResearchService:
             record['components'][name]=component
             async with self._locks.setdefault(key,asyncio.Lock()):
                 guard();cached=self._cache(key)
-                if cached and cached['expires_at']>now():
+                if cached and cached['expires_at']>now() and (
+                    operation != 'catalog_search' or valid_catalog_items(cached['evidence']['payload'])
+                ):
                     component.update(status=cached['status'],last_success=deepcopy(cached['evidence']),valid_result_indices=deepcopy(cached['evidence'].get('valid_result_indices')),cache_hit=True)
                 else:
                     component['status']='running';await emit()
                     try:
                         value=await fetcher();guard()
+                        if operation == 'catalog_search' and not valid_catalog_items(value):
+                            raise SPAPIError('CATALOG_RESPONSE_INVALID')
                         payload_hash=digest(value);observed_at=now()
                         evidence=dict(source_evidence_id='amazon_'+digest([name,inputs,generation,account,payload_hash])[:24],evidence_version=payload_hash,payload_hash=payload_hash,payload=deepcopy(value),observed_at=observed_at,
                             expires_at=(datetime.now(timezone.utc)+ttl).isoformat(),source_type='INFERRED' if operation=='fees' else 'OBSERVED',is_confirmed_fee=False if operation=='fees' else None)

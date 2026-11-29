@@ -1,25 +1,15 @@
 "use client";
 
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Search } from "lucide-react";
-import ProductImage from "@/components/product/ProductImage";
+import OpportunityPoolResults from "@/components/candidate/OpportunityPoolResults";
 import { apiRequest } from "@/lib/api";
 import { safeJourneyReturnPath } from "@/lib/journeyNavigation";
-import { jobPath, opportunityError, ResultRow, useDiscoveryJob } from "@/lib/useDiscoveryJob";
-
-type PoolReference = ResultRow & { observed_at: string; source_evidence_id: string };
-type PoolResult = {
-  job_id: string;
-  query: { marketplace: "US"; keyword: string };
-  search_state: "candidates" | "catalog_empty";
-  catalog_snapshot: {
-    result_id: string | null; observed_at: string; source_evidence_id: string;
-    sample_count: number; page_size: number; has_next_page: boolean; cache_hit: boolean;
-  };
-  groups: { id: string; title: string; reason: string; references: PoolReference[]; missing: string[] }[];
-};
+import { jobPath, opportunityError, useDiscoveryJob } from "@/lib/useDiscoveryJob";
+import type { PoolResult } from "@/lib/opportunityPoolTypes";
+import { emptyPoolFilters, priceBounds, PoolFilters } from "@/lib/opportunityPool";
 
 function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
   initialKeyword: string; opportunityId: string; returnTo: string | null;
@@ -29,9 +19,30 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
   const [resultError, setResultError] = useState("");
   const [resultRetry, setResultRetry] = useState(0);
   const [reading, setReading] = useState(false);
-  const lookup = useDiscoveryJob<{ keyword: string; asins: string[] }>(
-    `productscout.opportunity-pool.catalog.v1:${opportunityId}:${initialKeyword}`,
-  );
+  const storageKey = `productscout.opportunity-pool.catalog.v1:${opportunityId}:${initialKeyword}`;
+  const lookup = useDiscoveryJob<{ keyword: string; asins: string[] }>(storageKey);
+  const [draftFilters, setDraftFilters] = useState(emptyPoolFilters);
+  const [filters, setFilters] = useState(emptyPoolFilters);
+  const submittedFilters = useRef(emptyPoolFilters);
+  const validPrice = priceBounds(draftFilters).valid;
+
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(`${storageKey}.filters`) || "null") as PoolFilters | null;
+      if (saved && typeof saved.min === "string" && typeof saved.max === "string" && typeof saved.repeat === "boolean"
+        && priceBounds(saved).valid) {
+        submittedFilters.current = saved;
+        setDraftFilters(saved);
+        setFilters(saved);
+      }
+    } catch { /* Filters also work without browser storage. */ }
+  }, [storageKey]);
+
+  function rememberFilters(value: PoolFilters) {
+    submittedFilters.current = value;
+    try { sessionStorage.setItem(`${storageKey}.filters`, JSON.stringify(value)); }
+    catch { /* Filters also work without browser storage. */ }
+  }
   const { completed, restoredBody } = lookup;
   useEffect(() => {
     if (restoredBody) setKeyword(restoredBody.keyword);
@@ -42,10 +53,13 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
     const controller = new AbortController();
     setReading(true);
     setResultError("");
-    apiRequest<PoolResult>(`${jobPath}/${encodeURIComponent(completed.job_id)}/pool`, { signal: controller.signal })
+    const query = new URLSearchParams();
+    if (opportunityId) query.set("opportunity_id", opportunityId);
+    apiRequest<PoolResult>(`${jobPath}/${encodeURIComponent(completed.job_id)}/pool?${query}`, { signal: controller.signal })
       .then(data => {
         if (controller.signal.aborted) return;
         if (data.job_id !== completed.job_id || data.query.keyword !== completed.scope.keyword) throw new Error("Unexpected catalog result");
+        setFilters(submittedFilters.current);
         setResult(data);
       })
       .catch(error => {
@@ -53,7 +67,7 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
       })
       .finally(() => { if (!controller.signal.aborted) setReading(false); });
     return () => controller.abort();
-  }, [completed, resultRetry]);
+  }, [completed, opportunityId, resultRetry]);
 
   const legacyQuery = new URLSearchParams();
   if (keyword.trim()) legacyQuery.set("keyword", keyword.trim());
@@ -74,7 +88,8 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
 
     <form className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5" onSubmit={event => {
       event.preventDefault();
-      if (!keyword.trim() || lookup.busy || reading) return;
+      if (!keyword.trim() || !validPrice || lookup.busy || reading) return;
+      rememberFilters(draftFilters);
       setResultError("");
       void lookup.start({ keyword: keyword.trim(), asins: [] });
     }}>
@@ -83,10 +98,32 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
           <input className="field mt-1 w-full" value={keyword} required maxLength={200} disabled={lookup.busy || reading}
             placeholder="例如 bathroom counter organizer set" onChange={event => setKeyword(event.target.value)} />
         </label>
-        <button className="btn-dark inline-flex items-center gap-2" type="submit" disabled={!keyword.trim() || lookup.busy || reading}>
+        <button className="btn-dark inline-flex items-center gap-2" type="submit" disabled={!keyword.trim() || !validPrice || lookup.busy || reading}>
           <Search size={16} aria-hidden />生成选品方向
         </button>
       </div>
+      <div className="mt-4 flex flex-wrap items-end gap-3">
+        <label className="w-28 text-sm">最低价（USD）
+          <input className="field mt-1 w-full" type="number" min="0" max="10000000" step="0.01" value={draftFilters.min}
+            onChange={event => setDraftFilters({ ...draftFilters, min: event.target.value })} />
+        </label>
+        <label className="w-28 text-sm">最高价（USD）
+          <input className="field mt-1 w-full" type="number" min="0" max="10000000" step="0.01" value={draftFilters.max}
+            onChange={event => setDraftFilters({ ...draftFilters, max: event.target.value })} />
+        </label>
+        <label className="flex min-h-10 items-center gap-2 text-sm">
+          <input type="checkbox" checked={draftFilters.repeat}
+            onChange={event => setDraftFilters({ ...draftFilters, repeat: event.target.checked })} />复购偏好
+        </label>
+        {result && <button type="button" className="btn-light" disabled={!validPrice || lookup.busy || reading} onClick={() => {
+          rememberFilters(draftFilters); setFilters(draftFilters);
+        }}>应用筛选</button>}
+        {result && <button type="button" className="btn-light" disabled={lookup.busy || reading} onClick={() => {
+          const cleared = { ...draftFilters, min: "", max: "" };
+          setDraftFilters(cleared); rememberFilters(cleared); setFilters(cleared);
+        }}>清除价格范围</button>}
+      </div>
+      {!validPrice && <p role="alert" className="mt-2 text-sm text-red-700">请核对价格上下限。</p>}
       {lookup.job && <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
         <span role="status">{lookup.pollError ? "任务进度暂不可读" : lookup.status === "queued" ? "等待 Amazon 目录查询…" : "正在查询 Amazon 目录…"}</span>
         {lookup.pollError && <button type="button" className="btn-light" onClick={lookup.resume}>继续读取</button>}
@@ -99,38 +136,8 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
       </div>}
     </form>
 
-    {result && <section aria-label="目录结果" className="space-y-4">
-      <div>
-        <h2 className="break-words text-xl font-semibold text-slate-900">{result.query.keyword}</h2>
-        <p className="mt-1 text-sm text-slate-600">Amazon 美国站目录 · 首批 {result.catalog_snapshot.sample_count} 个 ASIN
-          {result.catalog_snapshot.has_next_page ? " · 目录还有后续页" : ""}
-          {result.catalog_snapshot.cache_hit ? " · 使用已有目录观测" : ""}
-          {lookup.busy ? " · 正在查询下一轮，以下为已取得的结果" : ""}
-        </p>
-      </div>
-      {result.search_state === "catalog_empty" && <p role="status" className="rounded-xl border border-slate-200 bg-white p-4 text-sm">
-        Amazon 目录已完成查询，本批未返回匹配商品。可调整关键词后重试。
-      </p>}
-      <div className="grid gap-4 lg:grid-cols-2">
-        {result.groups.map(group => <article key={group.id} className="min-w-0 space-y-3 rounded-xl border border-slate-200 bg-white p-4">
-          <h3 className="break-words font-semibold text-slate-900">{group.title}</h3>
-          <p className="text-sm text-slate-700">{group.reason}</p>
-          <ul className="divide-y divide-slate-100">
-            {group.references.map(item => <li key={item.asin} className="flex items-start gap-3 py-2">
-              <ProductImage source="amazon" url={item.main_image_url} title={item.title || item.asin} className="h-12 w-12 shrink-0" />
-              <div className="min-w-0 text-sm">
-                <a className="break-words font-medium text-blue-700 underline" href={`https://www.amazon.com/dp/${item.asin}`}
-                  target="_blank" rel="noopener noreferrer">{item.asin}</a>
-                <p className="break-words text-slate-700">{item.title}</p>
-                <p className="mt-1 text-xs text-slate-600">观察时间 <time dateTime={item.observed_at}>{item.observed_at.slice(0, 16).replace("T", " ")} UTC</time></p>
-                <p className="break-all text-xs text-slate-600">目录证据 {item.source_evidence_id}</p>
-              </div>
-            </li>)}
-          </ul>
-          <p className="text-xs text-slate-600">待验证 · {group.missing.join("、")}</p>
-        </article>)}
-      </div>
-    </section>}
+    {result && <OpportunityPoolResults key={result.job_id} initial={result} filters={filters}
+      opportunityId={opportunityId} lookingUp={lookup.busy || reading} />}
   </main>;
 }
 

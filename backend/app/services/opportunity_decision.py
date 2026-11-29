@@ -45,7 +45,7 @@ def _lowest_offer_prices(body):
     return prices
 
 
-def _price_observations(results, scope, direct_asins, now, history=None):
+def _price_observations(results, scope, direct_asins, now, history=None, *, include_offer_points=False):
     observations = {}
     attempts = {}
     for research in results:
@@ -89,6 +89,8 @@ def _price_observations(results, scope, direct_asins, now, history=None):
                     "snapshot_id": research.get("snapshot_id"),
                     "source_evidence_id": success.get("source_evidence_id"),
                 }
+                if include_offer_points:
+                    point["offer_points_usd"] = sorted(set(prices))
                 if history is not None:
                     history.setdefault(asin, {})[("observation", observed_at)] = point
                 if asin not in observations or observed_at > observations[asin][0]:
