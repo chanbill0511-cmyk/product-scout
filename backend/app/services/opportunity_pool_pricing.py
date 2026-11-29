@@ -7,9 +7,17 @@ from app.services.amazon_market_research_service import digest
 from app.services.opportunity_decision import pricing_response_rows, _timestamp
 
 
-def attach_pool_pricing(value, queue, catalog, pricing_job_id, selected_asins, scope, *, tx):
-    if not pricing_job_id:
-        return False
+def attach_pool_pricing(value, queue, catalog, selection, selected_asins, scope, *, tx):
+    ids = [*selection.get("pricing_jobs", [])]
+    if selection.get("pricing_job_id"):
+        ids.append(selection["pricing_job_id"])
+    changed = False
+    for job_id in dict.fromkeys(ids):
+        changed = _attach_snapshot(value, queue, catalog, job_id, selected_asins, scope, tx=tx) or changed
+    return changed
+
+
+def _attach_snapshot(value, queue, catalog, pricing_job_id, selected_asins, scope, *, tx):
     job = queue.pricing_result(catalog, pricing_job_id, tx=tx)
     result = job.get("result") or {}
     component = (result.get("components") or {}).get("competitive_summary") or {}

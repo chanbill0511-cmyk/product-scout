@@ -65,7 +65,7 @@ def build_feedback_hypotheses(opportunity, *, now):
             for group in ranked if len(group["samples"]) >= 2][:6]
 
 
-def _fee_reference(results, scope, asin, target_price, fulfillment, now):
+def _fee_reference(results, scope, asin, target_price, fulfillment, now, *, shipping=0):
     if not asin or not target_price or fulfillment not in {"FBA", "FBM"}:
         return None
     latest = None
@@ -81,7 +81,7 @@ def _fee_reference(results, scope, asin, target_price, fulfillment, now):
             continue
         quotes = {item.get("quote_id"): item for item in (component.get("inputs") or {}).get("quotes") or []
                   if item.get("asin") == asin and item.get("currency") == "USD" and item.get("fulfillment") == fulfillment
-                  and item.get("selling_price") == target_price and item.get("shipping_price") == 0}
+                  and item.get("selling_price") == target_price and item.get("shipping_price") == shipping}
         responses = success.get("payload")
         if not quotes or not isinstance(responses, list):
             continue
@@ -96,7 +96,7 @@ def _fee_reference(results, scope, asin, target_price, fulfillment, now):
                     or identity.get("IdValue") != asin or identity.get("MarketplaceId") != US_MARKETPLACE_ID
                     or identity.get("IsAmazonFulfilled", fulfillment == "FBA") != (fulfillment == "FBA")
                     or any(key in prices and (prices[key].get("CurrencyCode") != "USD" or prices[key].get("Amount") != value)
-                           for key, value in (("ListingPrice", target_price), ("Shipping", 0)))):
+                           for key, value in (("ListingPrice", target_price), ("Shipping", shipping)))):
                 continue
             estimate = result.get("FeesEstimate") or {}
             total = estimate.get("TotalFeesEstimate") or {}
@@ -118,7 +118,7 @@ def _fee_reference(results, scope, asin, target_price, fulfillment, now):
             replaceable = (isinstance(detail, list) and len(detail) == len(components) == 2
                            and sum(Decimal(str(value)) for value in components.values()) == Decimal(str(amount)))
             latest = (observed, {"amount_usd": amount, "asin": asin, "selling_price_usd": target_price,
-                       "customer_shipping_usd": 0, "fulfillment": fulfillment,
+                       "customer_shipping_usd": shipping, "fulfillment": fulfillment,
                        "replaceable_platform_pair": replaceable,
                        "snapshot_id": record["snapshot_id"], "source_evidence_id": success.get("source_evidence_id"),
                        "observed_at": success["observed_at"], "expires_at": success.get("expires_at")})

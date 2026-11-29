@@ -58,6 +58,21 @@ def normalize_references(payload,evidence,scope):
     return references
 
 
+def catalog_observations(record):
+    """Return the frozen item and its evidence for each distinct ASIN, in page order."""
+    items = {}
+    for key, component in record.get("components", {}).items():
+        if key != "catalog_search" and not key.startswith("catalog_search_page_"):
+            continue
+        evidence = component.get("last_success")
+        if not evidence:
+            continue
+        for item in evidence["payload"].get("items", []):
+            if isinstance(item, dict) and isinstance(item.get("asin"), str):
+                items.setdefault(item["asin"], (item, evidence))
+    return list(items.values())
+
+
 class ResearchCheckpointError(RuntimeError):
     pass
 
@@ -171,7 +186,7 @@ class AmazonMarketResearchService:
             await emit()
             return component
         if operation=='catalog_search':
-            component=await collect('catalog_search',parameters,lambda:self.client.search_catalog_official(keyword=parameters.get('keyword'),identifiers=parameters.get('asins'),page_token=parameters.get('page_token'),page_size=parameters.get('page_size',20)),timedelta(days=1))
+            component=await collect('catalog_search',parameters,lambda:self.client.search_catalog_official(keyword=parameters.get('keyword'),identifiers=parameters.get('asins'),page_token=parameters.get('page_token'),page_size=parameters.get('page_size',20),**({'include_attributes':True} if parameters.get('include_attributes') else {})),timedelta(days=1))
             if component.get('last_success'):
                 payload=component['last_success']['payload'];record['references']=normalize_references(payload,component['last_success'],scope)
                 record['pagination']=deepcopy(payload.get('pagination') or {})

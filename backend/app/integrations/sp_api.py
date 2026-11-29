@@ -688,13 +688,15 @@ class SPAPIClient:
             raise ValueError("Invalid ASIN")
         return normalized
 
-    async def search_catalog_official(self, *, keyword=None, identifiers=None, page_token=None, page_size=20):
+    async def search_catalog_official(self, *, keyword=None, identifiers=None, page_token=None, page_size=20, include_attributes=False):
         if bool(keyword) == bool(identifiers):
             raise ValueError("Choose keyword or ASIN identifiers")
         if type(page_size) is not int or not 1 <= page_size <= 20:
             raise ValueError("Invalid Catalog page size")
         params = {"marketplaceIds": "ATVPDKIKX0DER", "pageSize": page_size,
             "includedData": "summaries,images,relationships,productTypes,classifications,salesRanks,dimensions", "locale": "en_US"}
+        if include_attributes:
+            params["includedData"] += ",attributes"
         if keyword:
             if not isinstance(keyword, str) or not keyword.strip() or len(keyword) > 200:
                 raise ValueError("Invalid keyword")

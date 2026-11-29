@@ -3,21 +3,25 @@ from calendar import monthrange
 from datetime import datetime, timezone
 import re
 
-from app.services.amazon_market_research_service import digest
+from app.services.amazon_market_research_service import catalog_observations, digest
 from app.services.market_import_service import MarketImportStore
 from app.services.market_opportunity_service import _key
 from app.services.opportunity_decision import DEMAND_MAX_AGE, US_MARKETPLACE_ID, _number, _price_observations, _timestamp
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
+from app.services.opportunity_pool_evidence import pool_screening_evidence
 
 DEMAND_METRICS = {"SEARCH_VOLUME", "UNITS_SOLD", "CONVERSION_RATE"}
+GRAMS_PER_UNIT = {"grams": 1, "gram": 1, "g": 1, "kg": 1000, "kilograms": 1000, "pounds": 453.59237, "pound": 453.59237, "lb": 453.59237, "ounces": 28.349523, "oz": 28.349523}
 CM_PER_UNIT = {"centimeters": 1, "centimeter": 1, "cm": 1, "millimeters": .1, "mm": .1,
                "inches": 2.54, "inch": 2.54, "in": 2.54}
 
 
-def _demand_observations(queue, scope, opportunity, now):
+def _demand_observations(queue, scope, opportunity, now, allowed_asins):
     observations = {}
     for report in MarketImportStore(queue.db.path).list(scope["marketplace"], scope["keyword"]):
-        for metric in report["available_metrics"]:
+        for metric in [*report["available_metrics"], *report.get("asin_metrics", [])]:
+            if metric.get("asin") and metric["asin"] not in allowed_asins:
+                continue
             if _key(metric.get("keyword")) != scope["keyword"] or report.get("data_mode") != "observed":
                 continue
             identity = f'{report["import_id"]}:{metric["metric_id"]}'
@@ -43,6 +47,7 @@ def _demand_observations(queue, scope, opportunity, now):
                 })
 
     latest = {}
+    periods = {}
     for item in observations.values():
         period = item.get("period")
         captured = _timestamp(item.get("captured_at"))
@@ -68,36 +73,53 @@ def _demand_observations(queue, scope, opportunity, now):
                 cutoff = min(captured, end.replace(hour=23, minute=59, second=59))
         state = "historical" if now - cutoff > DEMAND_MAX_AGE else "positive" if item["value"] > 0 else "zero"
         order = (cutoff, captured)
-        metric = item["metric"]
+        metric = (item.get("asin") or "", item["metric"])
+        series = (metric, item["source_reference"], item.get("unit"))
+        if monthly:
+            periods.setdefault(series, set()).add(year * 12 + month)
         if metric not in latest or order > latest[metric][0]:
             latest[metric] = (order, {**item, "state": state, "data_cutoff": cutoff.isoformat()})
-    return [latest[key][1] for key in sorted(latest)]
+    scoped = {}
+    for (asin, _), (_, item) in sorted(latest.items()):
+        months = periods.get(((asin, item["metric"]), item["source_reference"], item.get("unit")), set())
+        month = re.fullmatch(r"([1-9][0-9]{3})-(0[1-9]|1[0-2])", item["period"])
+        consecutive = 1
+        if month:
+            year, number = map(int, month.groups())
+            while year * 12 + number - consecutive in months:
+                consecutive += 1
+        scoped.setdefault(asin, []).append({**item, "consecutive_periods": consecutive})
+    return scoped
 
 
-def _pool_prices(queue, catalog_job, pricing_job_id, asins, now):
-    if not pricing_job_id:
-        return {asin: {"state": "unqueried"} for asin in asins}
-    job = queue.pricing_result(catalog_job, pricing_job_id)
-    result = job.get("result") or {}
-    requested = set(job["parameters"]["asins"]).intersection(asins)
-    prices = _price_observations([result], catalog_job["scope"], set(asins), now, include_offer_points=True)
-    component = (result.get("components") or {}).get("competitive_summary") or {}
-    response = component.get("last_response") or component.get("last_success") or {}
+def _pool_prices(queue, catalog_job, pricing_job_ids, asins, now):
+    jobs = [queue.pricing_result(catalog_job, job_id) for job_id in pricing_job_ids]
+    results = [job.get("result") or {} for job in jobs]
+    by_snapshot = {result.get("snapshot_id"): job["job_id"] for job, result in zip(jobs, results) if result}
+    prices = _price_observations(results, catalog_job["scope"], set(asins), now, include_offer_points=True)
+    for price in prices.values():
+        if price.get("snapshot_id") in by_snapshot:
+            price["pricing_job_id"] = by_snapshot[price["snapshot_id"]]
     rejected = {}
-    for entry in (response.get("payload") or {}).get("responses") or []:
-        request = entry.get("request") or {}
-        body = entry.get("body") or {}
-        asin = request.get("asin") or body.get("asin")
-        market = request.get("marketplaceId") or body.get("marketplaceId")
-        code = (entry.get("status") or {}).get("statusCode")
-        if (asin in requested and market == US_MARKETPLACE_ID and body.get("asin", asin) == asin
-                and body.get("marketplaceId", market) == market and type(code) is int and code != 200):
-            rejected[asin] = f"HTTP_{code}"
-    for asin in requested:
-        price = prices[asin]
-        if price["state"] in {"unavailable", "unqueried"}:
-            error = rejected.get(asin) or job.get("error_code") or (component.get("last_attempt") or {}).get("error_code")
-            price.update(state="unavailable", error_code=error)
+    for job, result in zip(jobs, results):
+        requested = set(job["parameters"]["asins"]).intersection(asins)
+        component = (result.get("components") or {}).get("competitive_summary") or {}
+        response = component.get("last_response") or component.get("last_success") or {}
+        errors = {}
+        for entry in (response.get("payload") or {}).get("responses") or []:
+            request = entry.get("request") or {}
+            body = entry.get("body") or {}
+            asin = request.get("asin") or body.get("asin")
+            market = request.get("marketplaceId") or body.get("marketplaceId")
+            code = (entry.get("status") or {}).get("statusCode")
+            if (asin in requested and market == US_MARKETPLACE_ID and body.get("asin", asin) == asin
+                    and body.get("marketplaceId", market) == market and type(code) is int and code != 200):
+                errors[asin] = f"HTTP_{code}"
+        for asin in requested:
+            rejected[asin] = errors.get(asin) or job.get("error_code") or (component.get("last_attempt") or {}).get("error_code")
+    for asin, error in rejected.items():
+        if prices[asin]["state"] in {"unavailable", "unqueried"}:
+            prices[asin].update(state="unavailable", error_code=error)
     return prices
 
 
@@ -117,23 +139,46 @@ def _catalog_specs(item):
         classifications = _us_record(item.get("classifications")).get("classifications") or []
         classification = _record(classifications[0]) if isinstance(classifications, list) and len(classifications) == 1 else {}
 
-    item_dimensions = _record(_us_record(item.get("dimensions")).get("item"))
-    dimensions = {}
-    for axis in ("length", "width", "height"):
-        entry = _record(item_dimensions.get(axis))
-        factor = CM_PER_UNIT.get(_key(entry.get("unit")))
-        size = entry.get("value")
-        if factor and _number(size) and 0 < size < 1e6:
-            dimensions[axis] = round(size * factor, 2)
+    dimensions = _us_record(item.get("dimensions"))
+
+    def measurements(raw):
+        result = {}
+        raw = _record(raw)
+        for axis in ("length", "width", "height", "weight"):
+            entry = _record(raw.get(axis))
+            factor = (GRAMS_PER_UNIT if axis == "weight" else CM_PER_UNIT).get(_key(entry.get("unit")))
+            size = entry.get("value")
+            if factor and _number(size) and 0 < size < 1e6:
+                result["weight_g" if axis == "weight" else axis] = round(size * factor, 2)
+        return result
 
     count = summary.get("packageQuantity")
     def label(value):
         return value.strip() if isinstance(value, str) and value.strip() else None
 
+    attributes = _record(item.get("attributes"))
+
+    def attribute_values(keys):
+        values = []
+        for key in keys:
+            entries = attributes.get(key)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict) or entry.get("marketplace_id") != US_MARKETPLACE_ID:
+                    continue
+                value = label(entry.get("value"))
+                if value and len(value) <= 200 and value not in values:
+                    values.append(value)
+        return values[:12]
+
     return {"classification_id": label(classification.get("classificationId")),
             "classification": label(classification.get("displayName")), "style": label(summary.get("style")),
             "package_quantity": count if type(count) is int and count > 0 else None,
-            "item_dimensions_cm": dimensions}
+            "item_dimensions_cm": measurements(dimensions.get("item")),
+            "package_dimensions_cm": measurements(dimensions.get("package")),
+            "materials": attribute_values(("material", "material_type")),
+            "features": attribute_values(("special_feature", "special_features"))}
 
 
 def group_references(references, catalog_items):
@@ -186,7 +231,8 @@ def group_references(references, catalog_items):
                 {**{field: item.get(field) for field in (
                     "asin", "title", "main_image_url", "observed_at", "source_evidence_id",
                 )}, "family_key": f"{sample_kind}:{sample_id}",
-                 "is_parent": item.get("variation_role") == "parent", "spec": specs[item["asin"]]}
+                 "is_parent": item.get("variation_role") == "parent", "spec": specs[item["asin"]],
+                 "product_type": item.get("product_type"), "brand": item.get("brand")}
                 for sample_kind, sample_id, family_items in members for item in family_items
             ],
             "missing": ["方向需求", "复购", "风险与成本"],
@@ -194,15 +240,41 @@ def group_references(references, catalog_items):
     return result
 
 
-def read_pool(owner, job_id, *, pricing_job_id=None, opportunity_id=None, queue=None, now=None):
+def _confirmed_units(opportunity, query):
+    if not opportunity:
+        return {}
+    scope = opportunity["research_scope"]
+    if any(scope.get(key) != value for key, value in query.items()):
+        return {}
+    references = {item["reference_id"]: item["asin"] for item in opportunity["references"]
+                  if item.get("scope") == scope and item.get("role") == "direct"}
+    confirmed = {}
+    for concept in opportunity["concepts"]:
+        for version in concept["versions"]:
+            if version.get("version_id") != concept.get("current_version_id") or version.get("scope") != scope:
+                continue
+            units = (version.get("sales_unit") or {}).get("units_per_sale")
+            if type(units) is not int or units <= 0:
+                continue
+            for ref_id in version.get("comparable_reference_ids") or []:
+                if ref_id in references:
+                    confirmed.setdefault(references[ref_id], {})[version["version_id"]] = units
+    return {asin: {"count": next(iter(values.values())), "concept_versions": sorted(values)}
+            for asin, values in confirmed.items() if len(set(values.values())) == 1}
+
+
+def read_pool(owner, job_id, *, pricing_job_id=None, pricing_job_ids=(), opportunity_id=None,
+              evidence_jobs=None, queue=None, now=None):
     queue = queue or opportunity_discovery_jobs
     job, result = queue.keyword_catalog(owner, job_id)
     references = result["references"]
     component = result["components"]["catalog_search"]
     evidence = component["last_success"]
-    groups = group_references(references, evidence["payload"]["items"])
+    groups = group_references(references, [item for item, _ in catalog_observations(result)])
     now = now or datetime.now(timezone.utc)
-    prices = _pool_prices(queue, job, pricing_job_id, [item["asin"] for item in references], now)
+    pricing_ids = list(dict.fromkeys([*pricing_job_ids, *([pricing_job_id] if pricing_job_id else [])]))
+    asins = {item["asin"] for item in references}
+    prices = _pool_prices(queue, job, pricing_ids, asins, now)
     for group in groups:
         for item in group["references"]:
             item["price"] = prices[item["asin"]]
@@ -215,16 +287,31 @@ def read_pool(owner, job_id, *, pricing_job_id=None, opportunity_id=None, queue=
             "revision": opportunity["revision"], "status": opportunity["status"],
             "matches_query": all(current.get(key) == value for key, value in job["scope"].items()),
         }
+    demand = _demand_observations(queue, job["scope"], opportunity, now, asins)
+    units = _confirmed_units(opportunity, job["scope"])
+    for group in groups:
+        for item in group["references"]:
+            item["confirmed_sales_unit"] = units.get(item["asin"])
+        group["demand"] = [item for ref in group["references"] for item in demand.get(ref["asin"], [])]
+    research_status = pool_screening_evidence(queue, job, evidence_jobs or {}, opportunity, groups, now)
     return {
-        "job_id": job_id, "pricing_job_id": pricing_job_id, "query": job["scope"],
+        "job_id": job_id, "pricing_job_id": pricing_ids[-1] if pricing_ids else None, "query": job["scope"],
+        "research_status": research_status,
         "search_state": "candidates" if groups else "catalog_empty",
         "catalog_snapshot": {
             "result_id": job["catalog"]["result_id"], "observed_at": evidence["observed_at"],
             "source_evidence_id": evidence["source_evidence_id"], "cache_hit": component["cache_hit"],
             "sample_count": len(references), "page_size": job["parameters"]["page_size"],
-            "has_next_page": bool((result.get("pagination") or {}).get("nextToken")),
+            "has_next_page": bool(queue.next_page_token(result)),
+            "pages": result.get("catalog_pages", 1), "root_job_id": result.get("catalog_root_job_id", job_id),
+            "page_observations": [
+                {"page": index, "observed_at": page["last_success"]["observed_at"],
+                 "evidence_id": page["last_success"]["source_evidence_id"], "raw_count": len(page["last_success"]["payload"]["items"]),
+                 "cache_hit": page["cache_hit"]}
+                for index, page in enumerate(result["components"].values(), 1)
+            ],
         },
         "groups": groups,
-        "demand": _demand_observations(queue, job["scope"], opportunity, now),
+        "demand": demand.get("", []),
         "opportunity": context,
     }

@@ -16,6 +16,7 @@ from test_amazon_market_research import FIXTURE, research
 KEYWORD = "bathroom counter organizer set"
 ASINS = ("B012345678", "B012345679", "B012345670", "B012345671")
 MARKET = "ATVPDKIKX0DER"
+MORE_ASINS = ("B012345672", "B012345673")
 
 
 @pytest.fixture
@@ -46,7 +47,7 @@ async def pool(research, monkeypatch):
             responses = []
             for row in json.loads(request.content)["requests"]:
                 asin = row["asin"]
-                amounts = {ASINS[0]: [25], ASINS[1]: [15, 35], ASINS[2]: []}.get(asin)
+                amounts = {ASINS[0]: [25], ASINS[1]: [15, 35], ASINS[2]: [], MORE_ASINS[0]: [27]}.get(asin)
                 body = {"asin": asin, "marketplaceId": MARKET}
                 if amounts is not None:
                     body["lowestPricedOffers"] = [{
@@ -55,6 +56,23 @@ async def pool(research, monkeypatch):
                     }]
                 responses.append({"status": {"statusCode": 403 if amounts is None else 200}, "request": row, "body": body})
             return httpx.Response(200, json={"responses": responses})
+        if "/feesEstimate" in request.url.path:
+            rows = []
+            for entry in json.loads(request.content):
+                estimate = entry["FeesEstimateRequest"]
+                rows.append({"FeesEstimateResult": {"Status": "Success", "FeesEstimateIdentifier": {
+                    "IdType": entry["IdType"], "IdValue": entry["IdValue"], "MarketplaceId": MARKET,
+                    "SellerInputIdentifier": estimate["Identifier"], "IsAmazonFulfilled": estimate["IsAmazonFulfilled"],
+                    "PriceToEstimateFees": estimate["PriceToEstimateFees"],
+                }, "FeesEstimate": {"TotalFeesEstimate": {"CurrencyCode": "USD", "Amount": 6.5}}}})
+            return httpx.Response(200, json=rows)
+        if "/listings/" in request.url.path:
+            asin = request.url.params["asin"]
+            if asin == ASINS[2]:
+                return httpx.Response(403, json={"errors": [{"code": "Unauthorized"}]})
+            return httpx.Response(200, json={"restrictions": [] if asin == ASINS[0] else [
+                {"marketplaceId": MARKET, "conditionType": "new_new", "reasons": [{"reasonCode": "APPROVAL_REQUIRED"}]},
+            ]})
         word = request.url.params.get("keywords")
         if word == "offline":
             return httpx.Response(403, json={"errors": [{"code": "Unauthorized"}]})
@@ -62,7 +80,19 @@ async def pool(research, monkeypatch):
             return httpx.Response(200, json={"numberOfResults": 0})
         if word == "no catalog matches":
             return httpx.Response(200, json={"items": [], "numberOfResults": 0})
-        assert word == KEYWORD or request.url.params.get("identifiers")
+        cursor = request.url.params.get("pageToken")
+        if word == "expand denied" and cursor:
+            return httpx.Response(403, json={"errors": [{"code": "Unauthorized"}]})
+        if cursor:
+            assert cursor in {"synthetic-page-only", "synthetic-third-page"}
+            page = 0 if cursor == "synthetic-page-only" else 1
+            item = {**deepcopy(template), "asin": MORE_ASINS[page]}
+            item["summaries"][0]["itemName"] = f"Later page {page + 2}"
+            duplicate = deepcopy(fixture["items"][0])
+            duplicate["summaries"][0]["itemName"] = "Later duplicate must not replace earlier observation"
+            next_token = "synthetic-third-page" if page == 0 else "synthetic-fourth-page"
+            return httpx.Response(200, json={"items": [duplicate, item], "numberOfResults": 42, "pagination": {"nextToken": next_token}})
+        assert word in {KEYWORD, "expand denied"} or request.url.params.get("identifiers")
         return httpx.Response(200, json=fixture)
 
     client._client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
@@ -464,3 +494,169 @@ async def test_new_opportunity_quote_binding_checks_catalog_lineage_and_preserve
     assert build_opportunity_decision(saved, now=later)["competitors"][0]["price"]["state"] == "historical"
     assert store.create({"keyword": KEYWORD, "selection": selection}, request_id="new-prices", **args)["reused"]
     assert len(calls) == 3
+
+
+async def test_expansion_uses_only_server_cursor_and_keeps_cross_page_provenance(pool):
+    from test_opportunity_backup_integration import backup_module
+
+    queue, store, calls, _ = pool
+    first = await run_lookup(queue)
+    root = first["job_id"]
+    earlier = read_pool("owner", root, queue=queue)
+    old_quote = queue.submit_pricing("owner", root, [ASINS[0]], "old-quote")
+    await queue.run_one(old_quote["job_id"])
+    with pytest.raises(ResearchJobError, match="SCOPE_MISMATCH"):
+        queue.submit_discovery("owner", "different keyword", [], "cross-scope", expand_from=root)
+    with pytest.raises(ResearchJobError, match="JOB_NOT_FOUND"):
+        queue.submit_discovery("other", KEYWORD, [], "cross-owner", expand_from=root)
+    next_job = queue.submit_discovery("owner", KEYWORD, [], "append", expand_from=root)
+    assert "page_token" not in next_job["parameters"]
+    assert queue.submit_discovery("owner", KEYWORD, [], "append-again", expand_from=root)["job_id"] == next_job["job_id"]
+    next_job = await queue.run_one(next_job["job_id"])
+    assert calls[-1].url.params["pageToken"] == "synthetic-page-only"
+    next_id = next_job["job_id"]
+    next_quote = await queue.run_one(queue.submit_pricing("owner", next_id, [MORE_ASINS[0]], "next-quote")["job_id"])
+    view = read_pool("owner", next_id, pricing_job_ids=[old_quote["job_id"], next_quote["job_id"]], queue=queue)
+    assert view["catalog_snapshot"]["pages"] == 2 and view["catalog_snapshot"]["root_job_id"] == root
+    assert view["catalog_snapshot"]["sample_count"] == 5
+    by_asin = {item["asin"]: item for group in view["groups"] for item in group["references"]}
+    assert by_asin[ASINS[0]]["source_evidence_id"] == earlier["catalog_snapshot"]["source_evidence_id"]
+    assert by_asin[MORE_ASINS[0]]["source_evidence_id"] != earlier["catalog_snapshot"]["source_evidence_id"]
+    assert by_asin[ASINS[0]]["price"]["pricing_job_id"] == old_quote["job_id"]
+    assert by_asin[MORE_ASINS[0]]["price"]["offer_points_usd"] == [27]
+    result = store.create({"keyword": KEYWORD, "selection": {
+        "kind": "catalog", "result_id": next_job["catalog"]["result_id"], "discovery_job_id": next_id,
+        "asins": [ASINS[0], MORE_ASINS[0]], "pricing_jobs": [old_quote["job_id"], next_quote["job_id"]],
+    }}, catalog_owner="owner", request_id="save-pages", queue=queue)["opportunity"]
+    assert {row["asin"]: row["source_evidence_id"] for row in result["references"]} == {
+        asin: by_asin[asin]["source_evidence_id"] for asin in (ASINS[0], MORE_ASINS[0])
+    }
+    assert [row["reference_asins"] for row in result["research_results"] if row["operation"] == "pricing"] == [[ASINS[0]], [MORE_ASINS[0]]]
+    assert read_pool("owner", root, queue=queue) == earlier
+    third = await queue.run_one(queue.submit_discovery("owner", KEYWORD, [], "third", expand_from=next_id)["job_id"])
+    third_view = read_pool("owner", third["job_id"], queue=queue)
+    assert third_view["catalog_snapshot"]["pages"] == 3 and not third_view["catalog_snapshot"]["has_next_page"]
+    with pytest.raises(ResearchJobError, match="POOL_NO_NEXT_PAGE"):
+        queue.submit_discovery("owner", KEYWORD, [], "fourth", expand_from=third["job_id"])
+    backup_module().inspect_database(store.db.path)
+
+
+async def test_expansion_failure_leaves_first_page_available(pool):
+    queue, _, _, _ = pool
+    first = await run_lookup(queue, "expand denied")
+    attempt = queue.submit_discovery("owner", "expand denied", [], "failed-page", expand_from=first["job_id"])
+    stopped = await queue.run_one(attempt["job_id"])
+    assert stopped["status"] == "failed" and stopped["error_code"] == "HTTP_403"
+    assert read_pool("owner", first["job_id"], queue=queue)["catalog_snapshot"]["sample_count"] == 4
+
+
+async def test_report_rows_require_explicit_asin_metric_and_keep_matching_series_local(pool, tmp_path):
+    from app.services.market_import_service import MarketImportStore
+
+    queue, store, _, _ = pool
+    now = datetime.now(timezone.utc)
+    cutoff = now - timedelta(days=1)
+    period = cutoff.strftime("%Y-%m")
+    prior_end = cutoff.replace(day=1) - timedelta(days=1)
+    prior = prior_end.strftime("%Y-%m")
+    earlier = prior_end.replace(day=1) - timedelta(days=1)
+    data = (f"keyword,asin,search_volume,asin_units_sold,asin_conversion_rate,period,marketplace\n"
+            f"{KEYWORD},{ASINS[0]},500,4,10%,{period},US\n"
+            f"{KEYWORD},{ASINS[0]},420,5,15%,{prior},US\n"
+            f"{KEYWORD},{ASINS[0]},310,3,12%,{earlier:%Y-%m},US\n"
+            f"{KEYWORD},{ASINS[2]},500,8,20%,{period},US\n"
+            f"{KEYWORD},B000000000,500,99999,98%,{period},US\n"
+            f"{KEYWORD},{ASINS[3]},500,88888,90%,{period},CA\n")
+    report = MarketImportStore(store.db.path, tmp_path / "pool-reports").commit(
+        data.encode(), filename="scope.csv", import_type="traffic_keywords", keyword=KEYWORD,
+        report_date=cutoff.isoformat(), data_mode="observed", source_reference="Fixture POE scope declaration",
+    )["record"]
+    assert all("asin" not in metric for metric in report["available_metrics"])
+    assert all(not metric["is_scoring_eligible"] for metric in report["asin_metrics"])
+    catalog = await run_lookup(queue)
+    pool_result = read_pool("owner", catalog["job_id"], queue=queue, now=now)
+    assert pool_result["demand"][0]["value"] == 500
+    first = next(group for group in pool_result["groups"] if group["references"][0]["asin"] == ASINS[0])
+    actual = {item["metric"]: item for item in first["demand"]}
+    assert actual["UNITS_SOLD"]["value"] == 4 and actual["UNITS_SOLD"]["asin"] == ASINS[0]
+    assert actual["UNITS_SOLD"]["consecutive_periods"] >= 2
+    assert actual["CONVERSION_RATE"]["value"] == .1
+    assert all(item["asin"] not in {"B000000000", ASINS[3]} for group in pool_result["groups"] for item in group["demand"])
+
+
+async def test_shortlist_fees_and_restrictions_are_bounded_and_scoped(pool):
+    queue, store, calls, _ = pool
+    catalog = await run_lookup(queue)
+    catalog_id = catalog["job_id"]
+    with pytest.raises(ResearchJobError, match="SAMPLE_LIMIT"):
+        queue.submit_pool_research("owner", catalog_id, "restrictions", list(ASINS), "too-many")
+    with pytest.raises(ResearchJobError, match="ASIN_NOT_IN_RESEARCH"):
+        queue.submit_pool_research("owner", catalog_id, "restrictions", ["B000000000"], "outside")
+    case = {"selling_price": 25, "shipping_price": 2.5, "fulfillment": "FBM"}
+    fees = await queue.run_one(queue.submit_pool_research(
+        "owner", catalog_id, "fees", [ASINS[0]], "fees", fee_inputs=case,
+    )["job_id"])
+    restrict = await queue.run_one(queue.submit_pool_research(
+        "owner", catalog_id, "restrictions", list(ASINS[:3]), "limit",
+    )["job_id"])
+    ids = {"fees": fees["job_id"], "restrictions": restrict["job_id"]}
+    view = read_pool("owner", catalog_id, evidence_jobs=ids, queue=queue)
+    items = {item["asin"]: item for group in view["groups"] for item in group["references"]}
+    assert items[ASINS[0]]["fee"]["amount_usd"] == 6.5
+    assert items[ASINS[0]]["fee"]["customer_shipping_usd"] == 2.5
+    assert items[ASINS[0]]["restriction"]["state"] == "no_reported_restriction"
+    assert items[ASINS[1]]["restriction"]["state"] == "restricted"
+    assert items[ASINS[2]]["restriction"]["state"] == "unavailable"
+    assert items[ASINS[3]]["restriction"]["state"] == "unqueried"
+    assert view["research_status"]["restrictions"]["status"] == "partial"
+    historical = read_pool("owner", catalog_id, evidence_jobs=ids, queue=queue, now=datetime.now(timezone.utc) + timedelta(days=2))
+    assert historical["groups"][0]["references"][0]["fee"]["state"] == "historical"
+    assert historical["groups"][0]["references"][0]["restriction"]["state"] == "historical"
+    assert len(store.list_opportunities()) == 1 and len(calls) == 6
+
+
+def test_feedback_repeats_count_confirmed_distinct_families_and_returns_stay_at_node():
+    from app.services.opportunity_pool_evidence import _feedback_for_group
+
+    now = datetime.now(timezone.utc)
+    evidence = {"source_evidence_id": "review", "observed_at": (now - timedelta(days=1)).isoformat(),
+                "expires_at": (now + timedelta(days=6)).isoformat()}
+    available = {"status": "available", "last_success": evidence}
+    scope = {"marketplace": "US", "keyword": KEYWORD}
+    members = [{"asin": asin, "family_key": family} for asin, family in zip(ASINS, ("family:1", "family:1", "family:2", "asin:3"))]
+    components = {}
+    for asin in ASINS:
+        bundle = {"asin": asin, "marketplace": "US", "browse_node_id": "42",
+                  "components": {"item_review_topics": available, "browse_node_return_topics": available},
+                  "review_topics": [{"topic": " Unstable ", "entity_type": "asin", "entity_id": asin,
+                                    "marketplace": MARKET, "sentiment": "negative", "endpoint": "item_review_topics",
+                                    "source_evidence_id": "review"}],
+                  "return_topics": [{"topic": "Assembly", "entity_type": "browse_node", "entity_id": "42",
+                                    "marketplace": MARKET, "endpoint": "browse_node_return_topics", "source_evidence_id": "review"}]}
+        components["reference_" + asin] = {"last_success": {"payload": bundle}}
+    records = [{"operation": "reference_enrichment", "scope": scope, "components": components}]
+    measured = _feedback_for_group({"references": members}, records, scope, now)
+    assert measured["review_topics"][0]["family_count"] == 2
+    assert sum(item["confirmed_family"] for item in measured["review_topics"][0]["samples"]) == 2
+    assert len(measured["review_topics"][0]["samples"]) == 3
+    assert len(measured["return_topics"]) == 1 and measured["return_topics"][0]["browse_node_id"] == "42"
+    expired = _feedback_for_group({"references": members}, records, scope, now + timedelta(days=8))
+    assert len(expired["attempted_asins"]) == 4 and not expired["review_topics"] and not expired["return_topics"]
+
+
+def test_unit_price_scope_uses_only_matching_confirmed_concept_references():
+    from app.services.opportunity_pool_service import _confirmed_units
+
+    query = {"marketplace": "US", "keyword": KEYWORD}
+    scope = {**query, "scope_version": 1, "opportunity_id": "op"}
+    def concept(identity, count, refs, research_scope=scope):
+        return {"current_version_id": identity, "versions": [{"version_id": identity, "scope": research_scope,
+            "sales_unit": {"units_per_sale": count}, "comparable_reference_ids": refs}]}
+    current = {"research_scope": scope, "references": [
+        {"asin": ASINS[0], "reference_id": "a", "scope": scope, "role": "direct"},
+        {"asin": ASINS[1], "reference_id": "b", "scope": scope, "role": "direct"},
+        {"asin": ASINS[2], "reference_id": "c", "scope": scope, "role": "benchmark"},
+    ], "concepts": [concept("v1", 2, ["a", "b", "c"]), concept("v2", 3, ["b"]),
+                   concept("old", 5, ["a"], {**scope, "scope_version": 0})]}
+    assert _confirmed_units(current, query) == {ASINS[0]: {"count": 2, "concept_versions": ["v1"]}}
+    assert not _confirmed_units(current, {**query, "keyword": "different"})

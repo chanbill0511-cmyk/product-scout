@@ -33,11 +33,14 @@ DEFAULT_ARCHIVE_DIR = Path(__file__).resolve().parents[3] / "data" / "market_imp
 
 FIELDS = {
     "keyword": ("关键词", ("keyword", "search term", "search_term", "niche", "关键词", "搜索词", "细分市场")),
-    "search_volume": ("搜索量", ("search_volume", "search volume", "monthly searches", "搜索量", "月搜索量")),
-    "units_sold": ("销量", ("units_sold", "units sold", "monthly sales", "销量", "月销量")),
-    "conversion_rate": ("转化率", ("conversion_rate", "conversion rate", "购买转化率", "转化率")),
+    "search_volume": ("搜索量", ("search_volume", "search volume", "monthly searches", "customer searches", "搜索量", "月搜索量")),
+    "units_sold": ("销量", ("units_sold", "units sold", "monthly sales", "purchases", "销量", "月销量")),
+    "conversion_rate": ("转化率", ("conversion_rate", "conversion rate", "purchase conversion", "购买转化率", "转化率")),
     "search_frequency_rank": ("搜索频率排名", ("search_frequency_rank", "search frequency rank", "aba_rank", "aba rank", "搜索频率排名", "aba排名")),
     "top_asin_click_share": ("头部 ASIN 点击占比", ("top_asin_click_share", "top asin click share", "头部asin点击占比", "头部 asin 点击占比")),
+    "asin_search_volume": ("ASIN 范围的搜索量", ("asin_search_volume", "asin search volume", "asin搜索量")),
+    "asin_units_sold": ("ASIN 范围的销量", ("asin_units_sold", "asin units sold", "asin销量")),
+    "asin_conversion_rate": ("ASIN 范围的转化率", ("asin_conversion_rate", "asin conversion rate", "asin转化率")),
     "period": ("统计周期", ("period", "reporting period", "统计周期", "数据周期", "周期")),
     "asin": ("ASIN", ("asin",)),
     "title": ("商品名称", ("title", "product title", "product name", "商品名称", "产品名称", "标题")),
@@ -55,6 +58,9 @@ METRICS = {
     "search_frequency_rank": ("SEARCH_FREQUENCY_RANK", "rank"),
     "top_asin_click_share": ("TOP_ASIN_CLICK_SHARE", "ratio"),
 }
+
+ASIN_METRICS = {"asin_" + field: METRICS[field] for field in ("search_volume", "units_sold", "conversion_rate")}
+TRAFFIC_FIELDS = {"keyword", "asin", *METRICS, *ASIN_METRICS, "period", "marketplace"}
 
 
 class MarketImportError(ValueError):
@@ -188,7 +194,7 @@ def _matrix(content: bytes, filename: str, sheet_name: Optional[str]):
 
 
 def _mapping(columns: list[str], import_type: str, supplied: Optional[dict]) -> dict:
-    allowed = set(FIELDS) if import_type == "competition" else {"keyword", *METRICS, "period", "marketplace"}
+    allowed = set(FIELDS) if import_type == "competition" else TRAFFIC_FIELDS
     result = {}
     for key in allowed:
         matches = [column for column in columns if column.lower() in FIELDS[key][1]]
@@ -204,6 +210,8 @@ def _mapping(columns: list[str], import_type: str, supplied: Optional[dict]) -> 
                 result.pop(key, None)
             else:
                 result[key] = column
+    if import_type == "traffic_keywords" and ASIN_METRICS.keys().isdisjoint(result):
+        result.pop("asin", None)
     if len(set(result.values())) != len(result):
         raise MarketImportError("同一个原列不能映射成多个不同指标")
     return result
@@ -244,7 +252,7 @@ def _number(value, *, integer=False, ratio=False, positive=False, allow_currency
 
 
 def _analyze(rows, mapping, import_type, keyword, source_rows, data_mode):
-    warnings, metrics, competitors = [], [], {}
+    warnings, metrics, asin_metrics, competitors = [], [], [], {}
     matching = 0
     metric_values = {}
     us_labels = {"us", "usa", "united states", "amazon.com", "美国", "美国站"}
@@ -259,7 +267,7 @@ def _analyze(rows, mapping, import_type, keyword, source_rows, data_mode):
             continue
         matching += 1
         if import_type == "traffic_keywords":
-            for field, (metric, unit) in METRICS.items():
+            for field, (metric, unit) in {**METRICS, **ASIN_METRICS}.items():
                 if field not in mapping:
                     continue
                 try:
@@ -271,16 +279,24 @@ def _analyze(rows, mapping, import_type, keyword, source_rows, data_mode):
                 if value is None:
                     continue
                 period = get("period")
-                key = (metric, period)
+                asin = None
+                if field in ASIN_METRICS:
+                    asin = str(get("asin") or "").upper()
+                    if not re.fullmatch(r"[A-Z0-9]{10}", asin) or not period:
+                        warnings.append(f"第{row_index}行ASIN观察缺少有效ASIN或周期")
+                        continue
+                key = (metric, period, asin)
                 if key in metric_values and metric_values[key] != value:
                     raise MarketImportError(f"同关键词/指标/周期出现冲突值：{FIELDS[field][0]}，请在原文件消歧")
                 if key in metric_values:
                     continue
                 metric_values[key] = value
                 source_type = _input_source_type(data_mode, mapping[field])
-                metrics.append({"metric_id": f"row-{row_index}-{field}", "metric": metric, "value": value,
+                observations = asin_metrics if asin else metrics
+                observations.append({"metric_id": f"row-{row_index}-{field}", "metric": metric, "value": value,
                                 "unit": unit, "period": period, "keyword": keyword, "source_row": row_index,
-                                "source_type": source_type, "is_scoring_eligible": source_type == "OBSERVED" and metric != "TOP_ASIN_CLICK_SHARE"})
+                                "source_type": source_type, "is_scoring_eligible": asin is None and source_type == "OBSERVED" and metric != "TOP_ASIN_CLICK_SHARE",
+                                **({"asin": asin} if asin else {})})
         else:
             asin = str(get("asin") or "").strip().upper()
             if not re.fullmatch(r"[A-Z0-9]{10}", asin):
@@ -304,7 +320,7 @@ def _analyze(rows, mapping, import_type, keyword, source_rows, data_mode):
             if asin in competitors and competitors[asin] != item:
                 raise MarketImportError(f"ASIN {asin}存在冲突的重复行，请在原文件消歧")
             competitors[asin] = item
-    if import_type == "traffic_keywords" and not metrics:
+    if import_type == "traffic_keywords" and not metrics and not asin_metrics:
         warnings.append("当前关键词没有可用定量指标；文件可以留档，但不能据此证明需求")
     if matching == 0:
         warnings.append("没有与当前美国站调研关键词匹配的行")
@@ -329,7 +345,7 @@ def _analyze(rows, mapping, import_type, keyword, source_rows, data_mode):
         warnings.append("这些数值按估算或来源方法未知保存，可用于研究，不能证明正式需求或竞争条件")
     elif any(not item["is_scoring_eligible"] for item in metrics) or (summary and "INFERRED" in summary["input_source_types"]):
         warnings.append("列名表明部分数值为估算，即使声明实际观察，这些指标也不能作为正式观察依据")
-    return metrics, summary, matching, warnings[:100], len(warnings)
+    return metrics, asin_metrics, summary, matching, warnings[:100], len(warnings)
 
 
 def preview_market_file(content: bytes, *, filename: str, import_type: str, keyword: str,
@@ -338,7 +354,7 @@ def preview_market_file(content: bytes, *, filename: str, import_type: str, keyw
     keyword, marketplace = _scope(import_type, keyword, marketplace)
     data_mode, source_reference = _provenance(data_mode, source_reference)
     required = {"keyword"} if import_type == "traffic_keywords" else {"asin"}
-    allowed = set(FIELDS) if import_type == "competition" else {"keyword", *METRICS, "period", "marketplace"}
+    allowed = set(FIELDS) if import_type == "competition" else TRAFFIC_FIELDS
     fields = [{"key": key, "label": label, "required": key in required} for key, (label, _) in FIELDS.items() if key in allowed]
     try:
         columns, rows, sheets, chosen, suffix, source_rows = _matrix(content, filename, sheet_name)
@@ -346,12 +362,12 @@ def preview_market_file(content: bytes, *, filename: str, import_type: str, keyw
         return {"columns": [], "sheets": exc.sheets, "sheet_name": None, "sheet_selection_required": True,
                 "mapping": {}, "available_fields": fields, "preview_rows": [], "preview_source_rows": [],
                 "row_count": 0, "matching_row_count": 0, "warnings": [str(exc)], "warning_count": 1,
-                "missing_fields": ["sheet_name"], "mapping_conflicts": {}, "available_metrics": [],
+                "missing_fields": ["sheet_name"], "mapping_conflicts": {}, "available_metrics": [], "asin_metrics": [],
                 "competition_summary": None, "marketplace": marketplace, "keyword": keyword,
                 "import_type": import_type, "file_format": "xlsx", "data_mode": data_mode, "source_reference": source_reference}
     mapping = _mapping(columns, import_type, column_mapping)
     missing = required - set(mapping)
-    metrics, summary, matching, warnings, warning_count = _analyze(rows, mapping, import_type, keyword, source_rows, data_mode)
+    metrics, asin_metrics, summary, matching, warnings, warning_count = _analyze(rows, mapping, import_type, keyword, source_rows, data_mode)
     conflicts = {}
     for key in mapping:
         matches = [column for column in columns if column.lower() in FIELDS[key][1]]
@@ -366,7 +382,7 @@ def preview_market_file(content: bytes, *, filename: str, import_type: str, keyw
             "preview_source_rows": source_rows[:20],
             "row_count": len(rows), "matching_row_count": matching, "warnings": warnings,
             "warning_count": warning_count + bool(missing) + len(conflicts), "missing_fields": sorted(missing), "mapping_conflicts": conflicts,
-            "available_metrics": metrics, "competition_summary": summary, "marketplace": marketplace,
+            "available_metrics": metrics, "asin_metrics": asin_metrics, "competition_summary": summary, "marketplace": marketplace,
             "keyword": keyword, "import_type": import_type, "file_format": suffix[1:],
             "data_mode": data_mode, "source_reference": source_reference}
 
@@ -450,7 +466,7 @@ class MarketImportStore:
                   "column_mapping": preview["mapping"], "row_count": preview["row_count"],
                   "matching_row_count": preview["matching_row_count"], "warnings": preview["warnings"],
                   "warning_count": preview["warning_count"],
-                  "available_metrics": preview["available_metrics"], "competition_summary": preview["competition_summary"],
+                  "available_metrics": preview["available_metrics"], "asin_metrics": preview["asin_metrics"], "competition_summary": preview["competition_summary"],
                   "date_source": "USER_CONFIRMED_DATA_CUTOFF"}
         with self.db.write() as tx:
             existing = tx.get(NAMESPACE, import_id)

@@ -22,11 +22,12 @@ class CatalogSelection(OpportunityModel):
     result_id: DiscoveryId
     discovery_job_id: Optional[DiscoveryId] = None
     pricing_job_id: Optional[DiscoveryId] = None
+    pricing_jobs: list[DiscoveryId] = Field(default_factory=list, max_length=6)
     asins: list[ASIN] = Field(min_length=1, max_length=20)
 
     @model_validator(mode="after")
     def pricing_requires_discovery_job(self):
-        if self.pricing_job_id and not self.discovery_job_id:
+        if (self.pricing_job_id or self.pricing_jobs) and not self.discovery_job_id:
             raise ValueError("保留报价需要绑定目录任务")
         return self
 
@@ -34,6 +35,7 @@ class CatalogSelection(OpportunityModel):
 class CatalogSelectionBinding(RequestIdentity):
     discovery_job_id: DiscoveryId
     pricing_job_id: Optional[DiscoveryId] = None
+    pricing_jobs: list[DiscoveryId] = Field(default_factory=list, max_length=6)
     asins: list[ASIN] = Field(min_length=1, max_length=20)
 
 

@@ -8,8 +8,8 @@ import { jobPath, opportunityError } from "@/lib/useDiscoveryJob";
 
 type PendingSave = { key: string; body: string; request_id: string };
 
-export default function OpportunityPoolSave({ result, opportunityId, asins, pricingJobId, quotedCount, hiddenCount, disabled }: {
-  result: PoolResult; opportunityId: string; asins: string[]; pricingJobId: string | null; quotedCount: number; hiddenCount: number; disabled: boolean;
+export default function OpportunityPoolSave({ result, opportunityId, asins, pricingJobs, quotedCount, hiddenCount, disabled }: {
+  result: PoolResult; opportunityId: string; asins: string[]; pricingJobs: string[]; quotedCount: number; hiddenCount: number; disabled: boolean;
 }) {
   const router = useRouter();
   const [current, setCurrent] = useState(result.opportunity);
@@ -25,7 +25,7 @@ export default function OpportunityPoolSave({ result, opportunityId, asins, pric
     if (!resultId || !asins.length || conflict || disabled || lock.current) return;
     const selection = {
       discovery_job_id: result.job_id, asins: [...asins].sort(),
-      ...(pricingJobId ? { pricing_job_id: pricingJobId } : {}),
+      ...(pricingJobs.length === 1 ? { pricing_job_id: pricingJobs[0] } : pricingJobs.length ? { pricing_jobs: pricingJobs } : {}),
     };
     const payload = target ? selection : {
       keyword: result.query.keyword, selection: { kind: "catalog", result_id: resultId, ...selection },
@@ -89,7 +89,7 @@ export default function OpportunityPoolSave({ result, opportunityId, asins, pric
   return <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-4">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <p className="font-medium text-slate-900">已选 {asins.length} 个参考 ASIN</p>
+        <p className="font-medium text-slate-900">已选 {asins.length} 个参考 ASIN（最多 20 个）</p>
         {hiddenCount > 0 && <p className="text-xs text-slate-600">有 {hiddenCount} 个已选参考被筛选隐藏，本次只保存可见选择。</p>}
         {quotedCount > 0 && <p className="text-xs text-slate-600">同时归档 {quotedCount} 个所选参考的官方观察报价。</p>}
         {target && <p className="break-words text-xs text-slate-600">将官方目录证据加入「{target.keyword}」的参考区。</p>}

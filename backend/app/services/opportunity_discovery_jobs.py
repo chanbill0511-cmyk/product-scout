@@ -1,9 +1,10 @@
 """Short-lived catalog results on the shared Amazon research dispatcher."""
 
+from copy import deepcopy
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from app.services.amazon_market_research_service import digest, now, valid_catalog_items
+from app.services.amazon_market_research_service import catalog_observations, digest, normalize_references, now, valid_catalog_items
 from app.services.amazon_research_jobs import AmazonResearchJobs, ResearchJobError, TERMINAL
 from app.services.integration_runtime_service import AMAZON_SP, integration_runtime
 from app.services.market_opportunity_service import CATALOG_DISCOVERIES, _key
@@ -11,36 +12,79 @@ from app.services.opportunity_discovery import archive_catalog
 
 DISCOVERY_JOBS = "opportunity_discovery_jobs"
 REQUESTS = "opportunity_discovery_requests"
+MAX_CATALOG_PAGES = 3
 
 
 class OpportunityDiscoveryJobs(AmazonResearchJobs):
     namespace = DISCOVERY_JOBS
 
-    def submit_discovery(self, owner, keyword, asins, request_id):
+    def submit_discovery(self, owner, keyword, asins, request_id, *, expand_from=None):
         keyword = _key(keyword)
         if not keyword:
             raise ResearchJobError("INVALID_KEYWORD", 422)
         asins = sorted({asin.upper() for asin in asins})
         parameters = {"asins": asins} if asins else {"keyword": keyword, "page_size": 20}
         scope = {"marketplace": "US", "keyword": keyword}
+        if expand_from:
+            if asins:
+                raise ResearchJobError("POOL_KEYWORD_JOB_REQUIRED", 422)
+            signature = digest(["expand", expand_from, keyword])
+            previous = self._replay(owner, request_id, signature)
+            if previous is not None:
+                return previous
+            catalog, result = self.keyword_catalog(owner, expand_from)
+            if catalog["scope"] != scope:
+                raise ResearchJobError("DISCOVERY_SCOPE_MISMATCH")
+            token = self.next_page_token(result)
+            if not token:
+                raise ResearchJobError("POOL_NO_NEXT_PAGE")
+            return self._submit(owner, request_id, "catalog_search", {**parameters, "page_token": token, "include_attributes": True},
+                                scope, signature, catalog=catalog)
         # Keep the catalog signature used by requests made before pool pricing.
-        return self._submit(owner, request_id, "catalog_search", parameters, scope, digest([keyword, parameters]))
+        inputs = parameters if asins else {**parameters, "include_attributes": True}
+        return self._submit(owner, request_id, "catalog_search", inputs, scope, digest([keyword, parameters]))
+
+    @staticmethod
+    def next_page_token(result):
+        if result.get("catalog_pages", 1) >= MAX_CATALOG_PAGES:
+            return None
+        token = (result.get("pagination") or {}).get("nextToken")
+        used = {(component.get("inputs") or {}).get("page_token") for component in result["components"].values()}
+        return token if isinstance(token, str) and 0 < len(token) <= 4000 and token not in used else None
+
+    def _replay(self, owner, request_id, signature):
+        with self.db.read() as tx:
+            old = tx.get(REQUESTS, digest([owner, request_id]))
+            if old:
+                if old.payload["signature"] != signature:
+                    raise ResearchJobError("RESEARCH_REQUEST_CONFLICT")
+                return self.public(tx.get(self.namespace, old.payload["job_id"]).payload)
+        return None
 
     def submit_pricing(self, owner, catalog_job_id, asins, request_id):
+        return self.submit_pool_research(owner, catalog_job_id, "pricing", asins, request_id)
+
+    def submit_pool_research(self, owner, catalog_job_id, operation, asins, request_id, *, fee_inputs=None):
         asins = sorted(set(asin.upper() for asin in asins))
+        limit = 20 if operation == "pricing" else 3
+        if operation not in {"pricing", "reference_enrichment", "fees", "restrictions"} or not 1 <= len(asins) <= limit:
+            raise ResearchJobError("POOL_RESEARCH_SAMPLE_LIMIT", 422)
         parameters = {"asins": asins}
-        signature = digest(["pricing", catalog_job_id, parameters])
-        key = digest([owner, request_id])
-        with self.db.read() as tx:
-            previous = tx.get(REQUESTS, key)
-            if previous:
-                if previous.payload["signature"] != signature:
-                    raise ResearchJobError("RESEARCH_REQUEST_CONFLICT")
-                return self.public(tx.get(self.namespace, previous.payload["job_id"]).payload)
-            catalog, result = self.keyword_catalog(owner, catalog_job_id, tx=tx)
-        if not asins or not set(asins).issubset({row["asin"] for row in result["references"]}):
+        if operation == "fees":
+            parameters = {"quotes": [
+                {"asin": asin, "quote_id": "pool-" + asin, "currency": "USD", **fee_inputs}
+                for asin in asins
+            ]}
+        signature = digest([operation, catalog_job_id, parameters])
+        previous = self._replay(owner, request_id, signature)
+        if previous is not None:
+            return previous
+        catalog, result = self.keyword_catalog(owner, catalog_job_id)
+        if not set(asins).issubset({row["asin"] for row in result["references"]}):
             raise ResearchJobError("ASIN_NOT_IN_RESEARCH", 422)
-        return self._submit(owner, request_id, "pricing", parameters, catalog["scope"], signature, catalog=catalog)
+        if operation == "restrictions" and not self.service.account().get("seller_id"):
+            raise ResearchJobError("SELLER_ID_REQUIRED", 422)
+        return self._submit(owner, request_id, operation, parameters, catalog["scope"], signature, catalog=catalog)
 
     def _submit(self, owner, request_id, operation, parameters, scope, signature, *, catalog=None):
         key = digest([owner, request_id])
@@ -63,7 +107,7 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
         record = dict(job_id=job_id, owner=owner, operation=operation, parameters=parameters, scope=scope,
                       input_hash=fingerprint, credential_generation=generation, account_scope=account,
                       status="queued", phase="queued", created_at=stamp, updated_at=stamp, finished_at=None,
-                      cancel_requested=False, result=None, result_available=False, attempts_used=0, max_attempts=4,
+                      cancel_requested=False, result=None, result_available=False, attempts_used=0, max_attempts=24 if operation == "reference_enrichment" else 6 if operation == "restrictions" else 4,
                       deadline_seconds=min(self.deadline_seconds, 90), error_code=None, progress={"completed": 0, "total": 1})
         if catalog_job_id:
             record["catalog_job_id"] = catalog_job_id
@@ -99,7 +143,7 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
         job = row.payload
         if job["operation"] != "catalog_search" or job["scope"]["marketplace"] != "US" or job["parameters"].get("asins"):
             raise ResearchJobError("POOL_KEYWORD_JOB_REQUIRED", 422)
-        self._guard(job)
+        self._guard(job, tx=tx)
         public = self.public(job)
         if public.get("error_code") == "DISCOVERY_EXPIRED":
             raise ResearchJobError("DISCOVERY_EXPIRED")
@@ -120,8 +164,22 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
         return job, result
 
     def pricing_result(self, catalog_job, pricing_job_id, *, tx=None):
-        job = self._owned_result(catalog_job["owner"], pricing_job_id, tx=tx)
-        if job["operation"] != "pricing" or job.get("catalog_job_id") != catalog_job["job_id"]:
+        return self.pool_research_result(catalog_job, pricing_job_id, "pricing", tx=tx)
+
+    def pool_research_result(self, catalog_job, job_id, operation, *, tx=None):
+        if tx is None:
+            with self.db.read() as read:
+                return self.pool_research_result(catalog_job, job_id, operation, tx=read)
+        owner = catalog_job["owner"]
+        job = self._owned_result(owner, job_id, tx=tx)
+        allowed = {catalog_job["job_id"]}
+        page = catalog_job
+        while page["operation"] == "catalog_search" and page.get("catalog_job_id"):
+            page = self._owned_result(owner, page["catalog_job_id"], tx=tx)
+            if page["job_id"] in allowed:
+                raise ResearchJobError("DISCOVERY_SCOPE_MISMATCH")
+            allowed.add(page["job_id"])
+        if job["operation"] != operation or job.get("catalog_job_id") not in allowed or job["scope"] != catalog_job["scope"]:
             raise ResearchJobError("DISCOVERY_SCOPE_MISMATCH")
         self._guard(job, tx=tx)
         if self.public(job)["status"] not in {"succeeded", "partial", "failed"}:
@@ -138,16 +196,32 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
             self.keyword_catalog(job["owner"], job["catalog_job_id"], tx=tx)
 
     def publish(self, job, result):
-        if job["operation"] == "pricing":
+        if job["operation"] != "catalog_search":
             self._patch(job["job_id"], phase="finished")
             return
+        if job.get("catalog_job_id"):
+            parent, previous = self.keyword_catalog(job["owner"], job["catalog_job_id"])
+            page = previous.get("catalog_pages", 1) + 1
+            components = {**deepcopy(previous["components"]),
+                          f"catalog_search_page_{page}": result["components"]["catalog_search"]}
+            result = {**result, "components": components, "catalog_pages": page,
+                      "catalog_root_job_id": previous.get("catalog_root_job_id", parent["job_id"]),
+                      "observed_at": min(previous["observed_at"], result["observed_at"])}
+            references = []
+            for position, (item, evidence) in enumerate(catalog_observations(result), 1):
+                reference = normalize_references({"items": [item]}, evidence, job["scope"])[0]
+                reference["retrieval_position"] = position
+                references.append(reference)
+            result.update(references=references, result_count=len(references))
         catalog = archive_catalog(self.store, job["scope"]["keyword"], job["parameters"].get("asins", []), result)
-        self._patch(job["job_id"], phase="finished", catalog=catalog)
+        self._patch(job["job_id"], phase="finished", catalog=catalog, result=result)
 
     @staticmethod
     def public(row):
         value = AmazonResearchJobs.public(row)
         value.pop("owner", None)
+        if "page_token" in value.get("parameters", {}):
+            value["parameters"].pop("page_token")
         if (value["phase"] == "collected" and value["status"] in {"succeeded", "partial"}
                 and (row.get("result") or {}).get("observed_at")):
             value["status"] = "running"
@@ -155,9 +229,10 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
             if datetime.now(timezone.utc) - datetime.fromisoformat(value["finished_at"]) > timedelta(hours=2):
                 value.update(catalog=None, status="failed", error_code="DISCOVERY_EXPIRED")
         if value["status"] == "failed" and not value.get("error_code"):
-            component_name = "competitive_summary" if row["operation"] == "pricing" else "catalog_search"
-            component = ((row.get("result") or {}).get("components") or {}).get(component_name) or {}
-            value["error_code"] = (component.get("last_attempt") or {}).get("error_code") or ("PRICING_UNAVAILABLE" if row["operation"] == "pricing" else "CATALOG_UNAVAILABLE")
+            components = ((row.get("result") or {}).get("components") or {}).values()
+            codes = [(component.get("last_attempt") or {}).get("error_code") for component in components]
+            defaults = {"pricing": "PRICING_UNAVAILABLE", "catalog_search": "CATALOG_UNAVAILABLE"}
+            value["error_code"] = next((code for code in codes if code), defaults.get(row["operation"], "POOL_RESEARCH_UNAVAILABLE"))
         return value
 
     def recover_interrupted(self):

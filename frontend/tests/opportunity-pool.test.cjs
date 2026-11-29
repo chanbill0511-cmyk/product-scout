@@ -56,3 +56,68 @@ test("comparison requires fresh observations, matching dimensions and packaging,
   })] }], now), []);
   assert.deepEqual(comparableQuotes([first, second], Date.parse(fresh)), []);
 });
+
+function loadScreening() {
+  const filename = path.join(__dirname, "../src/lib/opportunityPoolScreening.ts");
+  const source = ts.transpileModule(fs.readFileSync(filename, "utf8"), {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+  }).outputText;
+  const module = { exports: {} };
+  new Function("require", "module", "exports", source)(name => {
+    assert.equal(name, "./opportunityPool");
+    return fixture.exports;
+  }, module, module.exports);
+  return module.exports;
+}
+
+test("pool combines known specs, sample and price coverage while retaining unknowns by default", () => {
+  const { screenPool } = loadScreening();
+  const spec = { classification_id: "11", package_quantity: 2, materials: ["Wood"],
+    item_dimensions_cm: { length: 20, width: 12, height: 10 }, package_dimensions_cm: { weight_g: 400 } };
+  const quote = { state: "observed", offer_points_usd: [25], expires_at: fresh };
+  const group = (id, itemSpec, price, refs = {}) => ({ id, demand: [],
+    feedback: { review_topics: [], return_topics: [] },
+    references: [{ asin: id, family_key: "family:" + id, price, spec: itemSpec, ...refs }],
+  });
+  const data = [group("one", spec, quote), group("two", spec, quote),
+    group("large", { ...spec, package_dimensions_cm: { weight_g: 700 } }, quote),
+    group("unknown", { ...spec, package_dimensions_cm: {} }, { state: "unqueried" })];
+  const filter = { min: "20", max: "30", repeat: false, packageCount: "2", material: "Wood",
+    maxPackageWeight: "500", comparableOnly: true };
+  const selected = screenPool(data, filter, now, []);
+  assert.deepEqual(selected.summary, { matching: 2, pending: 1, excluded: 1 });
+  assert.deepEqual(selected.groups.map(item => item.id), ["one", "two", "unknown"]);
+  assert.deepEqual(screenPool(data, { ...filter, hideUnknown: true }, now, []).groups.map(item => item.id), ["one", "two"]);
+  assert.equal(screenPool(data, { ...filter, sampleCount: "2" }, now, []).groups.length, 0);
+});
+
+test("pool uses explicit demand grain, dated themes, fees and restrictions", () => {
+  const { screenPool } = loadScreening();
+  const cutoff = new Date(now - 86400_000).toISOString();
+  const data = [{ id: "first", demand: [{ metric: "CONVERSION_RATE", value: .19, data_cutoff: cutoff,
+    state: "positive", consecutive_periods: 3 }], feedback: {
+    review_topics: [{ topic: "Unstable", sentiment: "negative", samples: [{ observed_at: cutoff, confirmed_family: true }, { observed_at: cutoff, confirmed_family: true }] }],
+    return_topics: [{ topic: "Assembly", observed_at: cutoff }],
+  }, references: [{ asin: "A", family_key: "family:1", price: { state: "unqueried" }, spec: { item_dimensions_cm: {} },
+    fee: { state: "observed", amount_usd: 6, expires_at: fresh },
+    restriction: { state: "no_reported_restriction", expires_at: fresh },
+  }] }];
+  const filter = { ...emptyPoolFilters, recentDemand: true, demandMetric: "CONVERSION_RATE", demandMin: "15", demandPeriods: "2",
+    reviewTopic: "unstable", recurringTopic: true, returnTopic: "assembly",
+    maxFee: "7", listingStatus: "no_reported_restriction", hideUnknown: true };
+  assert.equal(screenPool(data, filter, now, []).summary.matching, 1);
+  assert.equal(screenPool(data, { ...filter, demandScope: "keyword" }, now, []).summary.pending, 1);
+  assert.equal(screenPool(data, { ...filter, maxFee: "5" }, now, []).summary.excluded, 1);
+  assert.equal(screenPool(data, filter, Date.parse(fresh), []).groups.length, 0);
+});
+
+test("per-unit price ignores catalog package quantity until sales units are confirmed", () => {
+  const { screenPool } = loadScreening();
+  const price = { state: "observed", offer_points_usd: [24], expires_at: fresh };
+  const row = { asin: "A", spec: { package_quantity: 2, item_dimensions_cm: {} }, price, family_key: "asin:A" };
+  const mk = (reference) => [{ id: "group", demand: [], feedback: { review_topics: [], return_topics: [] }, references: [reference] }];
+  const filter = { ...emptyPoolFilters, priceUnit: "each", min: "10", max: "13" };
+  assert.equal(screenPool(mk(row), filter, now, []).summary.pending, 1);
+  assert.equal(screenPool(mk({ ...row, confirmed_sales_unit: { count: 2 } }), filter, now, []).summary.matching, 1);
+  assert.equal(screenPool(mk({ ...row, confirmed_sales_unit: { count: 3 } }), filter, now, []).summary.excluded, 1);
+});

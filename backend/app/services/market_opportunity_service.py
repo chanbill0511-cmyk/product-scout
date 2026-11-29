@@ -108,11 +108,14 @@ def _concept_topic_evidence(opportunity, selections, scope, reference_asins):
 
 
 def scoped_catalog(record, scope, *, only_asin=None):
-    from app.services.amazon_market_research_service import normalize_references
+    from app.services.amazon_market_research_service import catalog_observations, normalize_references
     value = deepcopy(record)
-    evidence = value["components"]["catalog_search"]["last_success"]
-    value.update(snapshot_id=str(uuid.uuid4()), scope=scope,
-                 references=list({row["asin"]: row for row in normalize_references(evidence["payload"], evidence, scope)}.values()))
+    references = []
+    for position, (item, evidence) in enumerate(catalog_observations(record), 1):
+        reference = normalize_references({"items": [item]}, evidence, scope)[0]
+        reference["retrieval_position"] = position
+        references.append(reference)
+    value.update(snapshot_id=str(uuid.uuid4()), scope=scope, references=references)
     if only_asin:
         value["references"] = [row for row in value["references"] if row["asin"] == only_asin]
         value["reference_asins"] = [only_asin]
@@ -246,6 +249,8 @@ class MarketOpportunityStore:
             selection.pop("discovery_job_id", None)
         if not selection.get("pricing_job_id"):
             selection.pop("pricing_job_id", None)
+        if not selection.get("pricing_jobs"):
+            selection.pop("pricing_jobs", None)
         discovery_owner = catalog_owner if selection.get("discovery_job_id") else None
         if selection.get("discovery_job_id") and not discovery_owner:
             raise OpportunityError("DISCOVERY_OWNER_REQUIRED", "请从当前账号重新打开目录结果", 403)
@@ -416,7 +421,7 @@ class MarketOpportunityStore:
             data["references"].append(record)
             record_request("reference", value, record["reference_id"])
         if catalog:
-            attach_pool_pricing(data, queue, catalog, selection.get("pricing_job_id"), asins, scope, tx=tx)
+            attach_pool_pricing(data, queue, catalog, selection, asins, scope, tx=tx)
 
     @staticmethod
     def _replace_reference_evidence(previous, record):
@@ -436,6 +441,8 @@ class MarketOpportunityStore:
                 "asins": sorted(set(asin.upper() for asin in submitted.asins)), "discovery_owner": owner}
         if submitted.pricing_job_id:
             data["pricing_job_id"] = submitted.pricing_job_id
+        if submitted.pricing_jobs:
+            data["pricing_jobs"] = list(dict.fromkeys(submitted.pricing_jobs))
         queue = queue or opportunity_discovery_jobs
 
         def change(value, selection, tx):
@@ -467,7 +474,7 @@ class MarketOpportunityStore:
                     value["references"].append(record)
                 changed = True
             pricing_changed = attach_pool_pricing(
-                value, queue, catalog, selection.get("pricing_job_id"), asins, scope, tx=tx,
+                value, queue, catalog, selection, asins, scope, tx=tx,
             )
             return snapshot["snapshot_id"], changed or pricing_changed
 

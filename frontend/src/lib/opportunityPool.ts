@@ -1,6 +1,14 @@
 import type { PoolGroup, PoolReference, PoolSpec } from "@/lib/opportunityPoolTypes";
 
-export type PoolFilters = { min: string; max: string; repeat: boolean };
+export type PoolFilters = {
+  min: string; max: string; repeat: boolean;
+  category?: string; productType?: string; style?: string; brand?: string; material?: string; feature?: string; packageCount?: string;
+  maxLength?: string; maxWidth?: string; maxHeight?: string; maxWeight?: string; maxPackageLength?: string; maxPackageWidth?: string; maxPackageHeight?: string;
+  maxPackageWeight?: string; sampleCount?: string; pricedCount?: string; confirmedFamily?: boolean;
+  quoteState?: string; priceUnit?: string; comparableOnly?: boolean; hideUnknown?: boolean;
+  demandScope?: string; demandMetric?: string; demandMin?: string; demandPeriods?: string; recentDemand?: boolean;
+  reviewTopic?: string; reviewSentiment?: string; recurringTopic?: boolean; returnTopic?: string; maxFee?: string; listingStatus?: string;
+};
 export const emptyPoolFilters: PoolFilters = { min: "", max: "", repeat: false };
 
 export type PoolPrice = {
@@ -9,6 +17,7 @@ export type PoolPrice = {
   observed_at?: string;
   expires_at?: string;
   source_evidence_id?: string;
+  pricing_job_id?: string;
   error_code?: string;
 };
 

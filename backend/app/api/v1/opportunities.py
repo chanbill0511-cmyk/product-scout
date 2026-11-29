@@ -1,5 +1,5 @@
 """Opportunity workspace; network research and candidate conversion are separate routes."""
-from typing import Annotated, Optional
+from typing import Annotated, Literal, Optional
 import re
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.routing import APIRoute
@@ -7,7 +7,7 @@ from pydantic import Field
 from app.core.selection_db import RevisionConflict, SelectionDatabaseError
 from app.schemas.common import APIResponse
 from app.schemas.opportunity import (
-    ASIN, CatalogSelectionBinding, OpportunityCreate, OpportunityUpdate, ReferenceCreate, ReferenceUpdate, ConceptCreate, DiscoverCatalog, CoverBatch,
+    ASIN, DiscoveryId, CatalogSelectionBinding, OpportunityCreate, OpportunityUpdate, ReferenceCreate, ReferenceUpdate, ConceptCreate, DiscoverCatalog, CoverBatch,
     SourcingMatchCreate, SourcingMatchUpdate, OpportunityQuoteCreate, OpportunityDemandCreate,
 )
 from app.services.market_opportunity_service import market_opportunity_store, OpportunityError
@@ -64,13 +64,13 @@ def _body(payload):
 
 
 class DiscoveryJobCreate(DiscoverCatalog, RequestIdentity):
-    pass
+    expand_from: Optional[DiscoveryId] = None
 
 
 @router.post("/discover/jobs", status_code=202)
 async def submit_catalog_job(payload: DiscoveryJobCreate, owner: User = Depends(require_owner)):
     return APIResponse(data=opportunity_discovery_jobs.submit_discovery(str(owner.id), payload.keyword,
-        payload.asins, payload.request_id), source="real")
+        payload.asins, payload.request_id, expand_from=payload.expand_from), source="real")
 
 
 @router.get("/discover/jobs/{job_id}")
@@ -82,10 +82,18 @@ async def get_catalog_job(job_id: str, owner: User = Depends(require_owner)):
 async def get_opportunity_pool(
     job_id: str, owner: User = Depends(require_owner),
     pricing_job_id: Optional[str] = Query(default=None, max_length=100),
+    pricing_jobs: list[DiscoveryId] = Query(default=[], max_length=6),
+    feedback_job: Optional[DiscoveryId] = None,
+    fees_job: Optional[DiscoveryId] = None,
+    restrictions_job: Optional[DiscoveryId] = None,
     opportunity_id: Optional[str] = Query(default=None, max_length=100),
 ):
-    return APIResponse(data=read_pool(str(owner.id), job_id, pricing_job_id=pricing_job_id,
-                                     opportunity_id=opportunity_id), source="real")
+    return APIResponse(data=read_pool(
+        str(owner.id), job_id, pricing_job_id=pricing_job_id, pricing_job_ids=pricing_jobs,
+        opportunity_id=opportunity_id, evidence_jobs={
+            "reference_enrichment": feedback_job, "fees": fees_job, "restrictions": restrictions_job,
+        },
+    ), source="real")
 
 
 class PoolPricingCreate(RequestIdentity):
@@ -96,6 +104,27 @@ class PoolPricingCreate(RequestIdentity):
 async def submit_pool_pricing(job_id: str, payload: PoolPricingCreate, owner: User = Depends(require_owner)):
     return APIResponse(data=opportunity_discovery_jobs.submit_pricing(str(owner.id), job_id,
         payload.asins, payload.request_id), source="real")
+
+
+class PoolResearchCreate(RequestIdentity):
+    operation: Literal["reference_enrichment", "fees", "restrictions"]
+    asins: list[ASIN] = Field(min_length=1, max_length=3)
+    selling_price: Optional[float] = Field(default=None, gt=0, le=1e7)
+    shipping_price: Optional[float] = Field(default=None, ge=0, le=1e7)
+    fulfillment: Optional[Literal["FBA", "FBM"]] = None
+
+
+@router.post("/discover/jobs/{job_id}/evidence", status_code=202)
+async def submit_pool_evidence(job_id: str, payload: PoolResearchCreate, owner: User = Depends(require_owner)):
+    fees = None
+    if payload.operation == "fees":
+        if payload.selling_price is None or payload.shipping_price is None or payload.fulfillment is None:
+            raise ResearchJobError("POOL_FEE_SCENARIO_REQUIRED", 422)
+        fees = {"selling_price": payload.selling_price, "shipping_price": payload.shipping_price,
+                "fulfillment": payload.fulfillment}
+    return APIResponse(data=opportunity_discovery_jobs.submit_pool_research(
+        str(owner.id), job_id, payload.operation, payload.asins, payload.request_id, fee_inputs=fees,
+    ), source="real")
 
 
 @router.post("/discover/jobs/{job_id}/cancel")

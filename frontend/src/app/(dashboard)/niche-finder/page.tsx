@@ -4,6 +4,8 @@ import { Suspense, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Search } from "lucide-react";
+import OpportunityPoolFilters from "@/components/candidate/OpportunityPoolFilters";
+import { validScreeningFilters } from "@/lib/opportunityPoolScreening";
 import OpportunityPoolResults from "@/components/candidate/OpportunityPoolResults";
 import { apiRequest } from "@/lib/api";
 import { safeJourneyReturnPath } from "@/lib/journeyNavigation";
@@ -20,23 +22,38 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
   const [resultRetry, setResultRetry] = useState(0);
   const [reading, setReading] = useState(false);
   const storageKey = `productscout.opportunity-pool.catalog.v1:${opportunityId}:${initialKeyword}`;
-  const lookup = useDiscoveryJob<{ keyword: string; asins: string[] }>(storageKey);
+  const lookup = useDiscoveryJob<{ keyword: string; asins: string[]; expand_from?: string }>(storageKey);
   const [draftFilters, setDraftFilters] = useState(emptyPoolFilters);
   const [filters, setFilters] = useState(emptyPoolFilters);
   const submittedFilters = useRef(emptyPoolFilters);
-  const validPrice = priceBounds(draftFilters).valid;
+  const validPrice = priceBounds(draftFilters).valid && validScreeningFilters(draftFilters);
 
   useEffect(() => {
     try {
       const saved = JSON.parse(sessionStorage.getItem(`${storageKey}.filters`) || "null") as PoolFilters | null;
       if (saved && typeof saved.min === "string" && typeof saved.max === "string" && typeof saved.repeat === "boolean"
-        && priceBounds(saved).valid) {
+        && priceBounds(saved).valid && validScreeningFilters(saved)) {
         submittedFilters.current = saved;
         setDraftFilters(saved);
         setFilters(saved);
       }
     } catch { /* Filters also work without browser storage. */ }
   }, [storageKey]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let previous = "";
+    try { previous = sessionStorage.getItem(`${storageKey}.last-result`) || ""; }
+    catch { /* There may be no recoverable result. */ }
+    if (!previous) return;
+    const query = new URLSearchParams();
+    if (opportunityId) query.set("opportunity_id", opportunityId);
+    apiRequest<PoolResult>(`${jobPath}/${encodeURIComponent(previous)}/pool?${query}`, { signal: controller.signal })
+      .then(data => {
+        if (!controller.signal.aborted && data.job_id === previous) setResult(current => current || data);
+      }).catch(() => { /* The next submitted or resumed task can still provide results. */ });
+    return () => controller.abort();
+  }, [storageKey, opportunityId]);
 
   function rememberFilters(value: PoolFilters) {
     submittedFilters.current = value;
@@ -64,13 +81,15 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
         if (data.job_id !== completed.job_id || data.query.keyword !== completed.scope.keyword) throw new Error("Unexpected catalog result");
         setFilters(submittedFilters.current);
         setResult(data);
+        try { sessionStorage.setItem(`${storageKey}.last-result`, data.job_id); }
+        catch { /* Current results remain available. */ }
       })
       .catch(error => {
         if (!controller.signal.aborted) setResultError(opportunityError(error, "暂时无法读取目录证据。"));
       })
       .finally(() => { if (!controller.signal.aborted) setReading(false); });
     return () => controller.abort();
-  }, [completed, opportunityId, resultRetry]);
+  }, [completed, opportunityId, resultRetry, storageKey]);
 
   return <main className="mx-auto max-w-6xl space-y-5">
     <header className="flex flex-wrap items-start justify-between gap-3">
@@ -110,15 +129,22 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
           <input type="checkbox" checked={draftFilters.repeat}
             onChange={event => setDraftFilters({ ...draftFilters, repeat: event.target.checked })} />复购偏好
         </label>
-        {result && <button type="button" className="btn-light" disabled={!validPrice || lookup.busy || reading} onClick={() => {
-          rememberFilters(draftFilters); setFilters(draftFilters);
-        }}>应用筛选</button>}
-        {result && <button type="button" className="btn-light" disabled={lookup.busy || reading} onClick={() => {
-          const cleared = { ...draftFilters, min: "", max: "" };
-          setDraftFilters(cleared); rememberFilters(cleared); setFilters(cleared);
-        }}>清除价格范围</button>}
       </div>
-      {!validPrice && <p role="alert" className="mt-2 text-sm text-red-700">请核对价格上下限。</p>}
+      {result && <OpportunityPoolFilters filters={draftFilters} groups={result.groups} onChange={setDraftFilters} />}
+      {result && <div className="mt-3 flex flex-wrap gap-2">
+        <button type="button" className="btn-light" disabled={!validPrice || lookup.busy || reading} onClick={() => {
+          rememberFilters(draftFilters); setFilters(draftFilters);
+        }}>应用筛选</button>
+        {(draftFilters.min || draftFilters.max || filters.min || filters.max) &&
+          <button type="button" className="btn-light" disabled={lookup.busy || reading} onClick={() => {
+            const cleared = { ...draftFilters, min: "", max: "" };
+            setDraftFilters(cleared); rememberFilters(cleared); setFilters(cleared);
+          }}>清除价格范围</button>}
+        <button type="button" className="btn-light" disabled={lookup.busy || reading} onClick={() => {
+          setDraftFilters(emptyPoolFilters); rememberFilters(emptyPoolFilters); setFilters(emptyPoolFilters);
+        }}>清除筛选</button>
+      </div>}
+      {!validPrice && <p role="alert" className="mt-2 text-sm text-red-700">请核对价格范围和其他数值条件。</p>}
       {lookup.job && <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
         <span role="status">{lookup.pollError ? "任务进度暂不可读" : lookup.status === "queued" ? "等待 Amazon 目录查询…" : "正在查询 Amazon 目录…"}</span>
         {lookup.pollError && <button type="button" className="btn-light" onClick={lookup.resume}>继续读取</button>}
@@ -131,8 +157,12 @@ function OpportunityPool({ initialKeyword, opportunityId, returnTo }: {
       </div>}
     </form>
 
-    {result && <OpportunityPoolResults key={result.job_id} initial={result} filters={filters}
-      opportunityId={opportunityId} lookingUp={lookup.busy || reading} />}
+    {result && <OpportunityPoolResults key={result.catalog_snapshot.root_job_id || result.job_id} initial={result} filters={filters}
+      opportunityId={opportunityId} lookingUp={lookup.busy || reading}
+      expand={() => {
+        setResultError("");
+        void lookup.start({ keyword: result.query.keyword, asins: [], expand_from: result.job_id });
+      }} /> }
   </main>;
 }
 
