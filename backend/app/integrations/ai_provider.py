@@ -72,7 +72,7 @@ class DeepSeekProvider:
     def __init__(self, config: ModelConfig):
         self.config = config
 
-    async def chat(self, messages: list, system_prompt: str = "") -> str:
+    async def chat(self, messages: list, system_prompt: str = "", *, json_output: bool = False) -> str:
         import httpx
 
         formatted = []
@@ -94,6 +94,7 @@ class DeepSeekProvider:
                     "temperature": self.config.temperature,
                     "max_tokens": self.config.max_tokens,
                     "thinking": {"type": "disabled"},
+                    **({"response_format": {"type": "json_object"}} if json_output else {}),
                 },
             )
             if response.status_code != 200:

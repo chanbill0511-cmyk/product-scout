@@ -101,3 +101,17 @@ def test_trends_keep_exact_asin_dates_and_zero_and_ignore_parent_facts():
     foreign = deepcopy(evidence)
     foreign["payload"]["asin"] = "B012345678"
     assert _review_trends(foreign, ASIN, now) == []
+
+
+def test_single_mention_does_not_become_a_headline_pain_point(tmp_path):
+    db = SelectionDB(tmp_path / "reports.sqlite3")
+    review = feedback()
+    review["topics"] = [row for row in review["topics"] if row["entity_id"] == ASIN and row["index"] != 3]
+    pain = next(row for row in review["topics"] if row["sentiment"] == "negative")
+    pain["metrics"]["asin"].update(numberOfMentions=1, occurrencePercentage=25, starRatingImpact=-0.04)
+    report = reports.read_report(db, "owner", ["credential", {}], review)
+    assert report["quick_read"] == {"strength": "收纳整理", "pain_point": None, "weak_issues": 1}
+    assert report["pain_points"][0]["evidence_level"] == "limited"
+    assert report["pain_points"][0]["priority"] == []
+    assert report["pain_points"][0]["percentage"] == 25
+    assert report["can_generate"]

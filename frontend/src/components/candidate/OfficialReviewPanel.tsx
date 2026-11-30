@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { ArrowRight, MessageSquare, Sparkles } from "lucide-react";
+import CloudReviewAnalysis from "@/components/candidate/CloudReviewAnalysis";
 import { apiRequest } from "@/lib/api";
 import { formatOfficialTopicMetrics } from "@/lib/officialTopicMetrics";
 import { jobPath, opportunityError, useDiscoveryJob } from "@/lib/useDiscoveryJob";
@@ -19,12 +20,14 @@ type ReportRow = {
   id: string; label: string; topic: string; insight?: string; hypothesis?: string; action?: string;
   mentions?: number | null; percentage?: number | null; impact?: number | null; historical: boolean;
   priority: string[]; orders: string[]; sources: Topic[]; selection: TopicSelection;
+  evidence_level?: "observed" | "limited" | "unknown" | "historical";
   trend?: { evidence_id: string; observed_at: string; points: { start: string; end: string; value: number }[] } | null;
 };
 type Report = {
   snapshot_id: string; report_id: string; mode: "rules" | "ai"; model?: string; model_state?: string;
   generated_at?: string; summary: string; strengths: ReportRow[]; pain_points: ReportRow[];
   statuses: Record<string, string>; can_generate: boolean; available_topics: number;
+  quick_read?: { strength: string | null; pain_point: string | null; weak_issues: number };
 };
 type ResearchJob = { job_id: string; status: string; phase?: string; result_available?: boolean; operation?: string; parameters?: { asins?: string[] }; error_code?: string; binding_status?: string };
 type Scope = { asin: string; opportunity_id?: string; catalog_job_id?: string; job_id?: string };
@@ -67,16 +70,20 @@ function ReportGroup({ title, rows, adopt, selected }: { title: string; rows: Re
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           <p className="break-words text-sm font-semibold text-slate-900">{row.label}</p>
           {row.historical && <span className="text-amber-800">历史观察</span>}
+          {row.evidence_level === "limited" && <span className="rounded bg-amber-50 px-1.5 py-0.5 text-amber-900">少量提及 · 待观察</span>}
+          {row.evidence_level === "unknown" && <span className="text-amber-800">提及量待核对</span>}
           {row.priority.map(label => <span className="rounded bg-teal-50 px-1.5 py-0.5 text-teal-900" key={label}>{label}</span>)}
         </div>
         <p className="text-slate-600">
           {[row.mentions != null && `提及 ${row.mentions} 次`, row.percentage != null && `占比 ${row.percentage}%`,
             row.impact != null && `评分影响 ${row.impact}`].filter(Boolean).join(" · ") || "官方未提供此主题的商品指标"}
         </p>
-        {row.insight && <p className="leading-relaxed text-slate-800">{row.insight}</p>}
-        {row.hypothesis && <div className="space-y-1 rounded-lg bg-slate-50 p-2.5 leading-relaxed text-slate-700">
-          <p><b>待验证方向</b>　{row.hypothesis}</p><p><b>核验动作</b>　{row.action}</p>
-        </div>}
+        {row.action && <p className="rounded-lg bg-slate-50 p-2.5 leading-relaxed text-slate-700"><b>样品核验</b>　{row.action}</p>}
+        {(row.insight || row.hypothesis) && row.evidence_level !== "limited" && row.evidence_level !== "unknown" &&
+          <details className="text-slate-700"><summary className="cursor-pointer">展开本地 AI 解读</summary>
+            {row.insight && <p className="mt-1 leading-relaxed">{row.insight}</p>}
+            {row.hypothesis && <p className="mt-1 leading-relaxed">待验证方向　{row.hypothesis}</p>}
+          </details>}
         {!!row.trend?.points.length && <details className="text-teal-800">
           <summary className="cursor-pointer">查看已返回的 {row.trend.points.length} 期主题趋势</summary>
           <ul className="mt-1 space-y-1 text-slate-600">{row.trend.points.map(point => <li key={point.start}>{point.start} 至 {point.end} · {point.value}%</li>)}</ul>
@@ -206,7 +213,13 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
           {report.mode === "ai" && <Sparkles size={14} />}{report.mode === "ai" ? "本地 AI 评论报告" : "官方证据快览"}
           {report.mode === "ai" && report.model_state === "partial" && " · 部分主题已有 AI 解读"}
         </p>
-        <p className="break-words text-sm font-semibold leading-relaxed text-slate-900">{report.summary}</p>
+        {report.quick_read ? <div className="space-y-2" aria-label="初步判断">
+          <dl className="grid gap-2 text-sm sm:grid-cols-2">
+            <div className="min-w-0 rounded-lg bg-white/70 p-2.5"><dt className="text-xs text-slate-600">优先保留</dt><dd className="mt-1 break-words font-semibold">{report.quick_read.strength || "证据待补充"}</dd></div>
+            <div className="min-w-0 rounded-lg bg-white/70 p-2.5"><dt className="text-xs text-slate-600">优先核对</dt><dd className="mt-1 break-words font-semibold">{report.quick_read.pain_point || "先观察，等候更多证据"}</dd></div>
+          </dl>
+          {!!report.quick_read.weak_issues && <p className="text-xs text-amber-900">{report.quick_read.weak_issues} 个痛点主题提及量缺失或仅有少量提及，适合先做样品观察。</p>}
+        </div> : <p className="break-words text-sm font-semibold leading-relaxed text-slate-900">{report.summary}</p>}
       </>}
       <div className="flex flex-wrap gap-2">
         {report?.mode !== "ai" && <button type="button" className="btn-dark" disabled={busy} onClick={() => void begin()}>
@@ -230,6 +243,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
       </div>
       {review && Object.entries(review.errors).filter(([key, code]) => key in labels && code !== "PARTIAL_RESULT")
         .map(([key, code]) => <p key={key} className="text-xs text-amber-800">{labels[key]} · {errors[code] || code}</p>)}
+      {report.available_topics > 0 && <CloudReviewAnalysis key={report.report_id} />}
       <div className="grid gap-3 min-[1280px]:grid-cols-2">
         <ReportGroup title="值得保留的卖点" rows={report.strengths} adopt={review?.archived ? onAdopt : undefined} selected={selectedTopics} />
         <ReportGroup title="优先核对的痛点" rows={report.pain_points} adopt={review?.archived ? onAdopt : undefined} selected={selectedTopics} />

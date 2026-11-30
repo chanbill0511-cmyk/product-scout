@@ -17,6 +17,7 @@ VERSION = "official_review_report.v1"
 IMPACT = "item_review_topics_impact"
 TRANSLATIONS = {
     "organizing capabilities": "收纳整理",
+    "dispensing mechanism": "分配机构",
     "ease of cleaning": "易清洁",
     "size-overall": "整体尺寸",
     "storage capacity": "收纳容量",
@@ -81,9 +82,15 @@ def _prioritize(rows, sentiment):
             break
     output = list(ordered.values())[:4]
     for row in output:
-        row["priority"] = (["提及最多"] if row is by_mentions[0] and row["mentions"] else []) + (
-            ["评分影响突出"] if row is by_impact[0] and row["impact"] else [])
-    return output
+        mentions = row["mentions"]
+        row["evidence_level"] = ("historical" if row["historical"] else "unknown" if mentions is None
+                                 else "limited" if mentions <= 2 else "observed")
+        row["priority"] = [] if row["evidence_level"] != "observed" else (
+            (["提及最多"] if row is by_mentions[0] else []) +
+            (["评分影响突出"] if row is by_impact[0] and row["impact"] else [])
+        )
+    # Keep the same set of themes for earlier cached interpretations.
+    return sorted(output, key=lambda row: row["evidence_level"] != "observed")
 
 
 def _render(review, interpretations=(), *, mode="rules", model=None, generated_at=None, model_state=None):
@@ -92,17 +99,21 @@ def _render(review, interpretations=(), *, mode="rules", model=None, generated_a
     positives, negatives = _prioritize(rows, "positive"), _prioritize(rows, "negative")
     for row in [*positives, *negatives]:
         row.update(interpretations.get(row["id"], {}))
-    primary = next((row for row in positives if not row["historical"]), None)
-    issue = next((row for row in negatives if not row["historical"]), None)
+        row["label"] = TRANSLATIONS.get(_topic_key(row)[1], row["label"])
+    primary = next((row for row in positives if row["evidence_level"] == "observed"), None)
+    issue = next((row for row in negatives if row["evidence_level"] == "observed"), None)
+    weak_issues = sum(row["evidence_level"] in {"limited", "unknown"} for row in negatives)
     summary = " · ".join(filter(None, (
         f"可保留的体验：{primary['label']}" if primary else None,
-        f"优先核对：{issue['label']}" if issue else None,
+        f"优先核对：{issue['label']}" if issue else "痛点证据有限，先列入观察" if weak_issues else None,
     ))) or "当前暂无可用于得出商品结论的评价主题。"
     return {"schema": VERSION, "asin": review["asin"], "marketplace": "US", "snapshot_id": review["snapshot_id"],
             "mode": mode, "model": model, "model_state": model_state, "generated_at": generated_at,
             "summary": summary, "strengths": positives, "pain_points": negatives,
             "available_topics": len(rows), "statuses": review["statuses"],
-            "can_generate": bool(primary or issue)}
+            "quick_read": {"strength": primary["label"] if primary else None, "pain_point": issue["label"] if issue else None,
+                           "weak_issues": weak_issues},
+            "can_generate": any(not row["historical"] for row in positives + negatives)}
 
 
 def _identity(owner, authority, review):
@@ -152,7 +163,8 @@ async def local_interpret(facts):
         "为每个输入 id 返回一条：label 为准确的简体中文主题名，insight 为买家反馈的定性解读，"
         "hypothesis 为对应产品功能或差异化待验证方向，action 为具体样品或供应商核验动作。"
         "正面主题写应保留的体验，负面写应改进的体验。使用简短中文，不写数字、百分号、模拟评论、销量或星级结论。"
-        "如果事实有限，凝练为需核验的假设。保留 id，不得使用输入以外的主题。"
+        "如果证据有限，只提出观察或复现动作，避免判断问题普遍。核验动作说明使用场景、测试步骤和观察结果。"
+        "保留 id，不得使用输入以外的主题。"
     )
     async with httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=httpx.Timeout(68, connect=2)) as client:
         response = await client.post("http://127.0.0.1:11434/api/chat", json={
@@ -170,7 +182,7 @@ _inflight = {}
 
 async def _generate(db, identity, report):
     rows = [row for row in [*report["strengths"], *report["pain_points"]] if not row["historical"]]
-    facts = [{key: row[key] for key in ("id", "topic", "sentiment", "mentions", "percentage", "impact", "priority")}
+    facts = [{key: row[key] for key in ("id", "topic", "sentiment", "mentions", "percentage", "impact", "priority", "evidence_level")}
              | {"trend": row["trend"]["points"] if row["trend"] else []} for row in rows]
     if not facts or external_calls_disabled():
         return None

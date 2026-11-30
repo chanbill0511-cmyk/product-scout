@@ -1,6 +1,7 @@
 """AI 评论分析 API"""
 import json
 from typing import Annotated, Optional
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from app.api.v1.auth import require_owner
@@ -11,6 +12,7 @@ from app.services.ai_task_service import ai_task_service
 from app.services.amazon_research_jobs import amazon_research_jobs
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
 from app.services.official_review_reports import generate_report, read_report
+from app.services import review_cloud_analysis as cloud_analysis
 from app.services.opportunity_review_insights import catalog_feedback, opportunity_feedback, standalone_feedback, summarize_feedback
 
 router = APIRouter()
@@ -81,6 +83,29 @@ async def official_review_summary(req: OfficialSummaryRequest, owner=Depends(req
     if not review or review["snapshot_id"] != req.snapshot_id:
         raise HTTPException(409, detail={"code": "REVIEW_EVIDENCE_CHANGED"})
     return APIResponse(data=await summarize_feedback(review), source="derived")
+
+
+@router.get("/official/cloud-analysis")
+def official_cloud_options(owner=Depends(require_owner)):
+    return APIResponse(data=cloud_analysis.cloud_options(), source="manual")
+
+
+@router.post("/official/cloud-analysis")
+async def official_cloud_analysis(req: cloud_analysis.CloudAnalysisRequest, owner=Depends(require_owner)):
+    if not req.confirmed:
+        raise HTTPException(422, detail={"code": "CLOUD_ANALYSIS_CONFIRMATION_REQUIRED"})
+    if cloud_analysis.external_calls_disabled():
+        raise HTTPException(503, detail={"code": "CLOUD_ANALYSIS_DISABLED"})
+    config = cloud_analysis.deepseek_config()
+    if not config.api_key:
+        raise HTTPException(503, detail={"code": "DEEPSEEK_NOT_CONFIGURED"})
+    if req.expected_model != config.model:
+        raise HTTPException(409, detail={"code": "CLOUD_MODEL_CHANGED"})
+    try:
+        result = await cloud_analysis.build_cloud_validation_plan(req, config)
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+        raise HTTPException(502, detail={"code": "CLOUD_ANALYSIS_UNAVAILABLE"}) from exc
+    return APIResponse(data=result, source="derived")
 
 
 class ReviewAnalyzeRequest(BaseModel):
