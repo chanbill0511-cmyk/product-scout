@@ -442,7 +442,7 @@ class CompetitionService:
         try:
             from app.services.ai_enrichment import ai_enrichment
             provider = ai_enrichment._get_provider()
-            if not provider or not provider._provider:
+            if not provider:
                 return ""
 
             prompt = f"""基于以下竞争分析指标，对「{keyword}」市场给出3-5条简要洞察：

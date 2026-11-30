@@ -1,9 +1,8 @@
 "use client";
 
-import React, { useState, useRef, useEffect, useCallback } from "react";
-import { apiFetch as fetch } from "@/lib/api";
-import { Bot, Send, Loader2, User, Cpu, ChevronDown, Check, Zap, Globe, Server, History, Plus, Trash2, MessageSquare, Save } from "lucide-react";
-import Tag from "@/components/ui/Tag";
+import React, { useState, useRef, useEffect } from "react";
+import { apiFetch as fetch, apiRequest } from "@/lib/api";
+import { Bot, Send, Loader2, User, Cpu, ChevronDown, Check, Zap, Globe, History, Plus, Trash2, Save } from "lucide-react";
 
 interface Message {
   role: "user" | "assistant";
@@ -13,7 +12,6 @@ interface Message {
 interface ModelInfo {
   id: string;
   name: string;
-  provider: string;
   group: string;
   description: string;
 }
@@ -34,10 +32,11 @@ export default function AdvisorPage() {
   ]);
   const [input, setInput] = useState("");
   const [streaming, setStreaming] = useState(false);
-  const [currentModel, setCurrentModel] = useState("claude-sonnet-4");
+  const [currentModel, setCurrentModel] = useState("");
   const [showModelPicker, setShowModelPicker] = useState(false);
   const [availableModels, setAvailableModels] = useState<ModelInfo[]>([]);
   const [switchingModel, setSwitchingModel] = useState(false);
+  const [modelError, setModelError] = useState("");
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<string>("");
   const [showHistory, setShowHistory] = useState(true);
@@ -46,7 +45,7 @@ export default function AdvisorPage() {
   const pickerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
-  useEffect(() => { fetchModels(); fetchCurrentModel(); fetchConversations(); }, []);
+  useEffect(() => { fetchModels(); fetchConversations(); }, []);
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (pickerRef.current && !pickerRef.current.contains(e.target as Node)) setShowModelPicker(false);
@@ -70,10 +69,11 @@ export default function AdvisorPage() {
       if (data.success && data.data.models) {
         const models = data.data.models;
         const groups = data.data.groups;
+        setCurrentModel(data.data.current_model);
         const parsed: ModelInfo[] = [];
         for (const [group, ids] of Object.entries(groups)) {
           for (const id of ids as string[]) {
-            if (models[id]) parsed.push({ id, name: models[id].model, provider: models[id].provider, group, description: models[id].description });
+            if (models[id]) parsed.push({ id, name: models[id].model, group, description: models[id].description });
           }
         }
         setAvailableModels(parsed);
@@ -81,20 +81,22 @@ export default function AdvisorPage() {
     } catch {}
   };
 
-  const fetchCurrentModel = async () => {
-    try {
-      const res = await fetch("/api/v1/advisor/models/current");
-      const data = await res.json();
-      if (data.success) setCurrentModel(data.data.model);
-    } catch {}
-  };
-
   const handleSwitchModel = async (modelId: string) => {
-    setSwitchingModel(true); setShowModelPicker(false);
+    setSwitchingModel(true);
+    setShowModelPicker(false);
+    setModelError("");
     try {
-      await fetch("/api/v1/advisor/models/switch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: modelId }) });
-      setCurrentModel(modelId);
-    } catch {} finally { setSwitchingModel(false); }
+      const result = await apiRequest<{ current_model: string }>("/api/v1/advisor/models/switch", {
+        method: "POST",
+        body: JSON.stringify({ model: modelId }),
+      });
+      setCurrentModel(result.current_model);
+      await fetchModels();
+    } catch {
+      setModelError("模型切换失败，请重试。");
+    } finally {
+      setSwitchingModel(false);
+    }
   };
 
   const saveConversation = async () => {
@@ -119,10 +121,6 @@ export default function AdvisorPage() {
       if (data.success) {
         setMessages(data.data.messages || []);
         setActiveConversationId(convId);
-        if (data.data.model) {
-          setCurrentModel(data.data.model);
-          await fetch("/api/v1/advisor/models/switch", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: data.data.model }) });
-        }
       }
     } catch {}
   };
@@ -188,9 +186,9 @@ export default function AdvisorPage() {
   };
 
   const currentModelInfo = availableModels.find(m => m.id === currentModel);
-  const modelGroups = { premium: "高性能", fast: "快速响应", local: "本地部署" };
+  const modelGroups = { premium: "高性能", fast: "快速响应", custom: "自定义" };
   const groupedModels = availableModels.reduce((acc, m) => { if (!acc[m.group]) acc[m.group] = []; acc[m.group].push(m); return acc; }, {} as Record<string, ModelInfo[]>);
-  const groupIcons: Record<string, React.ReactNode> = { premium: <Zap size={14} />, fast: <Globe size={14} />, local: <Server size={14} /> };
+  const groupIcons: Record<string, React.ReactNode> = { premium: <Zap size={14} />, fast: <Globe size={14} />, custom: <Cpu size={14} /> };
 
   return (
     <div className="max-w-5xl mx-auto h-[calc(100vh-8rem)] flex gap-4">
@@ -226,7 +224,7 @@ export default function AdvisorPage() {
             <button onClick={() => setShowHistory(!showHistory)} className={`p-2 rounded-lg transition ${showHistory ? "bg-primary-50 text-primary" : "hover:bg-slate-100 text-slate-500"}`} title="历史记录"><History size={18} /></button>
             <div>
               <h2 className="text-3xl font-bold text-slate-900">AI 选品顾问</h2>
-              <p className="text-slate-500">多模型驱动的智能选品分析</p>
+              <p className="text-slate-500">使用 DeepSeek 分析选品机会</p>
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -234,9 +232,9 @@ export default function AdvisorPage() {
               {saving ? <Loader2 size={12} className="animate-spin" /> : <Save size={12} />}保存
             </button>
             <div className="relative" ref={pickerRef}>
-              <button onClick={() => setShowModelPicker(!showModelPicker)} disabled={switchingModel} className="flex items-center gap-2 px-4 py-2 bg-white rounded-xl border border-slate-200 hover:border-primary/30 transition text-sm">
+              <button onClick={() => setShowModelPicker(!showModelPicker)} disabled={switchingModel || streaming} className="flex items-center gap-2 px-4 py-2 bg-white rounded-xl border border-slate-200 hover:border-primary/30 transition text-sm">
                 {switchingModel ? <Loader2 size={16} className="animate-spin text-slate-400" /> : <Cpu size={16} className="text-primary" />}
-                <span className="font-medium text-slate-700">{currentModelInfo?.name || currentModel}</span>
+                <span className="max-w-52 truncate font-medium text-slate-700">{currentModelInfo?.name || currentModel || "DeepSeek"}</span>
                 <ChevronDown size={14} className="text-slate-400" />
               </button>
               {showModelPicker && (
@@ -247,7 +245,7 @@ export default function AdvisorPage() {
                       <div className="px-3 py-1.5 text-xs text-slate-400 font-medium flex items-center gap-1.5">{groupIcons[group]}{modelGroups[group as keyof typeof modelGroups] || group}</div>
                       {models.map(model => (
                         <button key={model.id} onClick={() => handleSwitchModel(model.id)} className={`w-full px-4 py-2.5 text-left flex items-center justify-between hover:bg-slate-50 transition ${currentModel === model.id ? "bg-primary-50" : ""}`}>
-                          <div><p className="text-sm font-medium text-slate-700">{model.name}</p><p className="text-xs text-slate-400">{model.provider} · {model.description}</p></div>
+                          <div className="min-w-0"><p className="break-all text-sm font-medium text-slate-700">{model.name}</p><p className="text-xs text-slate-400">{model.description}</p></div>
                           {currentModel === model.id && <Check size={16} className="text-primary" />}
                         </button>
                       ))}
@@ -259,6 +257,8 @@ export default function AdvisorPage() {
             </div>
           </div>
         </div>
+
+        {modelError && <p role="alert" className="mb-3 text-sm text-danger">{modelError}</p>}
 
         {/* Messages */}
         <div className="flex-1 overflow-auto space-y-4 mb-4 pr-2">

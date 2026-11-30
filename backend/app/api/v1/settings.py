@@ -11,6 +11,10 @@ from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.config import settings
 from app.core.selection_db import RevisionConflict, SelectionDatabaseError
+from app.integrations.ai_provider import (
+    DEEPSEEK_API_BASE, DEEPSEEK_DEFAULT_MODEL, DEEPSEEK_MODEL_DESCRIPTIONS, DeepSeekModelName,
+    deepseek_config, deepseek_model_override,
+)
 from app.integrations.google_patents_fetcher import (
     build_google_bigquery_client,
     google_patents_is_configured,
@@ -30,10 +34,7 @@ SETTINGS_FILE = credential_path()
 
 # 默认配置模板
 DEFAULT_KEYS = {
-    "claude": {"key": "", "label": "Anthropic Claude", "models": ["claude-sonnet-4", "claude-haiku-3.5"]},
-    "openai": {"key": "", "label": "OpenAI", "models": ["gpt-4.1", "gpt-4.1-mini"]},
-    "deepseek": {"key": "", "label": "DeepSeek", "models": ["deepseek-chat", "deepseek-reasoner"]},
-    "ollama": {"key": "", "label": "Ollama (本地)", "models": ["qwen2.5:7b"]},
+    "deepseek": {"key": "", "label": "DeepSeek", "models": list(DEEPSEEK_MODEL_DESCRIPTIONS)},
     "1688": {"key": "", "label": "1688 API", "models": []},
     "alibaba": {"key": "", "label": "阿里国际站", "models": []},
     "google_trends": {"key": "", "label": "Google Trends", "models": []},
@@ -56,6 +57,7 @@ DEFAULT_KEYS = {
     "euipo": {"key": "", "label": "EUIPO API", "models": []},
     "wipo": {"key": "", "label": "WIPO PATENTSCOPE Credentials", "models": []},
 }
+LEGACY_AI_PROVIDERS = {"claude", "openai", "ollama"}
 
 
 def _load_keys() -> dict:
@@ -82,6 +84,7 @@ def _reload_provider(provider: str) -> None:
 class KeyUpdateRequest(BaseModel):
     provider: str = Field(..., description="服务商名称")
     api_key: str = Field("", description="API Key（单字段服务商）")
+    model: Optional[DeepSeekModelName] = Field(None, description="DeepSeek 模型名；省略保留，空串恢复默认")
     # SP-API 专用字段
     client_id: str = Field("", description="SP-API 客户端 ID")
     client_secret: str = Field("", description="SP-API 客户端密钥")
@@ -246,6 +249,21 @@ async def get_settings():
     keys = _load_keys()
     safe = {}
     for provider, data in keys.items():
+        if provider in LEGACY_AI_PROVIDERS:
+            continue
+        if provider == "deepseek":
+            config = deepseek_config(data)
+            safe[provider] = {
+                "label": DEFAULT_KEYS[provider]["label"],
+                "models": DEFAULT_KEYS[provider]["models"],
+                "model": deepseek_model_override(data),
+                "default_model": DEEPSEEK_DEFAULT_MODEL,
+                "effective_model": config.model,
+                "configured": bool(config.api_key),
+                "key_saved": bool(data.get("key")),
+                "masked": mask_string(config.api_key),
+            }
+            continue
         # SP-API 特殊处理：显示三个字段的配置状态
         if provider == "amazon_sp":
             state = sp_credentials_status(SETTINGS_FILE)
@@ -350,6 +368,8 @@ def mask_string(s: str) -> str:
 @router.post("/update")
 async def update_key(req: KeyUpdateRequest):
     """更新单个服务商配置（支持 SP-API 多字段）"""
+    if req.model is not None and req.provider != "deepseek":
+        raise HTTPException(422, detail={"code": "INVALID_MODEL_PROVIDER", "message": "模型名仅适用于 DeepSeek"})
     keys = _load_keys()
     if req.provider not in keys:
         keys[req.provider] = {"key": "", "label": req.provider, "models": []}
@@ -369,6 +389,15 @@ async def update_key(req: KeyUpdateRequest):
         if req.seller_id is not None:
             keys[req.provider]["seller_id"] = req.seller_id
         configured = bool(all(keys[req.provider].get(field) for field in supplied) and not keys[req.provider].get("disabled"))
+    elif req.provider == "deepseek":
+        record = keys["deepseek"]
+        if req.api_key.strip():
+            record["key"] = req.api_key.strip()
+        if req.model:
+            record["model"] = deepseek_model_override({"model": req.model})
+        elif req.model == "":
+            record.pop("model", None)
+        configured = bool(deepseek_config(record).api_key)
     else:
         # 其他服务商：单个 key
         keys[req.provider]["key"] = req.api_key
@@ -463,7 +492,7 @@ async def test_key(provider: str):
         except Exception as e:
             return APIResponse(data={"valid": False, "message": f"BigQuery 连接失败: {str(e)}"})
 
-    key = keys.get(provider, {}).get("key", "")
+    key = deepseek_config(keys["deepseek"]).api_key if provider == "deepseek" else keys.get(provider, {}).get("key", "")
     if not key:
         return APIResponse(data={"valid": False, "message": "未配置 API Key"})
 
@@ -472,7 +501,7 @@ async def test_key(provider: str):
     test_urls = {
         "openai": ("https://api.openai.com/v1/models", {"Authorization": f"Bearer {key}"}),
         "claude": ("https://api.anthropic.com/v1/messages", {"x-api-key": key, "anthropic-version": "2023-06-01"}),
-        "deepseek": ("https://api.deepseek.com/v1/models", {"Authorization": f"Bearer {key}"}),
+        "deepseek": (f"{DEEPSEEK_API_BASE}/models", {"Authorization": f"Bearer {key}"}),
     }
 
     if provider in test_urls:
@@ -480,8 +509,9 @@ async def test_key(provider: str):
             url, headers = test_urls[provider]
             async with httpx.AsyncClient(timeout=10) as client:
                 resp = await client.get(url, headers=headers)
-                valid = resp.status_code < 500
-                return APIResponse(data={"valid": valid, "status": resp.status_code, "message": "连接成功" if valid else f"返回 {resp.status_code}"})
+                valid = resp.is_success if provider == "deepseek" else resp.status_code < 500
+                message = "DeepSeek API Key 验证通过" if provider == "deepseek" else "连接成功"
+                return APIResponse(data={"valid": valid, "status": resp.status_code, "message": message if valid else f"返回 {resp.status_code}"})
         except Exception as e:
             return APIResponse(data={"valid": False, "message": str(e)})
 

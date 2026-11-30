@@ -41,6 +41,8 @@ class Settings(BaseSettings):
     # Claude API
     CLAUDE_API_KEY: Optional[str] = None
 
+    DEEPSEEK_API_KEY: Optional[str] = None
+
     # OpenAI Embedding
     OPENAI_API_KEY: Optional[str] = None
 

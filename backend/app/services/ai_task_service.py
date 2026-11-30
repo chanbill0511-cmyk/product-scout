@@ -15,16 +15,9 @@ logger = logging.getLogger(__name__)
 
 
 class AITaskService:
-    def __init__(self, model_name: str = "deepseek-chat"):
-        self.model_name = model_name
-        self._provider: Optional[AIProvider] = None
-
     def _get_provider(self) -> Optional[AIProvider]:
-        if self._provider is None:
-            self._provider = AIProvider(model_name=self.model_name)
-        if not self._provider._provider:
-            return None
-        return self._provider
+        provider = AIProvider()
+        return provider if provider.is_configured else None
 
     async def run_json_task(
         self,
@@ -70,6 +63,7 @@ class AITaskService:
                 source="ai",
                 confidence=confidence,
                 warnings=[] if confidence >= 0.5 else ["LOW_AI_CONFIDENCE"],
+                model=provider.model_name,
             )
         except Exception as exc:
             logger.warning("AI task failed: task_type=%s error=%s", task_type, exc)
@@ -89,11 +83,12 @@ class AITaskService:
         confidence: float,
         warnings: list[str],
         raw_text: str = "",
+        model: Optional[str] = None,
     ) -> dict:
         return {
             "task_type": task_type,
             "source": source,
-            "model": self.model_name if source == "ai" else None,
+            "model": model,
             "confidence": round(max(0.0, min(1.0, confidence)), 2),
             "generated_at": now_iso(),
             "warnings": warnings,

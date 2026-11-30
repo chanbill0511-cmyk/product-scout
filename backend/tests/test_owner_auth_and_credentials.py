@@ -53,6 +53,77 @@ async def register(http,email='owner@example.com'):
     return result.json()['data']
 
 
+async def test_deepseek_model_settings_drive_new_ai_requests(owner_http, monkeypatch):
+    from app.services.ai_enrichment import ai_enrichment
+    from app.services.ai_task_service import ai_task_service
+
+    http, _, tmp_path = owner_http
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    monkeypatch.setattr(credential_store.settings, "DEEPSEEK_API_KEY", None)
+    credential_store.write_credentials({
+        "claude": {"key": "SYNTHETIC_LEGACY_CLAUDE"},
+        "openai": {"key": "SYNTHETIC_LEGACY_OPENAI"},
+        "ollama": {"key": ""},
+        "deepseek": {"models": ["deepseek-chat", "deepseek-reasoner"]},
+    })
+    headers = {"Authorization": "Bearer " + (await register(http))["access_token"]}
+    settings_url = "/api/v1/settings"
+    advisor_url = "/api/v1/advisor"
+    flash, pro = "deepseek-flash", "deepseek-v4-pro"
+    synthetic_key = "SYNTHETIC_DEEPSEEK_KEY"
+
+    async def update(**values):
+        return await http.post(f"{settings_url}/update", headers=headers, json={"provider": "deepseek", **values})
+
+    initial = (await http.get(settings_url, headers=headers)).json()["data"]
+    assert not {"claude", "openai", "ollama"} & initial.keys()
+    assert initial["deepseek"]["models"] == [flash, pro]
+    assert initial["deepseek"]["effective_model"] == flash
+    assert not initial["deepseek"]["configured"]
+    assert (await update(model="invalid model")).status_code == 422
+    assert (await update(api_key=synthetic_key, model=f"  {pro}  ")).status_code == 200
+
+    requests = []
+    async_client = httpx.AsyncClient
+
+    def deepseek_response(request):
+        assert request.url.host == "api.deepseek.com"
+        assert request.headers["Authorization"] == f"Bearer {synthetic_key}"
+        if request.url.path == "/v1/models":
+            return httpx.Response(401)
+        assert request.url.path == "/v1/chat/completions"
+        payload = json.loads(request.content)
+        requests.append(payload["model"])
+        if payload.get("stream"):
+            return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"DeepSeek replies"}}]}\n\ndata: [DONE]\n\n')
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"data_confidence":"high"}'}}]})
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: async_client(transport=httpx.MockTransport(deepseek_response), **kwargs))
+    assert (await http.post(f"{settings_url}/test/deepseek", headers=headers)).json()["data"]["valid"] is False
+    stream = await http.post(f"{advisor_url}/chat/stream", headers=headers, json={"message": "Synthetic prompt"})
+    assert "DeepSeek replies" in stream.text
+    assert requests == [pro]
+
+    custom = "deepseek-custom"
+    assert (await update(model=custom)).status_code == 200
+    assert (await http.get(f"{advisor_url}/models", headers=headers)).json()["data"]["current_model"] == custom
+    assert ai_enrichment._get_provider().model_name == custom
+    result = await ai_task_service.run_json_task("fixture", "Synthetic instructions", "Synthetic prompt", {})
+    assert result["source"] == "ai" and result["model"] == custom
+    assert requests[-1] == custom
+
+    assert (await http.post(f"{advisor_url}/models/switch", headers=headers, json={"model": "gpt-4.1"})).status_code == 422
+    assert (await http.post(f"{advisor_url}/models/switch", headers=headers, json={"model": pro})).status_code == 200
+    assert (await http.get(settings_url, headers=headers)).json()["data"]["deepseek"]["model"] == pro
+    assert (await update(model="")).status_code == 200
+    saved = (await http.get(settings_url, headers=headers)).json()["data"]["deepseek"]
+    assert saved["model"] == "" and saved["effective_model"] == flash
+    assert saved["configured"] and synthetic_key not in json.dumps(saved)
+    stored = json.loads((tmp_path / "private/api_keys.json").read_text())
+    assert stored["deepseek"]["key"] == synthetic_key
+    assert stored["openai"]["key"] == "SYNTHETIC_LEGACY_OPENAI"
+
+
 async def test_first_owner_authenticates_all_business_and_initial_registration_closes(owner_http):
     http,_,tmp_path=owner_http
     assert (await http.get('/health')).status_code==200

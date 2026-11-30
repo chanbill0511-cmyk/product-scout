@@ -1,143 +1,76 @@
-"""多模型 AI 统一接口
-
-自用版保留 7 个常用预设：
-- Claude (Anthropic) — Claude Sonnet 4、Claude Haiku 3.5
-- OpenAI — GPT-4.1、GPT-4.1 Mini
-- DeepSeek — Chat、Reasoner
-- 本地模型 — Ollama Qwen 2.5 7B
-"""
-import os
+"""通用 AI 调用使用 DeepSeek。"""
 import json
-from pathlib import Path
-from abc import ABC, abstractmethod
-from typing import AsyncGenerator, Optional
-from dataclasses import dataclass, field
+import os
+import re
+from dataclasses import dataclass
+from typing import Annotated, AsyncGenerator, Optional
+
+from pydantic import StringConstraints
+
+from app.config import settings
+from app.services.credential_store import read_credentials
+
+
+DEEPSEEK_DEFAULT_MODEL = "deepseek-flash"
+DEEPSEEK_PRO_MODEL = "deepseek-v4-pro"
+DEEPSEEK_API_BASE = "https://api.deepseek.com/v1"
+DEEPSEEK_MODEL_GROUPS = {
+    "fast": [DEEPSEEK_DEFAULT_MODEL],
+    "premium": [DEEPSEEK_PRO_MODEL],
+}
+DEEPSEEK_MODEL_DESCRIPTIONS = {
+    DEEPSEEK_DEFAULT_MODEL: "快速响应",
+    DEEPSEEK_PRO_MODEL: "高性能",
+}
+DEEPSEEK_MODEL_PATTERN = r"^(?:[A-Za-z0-9][A-Za-z0-9._:-]{0,127})?$"
+DeepSeekModelName = Annotated[str, StringConstraints(strip_whitespace=True, pattern=DEEPSEEK_MODEL_PATTERN)]
 
 
 @dataclass
 class ModelConfig:
-    provider: str           # anthropic / openai / deepseek / ollama / custom
     model: str
     api_key: str = ""
-    api_base: str = ""      # 自定义 API 地址
+    api_base: str = DEEPSEEK_API_BASE
     temperature: float = 0.7
     max_tokens: int = 4096
 
 
+@dataclass(frozen=True)
+class LocalOllamaConfig:
+    model: str = "qwen2.5:7b"
+    api_base: str = "http://localhost:11434/v1"
+
+
+LOCAL_OLLAMA = LocalOllamaConfig()
+
+
 def _load_api_key_from_settings(provider_name: str) -> str:
-    """从 api_keys.json 读取已保存的 API Key"""
-    from app.services.credential_store import read_credentials
+    """从私有配置文件读取 API Key。"""
     return read_credentials().get(provider_name, {}).get("key", "") or ""
 
 
-# 自用版只保留常用的高质量、轻量、推理和本地选项，降低配置维护成本。
-MODEL_PRESETS = {
-    "claude-sonnet-4": ModelConfig(
-        provider="anthropic", model="claude-sonnet-4-20250514",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "claude-haiku-3.5": ModelConfig(
-        provider="anthropic", model="claude-3-5-haiku-20241022",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "gpt-4.1": ModelConfig(
-        provider="openai", model="gpt-4.1",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "gpt-4.1-mini": ModelConfig(
-        provider="openai", model="gpt-4.1-mini",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "deepseek-chat": ModelConfig(
-        provider="deepseek", model="deepseek-chat",
-        api_base="https://api.deepseek.com/v1",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "deepseek-reasoner": ModelConfig(
-        provider="deepseek", model="deepseek-reasoner",
-        api_base="https://api.deepseek.com/v1",
-        temperature=0.7, max_tokens=4096,
-    ),
-
-    "ollama-qwen": ModelConfig(
-        provider="ollama", model="qwen2.5:7b",
-        api_base="http://localhost:11434/v1",
-        temperature=0.7, max_tokens=4096,
-    ),
-}
-
-# 模型分组
-MODEL_GROUPS = {
-    "premium": ["claude-sonnet-4", "gpt-4.1", "deepseek-reasoner"],
-    "fast": ["claude-haiku-3.5", "gpt-4.1-mini", "deepseek-chat"],
-    "local": ["ollama-qwen"],
-}
-
-# 模型描述
-MODEL_DESCRIPTIONS = {
-    "claude-sonnet-4": "Anthropic Claude Sonnet 4 — 最佳中文理解，性价比高",
-    "claude-haiku-3.5": "Anthropic Claude Haiku 3.5 — 极速响应，轻量任务",
-    "gpt-4.1": "OpenAI GPT-4.1 — 最新旗舰，指令遵循最佳",
-    "gpt-4.1-mini": "OpenAI GPT-4.1 Mini — 最新轻量，性价比之选",
-    "deepseek-chat": "DeepSeek V3 — 国产标杆，超长上下文",
-    "deepseek-reasoner": "DeepSeek R1 — 深度推理，思维链",
-    "ollama-qwen": "本地 Qwen 2.5 7B — 免费本地运行",
-}
+def deepseek_model_override(record: dict) -> str:
+    value = record.get("model")
+    if not isinstance(value, str) or not re.fullmatch(DEEPSEEK_MODEL_PATTERN, value.strip()):
+        return ""
+    name = value.strip()
+    return {
+        "deepseek-chat": DEEPSEEK_DEFAULT_MODEL,
+        "deepseek-v4-flash": DEEPSEEK_DEFAULT_MODEL,
+        "deepseek-reasoner": DEEPSEEK_PRO_MODEL,
+    }.get(name, name)
 
 
-class BaseProvider(ABC):
-    """AI Provider 基类"""
+def deepseek_config(record: Optional[dict] = None) -> ModelConfig:
+    if record is None:
+        record = read_credentials().get("deepseek", {})
+    key = (record.get("key") or "").strip() or os.getenv("DEEPSEEK_API_KEY") or settings.DEEPSEEK_API_KEY or ""
+    return ModelConfig(model=deepseek_model_override(record) or DEEPSEEK_DEFAULT_MODEL, api_key=key)
 
+
+class DeepSeekProvider:
     def __init__(self, config: ModelConfig):
         self.config = config
-
-    @abstractmethod
-    async def chat(self, messages: list, system_prompt: str = "") -> str:
-        ...
-
-    @abstractmethod
-    async def stream_chat(self, messages: list, system_prompt: str = "") -> AsyncGenerator[str, None]:
-        ...
-
-
-class AnthropicProvider(BaseProvider):
-    """Claude API"""
-
-    def __init__(self, config: ModelConfig):
-        super().__init__(config)
-        import anthropic
-        self.client = anthropic.AsyncAnthropic(api_key=config.api_key)
-
-    async def chat(self, messages: list, system_prompt: str = "") -> str:
-        formatted = []
-        for m in messages:
-            formatted.append({"role": m["role"], "content": m["content"]})
-
-        response = await self.client.messages.create(
-            model=self.config.model,
-            max_tokens=self.config.max_tokens,
-            system=system_prompt,
-            messages=formatted,
-        )
-        return response.content[0].text
-
-    async def stream_chat(self, messages: list, system_prompt: str = "") -> AsyncGenerator[str, None]:
-        formatted = []
-        for m in messages:
-            formatted.append({"role": m["role"], "content": m["content"]})
-
-        async with self.client.messages.stream(
-            model=self.config.model,
-            max_tokens=self.config.max_tokens,
-            system=system_prompt,
-            messages=formatted,
-        ) as stream:
-            async for text in stream.text_stream:
-                yield text
-
-
-class OpenAICompatibleProvider(BaseProvider):
-    """OpenAI / DeepSeek / Ollama 兼容接口"""
 
     async def chat(self, messages: list, system_prompt: str = "") -> str:
         import httpx
@@ -148,11 +81,8 @@ class OpenAICompatibleProvider(BaseProvider):
         for m in messages:
             formatted.append({"role": m["role"], "content": m["content"]})
 
-        base_url = self.config.api_base or "https://api.openai.com/v1"
+        base_url = self.config.api_base
         api_key = self.config.api_key or ""
-
-        if not api_key:
-            return "未配置 API Key，请在设置页中配置对应的 API Key。"
 
         async with httpx.AsyncClient(timeout=60) as client:
             response = await client.post(
@@ -163,12 +93,13 @@ class OpenAICompatibleProvider(BaseProvider):
                     "messages": formatted,
                     "temperature": self.config.temperature,
                     "max_tokens": self.config.max_tokens,
+                    "thinking": {"type": "disabled"},
                 },
             )
             if response.status_code != 200:
                 return f"API 请求失败 (HTTP {response.status_code})：{response.text[:300]}"
             data = response.json()
-            return data["choices"][0]["message"]["content"]
+            return data["choices"][0]["message"]["content"] or ""
 
     async def stream_chat(self, messages: list, system_prompt: str = "") -> AsyncGenerator[str, None]:
         import httpx
@@ -179,12 +110,8 @@ class OpenAICompatibleProvider(BaseProvider):
         for m in messages:
             formatted.append({"role": m["role"], "content": m["content"]})
 
-        base_url = self.config.api_base or "https://api.openai.com/v1"
+        base_url = self.config.api_base
         api_key = self.config.api_key or ""
-
-        if not api_key:
-            yield "未配置 API Key，请在设置页中配置 DeepSeek / OpenAI 的 API Key。"
-            return
 
         async with httpx.AsyncClient(timeout=120) as client:
             async with client.stream(
@@ -196,6 +123,7 @@ class OpenAICompatibleProvider(BaseProvider):
                     "messages": formatted,
                     "temperature": self.config.temperature,
                     "max_tokens": self.config.max_tokens,
+                    "thinking": {"type": "disabled"},
                     "stream": True,
                 },
             ) as response:
@@ -215,7 +143,7 @@ class OpenAICompatibleProvider(BaseProvider):
                             content = delta.get("content", "")
                             if content:
                                 yield content
-                        except (json.JSONDecodeError, KeyError):
+                        except (json.JSONDecodeError, KeyError, IndexError):
                             continue
 
 
@@ -238,57 +166,19 @@ class AIProvider:
 - 使用中文回复，保持专业但易懂
 - 使用 Markdown 格式输出"""
 
-    def __init__(self, model_name: str = "claude-sonnet-4", api_key: str = ""):
-        self.model_name = model_name
-        self.api_key = api_key
-        self._provider: Optional[BaseProvider] = None
-        self._init_provider()
+    def __init__(self):
+        config = deepseek_config()
+        self.model_name = config.model
+        self._provider = DeepSeekProvider(config) if config.api_key else None
 
-    def _init_provider(self):
-        preset = MODEL_PRESETS.get(self.model_name)
-        if not preset:
-            preset = ModelConfig(provider="openai", model=self.model_name)
-
-        # 确定 API Key 来源：显式传入 > 环境变量 > api_keys.json 保存的 Key
-        if self.api_key:
-            api_key = self.api_key
-        elif preset.provider == "anthropic":
-            api_key = os.getenv("CLAUDE_API_KEY") or _load_api_key_from_settings("claude")
-        elif preset.provider == "deepseek":
-            api_key = os.getenv("DEEPSEEK_API_KEY") or _load_api_key_from_settings("deepseek")
-        elif preset.provider == "openai":
-            api_key = os.getenv("OPENAI_API_KEY") or _load_api_key_from_settings("openai")
-        elif preset.provider == "ollama":
-            api_key = "ollama"  # Ollama 不需要 API Key
-        else:
-            api_key = ""
-
-        config = ModelConfig(
-            provider=preset.provider,
-            model=preset.model,
-            api_key=api_key,
-            api_base=preset.api_base,
-            temperature=preset.temperature,
-            max_tokens=preset.max_tokens,
-        )
-
-        if config.provider == "anthropic":
-            if config.api_key:
-                self._provider = AnthropicProvider(config)
-        elif config.provider in ("openai", "deepseek", "ollama"):
-            self._provider = OpenAICompatibleProvider(config)
-
-    def switch_model(self, model_name: str, api_key: str = ""):
-        """切换模型"""
-        self.model_name = model_name
-        if api_key:
-            self.api_key = api_key
-        self._init_provider()
+    @property
+    def is_configured(self) -> bool:
+        return self._provider is not None
 
     async def chat(self, messages: list, system_prompt: str = "") -> str:
         """单次对话"""
         if not self._provider:
-            return self._mock_response(messages)
+            return "未配置 DeepSeek API Key。请在「连接与数据源」中保存 API Key 后重试。"
         try:
             return await self._provider.chat(messages, system_prompt or self.SYSTEM_PROMPT)
         except Exception as e:
@@ -297,7 +187,7 @@ class AIProvider:
     async def stream_chat(self, messages: list, system_prompt: str = "") -> AsyncGenerator[str, None]:
         """流式对话"""
         if not self._provider:
-            yield self._mock_response(messages)
+            yield "未配置 DeepSeek API Key。请在「连接与数据源」中保存 API Key 后重试。"
             return
         try:
             async for chunk in self._provider.stream_chat(messages, system_prompt or self.SYSTEM_PROMPT):
@@ -307,40 +197,23 @@ class AIProvider:
 
     @staticmethod
     def get_available_models() -> dict:
-        """获取可用模型列表"""
+        """获取预设模型和已保存的自定义模型。"""
+        groups = dict(DEEPSEEK_MODEL_GROUPS)
+        descriptions = dict(DEEPSEEK_MODEL_DESCRIPTIONS)
+        current = deepseek_config().model
+        if current not in descriptions:
+            groups["custom"] = [current]
+            descriptions[current] = "设置中保存的模型"
         return {
-            "groups": MODEL_GROUPS,
+            "current_model": current,
+            "groups": groups,
             "models": {
                 name: {
-                    "provider": cfg.provider,
-                    "model": cfg.model,
-                    "description": MODEL_DESCRIPTIONS.get(name, ""),
-                    "requires_api_key": cfg.provider != "ollama",
+                    "provider": "deepseek",
+                    "model": name,
+                    "description": description,
+                    "requires_api_key": True,
                 }
-                for name, cfg in MODEL_PRESETS.items()
+                for name, description in descriptions.items()
             },
         }
-
-    def _mock_response(self, messages: list) -> str:
-        """离线模式响应"""
-        last_msg = messages[-1]["content"] if messages else ""
-        return f"""## 离线模式
-
-> 当前为离线分析模式，未配置 AI API Key。
-
-### 如何在设置中配置 API Key
-
-1. **Claude API**：注册 Anthropic 获取 `CLAUDE_API_KEY`，填入设置页
-2. **OpenAI API**：注册 OpenAI 获取 `OPENAI_API_KEY`，填入设置页
-3. **DeepSeek API**：注册 DeepSeek 获取 API Key，填入设置页
-4. **本地 Ollama**：安装 Ollama 后运行 `ollama pull qwen2.5:7b`，无需 API Key
-
-### 你的问题
-
-> {last_msg[:200]}{"..." if len(last_msg) > 200 else ""}
-
-建议配置 API Key 后重新提问，获得实时 AI 分析。"""
-
-
-# 全局实例
-ai = AIProvider()

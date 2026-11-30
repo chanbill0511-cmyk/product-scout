@@ -1,4 +1,4 @@
-"""AI 数据增强服务 — 用 DeepSeek 等 AI 模型生成实时市场洞察
+"""AI 数据增强服务 — 用 DeepSeek 生成实时市场洞察
 
 当 SP-API 和 Google Trends 不可用时，使用 AI 模型的知识库提供:
 1. 产品市场分析 — 市场规模、竞争格局、定价策略
@@ -11,7 +11,7 @@
 import json
 import logging
 from typing import Optional, Dict, Any, List
-from app.integrations.ai_provider import AIProvider, OpenAICompatibleProvider, ModelConfig
+from app.integrations.ai_provider import AIProvider
 
 logger = logging.getLogger(__name__)
 
@@ -39,33 +39,15 @@ class AIEnrichmentService:
 4. 用 JSON 格式返回，不要有任何额外文字
 5. 只返回 JSON，不要用 markdown 代码块包裹"""
 
-    def __init__(self):
-        self._provider: Optional[AIProvider] = None
-        self._model_name = "deepseek-chat"
-
     def _get_provider(self) -> Optional[AIProvider]:
-        """获取 AI Provider，自动检测已配置的 API Key"""
-        if self._provider is not None:
-            return self._provider
-
-        # 尝试加载 DeepSeek API Key
-        from app.integrations.ai_provider import _load_api_key_from_settings
-        api_key = _load_api_key_from_settings("deepseek")
-        if not api_key:
-            import os
-            api_key = os.getenv("DEEPSEEK_API_KEY", "")
-
-        if api_key:
-            self._provider = AIProvider(model_name=self._model_name, api_key=api_key)
-            logger.info("AI 数据增强服务已初始化 (DeepSeek)")
-        else:
-            logger.warning("AI 数据增强服务未配置 API Key，将跳过 AI 数据源")
-        return self._provider
+        """读取当前 DeepSeek 配置。"""
+        provider = AIProvider()
+        return provider if provider.is_configured else None
 
     async def analyze_product_market(self, keyword: str, category: str = "") -> dict:
         """分析产品市场 — 返回市场规模、竞争、定价等数据"""
         provider = self._get_provider()
-        if not provider or not provider._provider:
+        if not provider:
             return {}
 
         category_hint = f"，产品类别: {category}" if category else ""
@@ -103,7 +85,7 @@ class AIEnrichmentService:
     async def research_keyword(self, keyword: str) -> dict:
         """关键词研究 — 返回搜索量、CPC、竞争度等数据"""
         provider = self._get_provider()
-        if not provider or not provider._provider:
+        if not provider:
             return {}
 
         prompt = f"""分析亚马逊美国站关键词 "{keyword}" 的数据，返回以下 JSON：
@@ -154,7 +136,7 @@ class AIEnrichmentService:
     async def analyze_trends(self, keyword: str, days: int = 30) -> dict:
         """趋势分析 — 返回品类趋势、季节性、增长预测"""
         provider = self._get_provider()
-        if not provider or not provider._provider:
+        if not provider:
             return {}
 
         prompt = f"""分析亚马逊美国站关键词 "{keyword}" 在最近{days}天的趋势数据，返回以下 JSON：
@@ -189,7 +171,7 @@ class AIEnrichmentService:
     async def compare_products(self, asins: list, products: list = None) -> dict:
         """产品对比分析"""
         provider = self._get_provider()
-        if not provider or not provider._provider:
+        if not provider:
             return {}
 
         product_desc = ""

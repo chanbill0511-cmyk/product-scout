@@ -1,17 +1,14 @@
-"""AI 顾问服务 — 多模型支持"""
-from typing import AsyncGenerator, Optional
-from app.integrations.ai_provider import AIProvider, MODEL_PRESETS, MODEL_GROUPS
+"""DeepSeek 选品顾问服务。"""
+from typing import AsyncGenerator
+from app.integrations.ai_provider import AIProvider
 
 
 class AdvisorService:
-    """AI 选品顾问 — 支持多模型切换"""
+    """AI 选品顾问。"""
 
-    def __init__(self):
-        self.provider = AIProvider()
-
-    def switch_model(self, model_name: str, api_key: str = ""):
-        """切换 AI 模型"""
-        self.provider.switch_model(model_name, api_key)
+    @property
+    def provider(self) -> AIProvider:
+        return AIProvider()
 
     @staticmethod
     def get_available_models() -> dict:

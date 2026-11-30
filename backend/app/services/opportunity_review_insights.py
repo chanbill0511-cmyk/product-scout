@@ -7,7 +7,7 @@ import re
 
 import httpx
 
-from app.integrations.ai_provider import MODEL_PRESETS
+from app.integrations.ai_provider import LOCAL_OLLAMA
 from app.services.amazon_research_jobs import ResearchJobError
 from app.services.integration_runtime_service import external_calls_disabled
 from app.services.opportunity_decision import US_MARKETPLACE_ID, _timestamp
@@ -175,7 +175,7 @@ async def summarize_feedback(review):
         return {"status": "no_observations", "suggestions": []}
     if external_calls_disabled():
         return {"status": "unavailable", "suggestions": []}
-    preset = MODEL_PRESETS["ollama-qwen"]
+    preset = LOCAL_OLLAMA
     data = [{"index": i, "topic": topic["topic"][:300], "sentiment": topic["sentiment"]} for i, topic in enumerate(eligible)]
     instructions = (
         "只根据提供的 Amazon ASIN 评论主题，提炼至多 4 条简短的中文选品验证建议。"

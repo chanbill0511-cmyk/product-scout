@@ -1,8 +1,10 @@
-"""AI 顾问接口 — 多模型支持"""
+"""DeepSeek 选品顾问接口。"""
 import json
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from app.api.v1.settings import KeyUpdateRequest, update_key
+from app.integrations.ai_provider import DeepSeekModelName, deepseek_config, deepseek_model_override
 from app.schemas.advisor import ChatRequest, AnalyzeRequest
 from app.services.advisor_service import AdvisorService
 from app.schemas.common import APIResponse
@@ -12,8 +14,8 @@ advisor = AdvisorService()
 
 
 class ModelSwitchRequest(BaseModel):
-    model: str = Field(..., description="模型名称，如 claude-sonnet-4, gpt-4o, deepseek-chat")
-    api_key: str = Field(default="", description="API Key，不填则使用环境变量")
+    model: DeepSeekModelName = Field(..., description="DeepSeek 模型名称")
+    api_key: str = Field(default="", description="DeepSeek API Key，不填则沿用已有配置")
 
 
 @router.get("/models")
@@ -25,14 +27,17 @@ async def list_models():
 @router.post("/models/switch")
 async def switch_model(req: ModelSwitchRequest):
     """切换 AI 模型"""
-    advisor.switch_model(req.model, req.api_key)
-    return APIResponse(data={"current_model": advisor.provider.model_name}, message=f"已切换到 {req.model}")
+    model = deepseek_model_override({"model": req.model})
+    if model not in advisor.get_available_models()["models"]:
+        raise HTTPException(422, detail={"code": "UNAVAILABLE_DEEPSEEK_MODEL", "message": "请选择预设模型或在设置中填写自定义模型名"})
+    await update_key(KeyUpdateRequest(provider="deepseek", model=model, api_key=req.api_key))
+    return APIResponse(data={"current_model": model}, message=f"已切换到 {model}")
 
 
 @router.get("/models/current")
 async def current_model():
     """获取当前模型"""
-    return APIResponse(data={"model": advisor.provider.model_name})
+    return APIResponse(data={"model": deepseek_config().model})
 
 
 @router.post("/chat")

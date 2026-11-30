@@ -12,6 +12,10 @@ interface ProviderInfo {
   models: string[];
   configured: boolean;
   masked: string | null;
+  model?: string;
+  default_model?: string;
+  effective_model?: string;
+  key_saved?: boolean;
   // SP-API 多字段
   fields?: { name: string; label: string; placeholder: string; type: string }[];
   client_id_masked?: string;
@@ -54,6 +58,7 @@ interface TestResult {
 }
 
 const safeCode = (value:unknown) => typeof value === "string" && /^[A-Z][A-Z0-9_]{1,79}$/.test(value) ? value : null;
+const deepseekModelPattern = /^(?:[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127})?$/;
 
 import SelectionRecycleBin from "@/components/product/SelectionTrash";
 
@@ -62,6 +67,7 @@ export default function SettingsPage() {
   const [loading, setLoading] = useState(true);
   const [editingProvider, setEditingProvider] = useState<string | null>(null);
   const [apiKeyInput, setApiKeyInput] = useState("");
+  const [deepseekModel, setDeepseekModel] = useState("");
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState<string | null>(null);
@@ -116,6 +122,9 @@ export default function SettingsPage() {
         body.client_id = spFields.client_id;
         body.client_secret = spFields.client_secret;
         body.refresh_token = spFields.refresh_token;
+      } else if (editingProvider === "deepseek") {
+        body.model = deepseekModel.trim();
+        if (apiKeyInput.trim()) body.api_key = apiKeyInput.trim();
       } else {
         body.api_key = apiKeyInput;
       }
@@ -211,11 +220,15 @@ export default function SettingsPage() {
       const values=Object.values(spFields);
       return (providers.amazon_sp?.credential_source || providers.amazon_sp?.source) === "file" ? values.some(Boolean) : values.every(Boolean);
     }
+    if (editingProvider === "deepseek") {
+      const model = deepseekModel.trim();
+      return deepseekModelPattern.test(model) && (!!apiKeyInput.trim() || model !== (providers.deepseek?.model ?? ""));
+    }
     return !!apiKeyInput;
   };
 
   const providerGroups = {
-    "AI 模型": ["claude", "openai", "deepseek", "ollama"],
+    "AI 模型": ["deepseek"],
     "供应链数据": ["1688", "alibaba"],
     "市场数据": ["amazon_sp", "keepa", "jungle_scout", "google_trends"],
     "专利数据": ["patentsview", "google_patents", "euipo", "wipo"],
@@ -257,6 +270,7 @@ export default function SettingsPage() {
               const isEditing = editingProvider === provider;
               const testResult = testResults[provider];
               const isSpApi = provider === "amazon_sp";
+              const isDeepSeek = provider === "deepseek";
               const spOutcome = testResult?.outcome || (testResult?.valid ? "success" : "request_failed");
 
               return (
@@ -283,12 +297,17 @@ export default function SettingsPage() {
                       {!isSpApi && info.configured && !isEditing && info.masked && (
                         <p className="text-xs text-slate-400 font-mono">{info.masked}</p>
                       )}
-                      {info.models.length > 0 && (
+                      {info.models.length > 0 && (!isDeepSeek || !isEditing) && (
                         <div className="flex flex-wrap gap-1 mt-1">
                           {info.models.map(m => (
                             <span key={m} className="text-xs px-1.5 py-0.5 bg-slate-100 text-slate-500 rounded">{m}</span>
                           ))}
                         </div>
+                      )}
+                      {isDeepSeek && !isEditing && info.effective_model && (
+                        <p className="mt-2 text-xs text-slate-600">
+                          当前模型 <span className="break-all font-mono text-slate-800">{info.effective_model}</span>
+                        </p>
                       )}
                       {isSpApi && (
                         <div className="mt-3 space-y-3">
@@ -325,6 +344,7 @@ export default function SettingsPage() {
                         </button>
                       )}
                       <button
+                        disabled={saving}
                         onClick={() => {
                           if (isEditing) {
                             setEditingProvider(null);
@@ -335,6 +355,7 @@ export default function SettingsPage() {
                             setApiKeyInput("");
                             setShowKey(false);
                             setShowSpFields({});
+                            if (isDeepSeek) setDeepseekModel(info.model ?? "");
                           }
                         }}
                         className="px-3 py-1 text-xs rounded bg-primary text-white hover:bg-primary-700"
@@ -346,7 +367,45 @@ export default function SettingsPage() {
 
                   {/* 编辑区域 */}
                   {isEditing && (
-                    <div className="mt-3 pt-3 border-t border-slate-100">
+                    <div className="mt-3 space-y-3 border-t border-slate-100 pt-3">
+                      {isDeepSeek && (
+                        <div>
+                          <label htmlFor="deepseek-model" className="mb-1 block text-xs font-medium text-slate-600">
+                            模型名（选填）
+                          </label>
+                          <input
+                            id="deepseek-model"
+                            className="field"
+                            value={deepseekModel}
+                            onChange={event => setDeepseekModel(event.target.value)}
+                            placeholder={info.default_model}
+                            maxLength={128}
+                            autoComplete="off"
+                            spellCheck={false}
+                            aria-describedby="deepseek-model-help"
+                            aria-invalid={!deepseekModelPattern.test(deepseekModel.trim())}
+                          />
+                          <div className="mt-2 flex flex-wrap gap-1.5">
+                            {info.models.map(model => (
+                              <button
+                                key={model}
+                                type="button"
+                                disabled={saving}
+                                aria-pressed={deepseekModel.trim() === model}
+                                onClick={() => setDeepseekModel(model)}
+                                className="rounded-md border border-slate-200 px-2 py-1 font-mono text-xs text-slate-600 hover:border-primary/40 hover:text-primary aria-pressed:border-primary/40 aria-pressed:bg-primary-50 aria-pressed:text-primary"
+                              >
+                                {model}
+                              </button>
+                            ))}
+                          </div>
+                          <p id="deepseek-model-help" className="mt-1.5 text-xs text-slate-500">
+                            {deepseekModelPattern.test(deepseekModel.trim())
+                              ? <>可选择预设或输入 DeepSeek 模型名。留空使用 <span className="font-mono">{info.default_model}</span>。</>
+                              : "请使用英文字母或数字开头，可包含点、下划线、连字符和冒号。"}
+                          </p>
+                        </div>
+                      )}
                       {isSpApi ? (
                         /* SP-API 多字段编辑 */
                         <div className="space-y-3">
@@ -402,12 +461,14 @@ export default function SettingsPage() {
                               type={showKey ? "text" : "password"}
                               value={apiKeyInput}
                               onChange={e => setApiKeyInput(e.target.value)}
-                              placeholder={`输入 ${info.label} API Key...`}
+                              placeholder={isDeepSeek && info.configured ? "留空沿用现有 API Key" : `输入 ${info.label} API Key...`}
+                              aria-label={`${info.label} API Key`}
                               className="w-full pl-3 pr-10 py-2 rounded-lg border border-slate-200 text-sm focus:outline-none focus:ring-2 focus:ring-primary/20"
-                              autoFocus
+                              autoFocus={!isDeepSeek || !info.configured}
                             />
                             <button
                               onClick={() => setShowKey(!showKey)}
+                              aria-label={showKey ? "隐藏 API Key" : "显示 API Key"}
                               className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
                             >
                               {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
@@ -421,9 +482,11 @@ export default function SettingsPage() {
                             {saving ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle size={14} />}
                             保存
                           </button>
-                          {info.configured && (
+                          {(isDeepSeek ? info.key_saved : info.configured) && (
                             <button
                               onClick={() => { handleDelete(provider); setEditingProvider(null); }}
+                              disabled={saving}
+                              aria-label={`清除 ${info.label} API Key`}
                               className="px-2 py-2 text-danger hover:bg-danger-50 rounded-lg"
                             >
                               <Trash2 size={16} />

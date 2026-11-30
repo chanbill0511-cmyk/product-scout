@@ -12,7 +12,7 @@ import httpx
 
 from app.config import settings
 from app.core.selection_db import RevisionConflict, SelectionDatabaseError
-from app.integrations.ai_provider import MODEL_PRESETS, _load_api_key_from_settings
+from app.integrations.ai_provider import LOCAL_OLLAMA, _load_api_key_from_settings
 from app.schemas.candidate_insight import CandidateSummaryRequest, ModelSummary
 from app.services.candidate_project_service import (
     CANDIDATE_NAMESPACE, CandidateProjectStore, _canonical_hash, _project_from_document, project_evidence_scope,
@@ -74,7 +74,7 @@ def _model_payload(model_name: str, digest: dict) -> tuple[bytes, set[str]]:
 
     def encode() -> bytes:
         body = {
-            "model": model_name if cloud else MODEL_PRESETS[DEFAULT_SUMMARY_MODEL].model,
+            "model": model_name if cloud else LOCAL_OLLAMA.model,
             "messages": [
                 {"role": "developer" if cloud else "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": _json_bytes(data).decode("utf-8")},
@@ -155,7 +155,7 @@ async def _generate_hypotheses(project_id: str, model_name: str, digest: dict) -
     with candidate_runtime_scope(project_id):
         integration_runtime.check_enabled(CANDIDATE_SUMMARY_AI)
         cloud = model_name == CLOUD_SUMMARY_MODEL
-        base_url = "https://api.openai.com/v1" if cloud else MODEL_PRESETS[DEFAULT_SUMMARY_MODEL].api_base
+        base_url = "https://api.openai.com/v1" if cloud else LOCAL_OLLAMA.api_base
         api_key = None
         if cloud:
             api_key = os.getenv("OPENAI_API_KEY") or settings.OPENAI_API_KEY or _load_api_key_from_settings("openai")
