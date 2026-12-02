@@ -11,6 +11,7 @@ from app.config import settings
 from app.core.exceptions import ProductScoutException
 from app.core.database import init_db
 from app.core.scheduler import start_amazon_feedback_monitor, stop_monitor
+from app.services.cloud_review_reports import cloud_review_reports
 from app.services.amazon_refresh_jobs import amazon_refresh_jobs
 from app.services.amazon_research_jobs import amazon_research_jobs
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
@@ -28,12 +29,14 @@ async def lifespan(app: FastAPI):
     amazon_refresh_jobs.register_queue(opportunity_discovery_jobs)
     if not external_calls_disabled():
         await amazon_refresh_jobs.start()
+        await cloud_review_reports.start()
     # 本地调度循环仅处理已明确启用且在范围内的项目。
     if not external_calls_disabled():
         start_amazon_feedback_monitor(interval_hours=6)
     try:
         yield
     finally:
+        await cloud_review_reports.stop()
         await stop_monitor()
         await amazon_refresh_jobs.stop()
 

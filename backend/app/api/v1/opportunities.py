@@ -204,14 +204,14 @@ async def update_reference(opportunity_id: str, reference_id: str, payload: Refe
 
 
 @router.post("/{opportunity_id}/concepts")
-async def add_concept(opportunity_id: str, payload: ConceptCreate, if_match: IfMatch = None):
-    result = market_opportunity_store.add_concept(opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id)
+async def add_concept(opportunity_id: str, payload: ConceptCreate, if_match: IfMatch = None, owner: User = Depends(require_owner)):
+    result = market_opportunity_store.add_concept(opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id, owner_id=str(owner.id))
     return APIResponse(data=result, source="manual")
 
 
 @router.post("/{opportunity_id}/concepts/{concept_id}/versions")
-async def add_concept_version(opportunity_id: str, concept_id: str, payload: ConceptCreate, if_match: IfMatch = None):
-    result = market_opportunity_store.add_concept(opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id, concept_id=concept_id)
+async def add_concept_version(opportunity_id: str, concept_id: str, payload: ConceptCreate, if_match: IfMatch = None, owner: User = Depends(require_owner)):
+    result = market_opportunity_store.add_concept(opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id, concept_id=concept_id, owner_id=str(owner.id))
     return APIResponse(data=result, source="manual")
 
 

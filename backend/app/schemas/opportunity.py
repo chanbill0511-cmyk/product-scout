@@ -131,6 +131,11 @@ class OpportunityTopicSelection(OpportunityModel):
     topic_id: Optional[str] = Field(default=None, min_length=1, max_length=200)
 
 
+class CloudReviewSelection(OpportunityModel):
+    report_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    finding_id: str = Field(pattern=r"^F[1-9][0-9]?$")
+
+
 class ConceptCreate(RequestIdentity):
     name: str = Field(min_length=1, max_length=200)
     differentiation: str = Field(default="", max_length=3000)
@@ -139,6 +144,7 @@ class ConceptCreate(RequestIdentity):
     variant: OpportunityVariant
     sales_unit: OpportunitySalesUnit
     target_price_usd: Optional[float] = Field(default=None, ge=0, le=1e7)
+    cloud_review_selections: Optional[list[CloudReviewSelection]] = Field(default=None, max_length=30)
     topic_selections: Optional[list[OpportunityTopicSelection]] = Field(default=None, max_length=100)
 
 

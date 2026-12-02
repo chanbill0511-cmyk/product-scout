@@ -31,6 +31,28 @@ class OpportunityError(ValueError):
         self.details = details
 
 
+def _cloud_review_evidence(tx, owner, scope, selected, choices):
+    from app.services.cloud_review_reports import RESULTS
+
+    output = {}
+    eligible = {item["asin"] for item in selected}
+    for choice in choices:
+        row = tx.get(RESULTS, choice["report_id"])
+        report = row.payload if row else {}
+        subject = report.get("subject") or {}
+        if (not owner or report.get("owner") != owner or subject.get("asin") not in eligible
+                or any(subject.get(key) != scope[key] for key in ("opportunity_id", "marketplace", "scope_version"))):
+            raise OpportunityError("INVALID_CLOUD_REVIEW_EVIDENCE", "评论报告须来自此机会、当前范围及方案选中的参考商品", 409)
+        finding = next((item for item in report["findings"] if item["id"] == choice["finding_id"]), None)
+        if not finding:
+            raise OpportunityError("INVALID_CLOUD_REVIEW_FINDING", "报告中没有此洞察", 422)
+        output[(choice["report_id"], choice["finding_id"])] = {
+            **choice, "asin": subject["asin"], "title": finding["title"], "action": finding["action"],
+            "support": finding["support"], "counter": finding["counter"], "observed_at": report["created_at"],
+        }
+    return list(output.values())
+
+
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -504,9 +526,11 @@ class MarketOpportunityStore:
             return reference_id, changed
         return self._change(opportunity_id, expected_revision, "reference_update", payload, change)
 
-    def add_concept(self, opportunity_id, payload, *, expected_revision, request_id, concept_id=None):
+    def add_concept(self, opportunity_id, payload, *, expected_revision, request_id, concept_id=None, owner_id=None):
         from app.schemas.opportunity import ConceptCreate
         payload = ConceptCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
+        if payload.get("cloud_review_selections") is None:
+            payload.pop("cloud_review_selections", None)
         def change(value, data, _tx):
             scope = opportunity_research_scope(value)
             reference_ids = list(dict.fromkeys(data.get("reference_ids", [])))
@@ -531,9 +555,18 @@ class MarketOpportunityStore:
                 selections = [deepcopy(item["selection"]) for item in topic_evidence]
             else:
                 topic_evidence = _concept_topic_evidence(value, selections, scope, {item["asin"] for item in selected})
+            cloud_choices = data.get("cloud_review_selections")
+            if cloud_choices is None:
+                previous = concept["versions"][-1] if concept["versions"] else None
+                cloud_choices = (previous.get("cloud_review_selections") or []) if previous else []
+            cloud_evidence = _cloud_review_evidence(_tx, owner_id, scope, selected, cloud_choices)
             record = {**deepcopy(data), "reference_ids": reference_ids,
                       "reference_snapshots": [deepcopy({k:v for k,v in item.items() if k != "evidence_history"}) for item in selected],
                       "topic_selections": selections, "topic_evidence": topic_evidence, "scope": scope}
+            record.pop("cloud_review_selections", None)
+            if cloud_evidence:
+                record["cloud_review_selections"] = [dict(report_id=item["report_id"], finding_id=item["finding_id"]) for item in cloud_evidence]
+                record["cloud_review_evidence"] = cloud_evidence
             if comparable:
                 record["comparable_reference_ids"] = sorted(comparable)
             else:

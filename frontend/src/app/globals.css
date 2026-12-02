@@ -129,3 +129,17 @@ body {
   .review-takeaway { gap: 8px; }
   .review-cloud { margin-bottom: 4px; }
 }
+
+.cloud-review-report .review-research-section[hidden] { display: none; }
+.review-research-item { scroll-margin-top: 90px; }
+@media print {
+  @page { size: A4; margin: 15mm; }
+  .product-app:has(.cloud-review-print) .app-header { display: none; }
+  .product-app:has(.cloud-review-print) .app-main { padding: 0; }
+  .cloud-review-print .review-research-section[hidden] { display: block; }
+  .cloud-review-print .review-research-section { break-before: auto; }
+  .cloud-review-print .review-research-section h4 { break-after: avoid; }
+  .cloud-review-print .review-research-item, .cloud-review-print tr { break-inside: avoid; }
+  .cloud-review-print table { min-width: 0; }
+  .cloud-review-print { color: #17262a; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+}

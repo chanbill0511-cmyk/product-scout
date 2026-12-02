@@ -3,6 +3,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { ArrowRight, MessageSquare, Sparkles } from "lucide-react";
 import CloudReviewAnalysis from "@/components/candidate/CloudReviewAnalysis";
+import type { FindingSelection } from "@/components/candidate/CloudReviewReportView";
 import ReviewDimensions, { type ReviewDimension } from "@/components/candidate/ReviewDimensions";
 import ProductImage from "@/components/product/ProductImage";
 import { apiRequest } from "@/lib/api";
@@ -106,8 +107,9 @@ function ReportGroup({ title, rows, adopt, selected, compact = false }: { title:
   </section>;
 }
 
-function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, collect, intentKey, kickoff = 0, onAdopt, selectedTopics = [], productImage, inOpportunity = false }: Common & {
+function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, collect, intentKey, kickoff = 0, onAdopt, selectedTopics = [], productImage, inOpportunity = false, onCloudAdopt, selectedCloud }: Common & {
   productImage?: string | null; inOpportunity?: boolean;
+  onCloudAdopt?: (item: FindingSelection) => void; selectedCloud?: FindingSelection[];
   scope: Scope | null; pending: boolean; actionError?: string; actions?: React.ReactNode; collect: () => Promise<void>;
   intentKey: string; kickoff?: number; onAdopt?: Adopt; selectedTopics?: TopicSelection[];
 }) {
@@ -245,7 +247,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
               changeSection(target);
             }}>{sections[key]}</button>)}
         </div>}
-        <div className="review-cloud"><CloudReviewAnalysis /></div>
+        <div className="review-cloud"><CloudReviewAnalysis key={`${scope?.opportunity_id || ""}:${asin}`} asin={asin} opportunityId={scope?.opportunity_id} onAdopt={onCloudAdopt} selected={selectedCloud} /></div>
       </div>
       <div className="review-model-actions">
         {report && <span className="flex items-center gap-2 text-xs font-medium text-teal-800">
@@ -355,7 +357,8 @@ export function StandaloneOfficialReview(props: { asin: string; kickoff: number 
   return <DiscoveryReview {...props} />;
 }
 
-export function OpportunityOfficialReview({ asin, onClose, opportunityId, busy, write, onReload, onAdopt, selectedTopics, kickoff, productImage }: Common & {
+export function OpportunityOfficialReview({ asin, onClose, opportunityId, busy, write, onReload, onAdopt, selectedTopics, kickoff, productImage, onCloudAdopt, selectedCloud }: Common & {
+  onCloudAdopt?: (item: FindingSelection) => void; selectedCloud?: FindingSelection[];
   productImage?: string | null; opportunityId: string; busy: boolean; write: (path: string, data: object) => Promise<{ job?: ResearchJob } | null>;
   onReload: () => Promise<void>; onAdopt?: Adopt; selectedTopics?: TopicSelection[]; kickoff?: number;
 }) {
@@ -398,7 +401,7 @@ export function OpportunityOfficialReview({ asin, onClose, opportunityId, busy, 
     intentKey={`productscout.review-report.intent:${opportunityId}:${asin}`}
     kickoff={kickoff}
     pending={isActive || busy} actionError={error || (job?.error_code ? errors[job.error_code] || job.error_code : undefined)}
-    onAdopt={onAdopt} selectedTopics={selectedTopics}
+    onAdopt={onAdopt} selectedTopics={selectedTopics} onCloudAdopt={onCloudAdopt} selectedCloud={selectedCloud}
     collect={async () => {
       if (submitPending.current) return;
       submitPending.current = true;

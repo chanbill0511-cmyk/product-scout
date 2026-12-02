@@ -71,3 +71,4 @@ temp/
 # Private owner credentials and JWT signing material
 backend/data/private/
 backend/data/*.amazon-jobs.lock
+backend/data/*.cloud-review.lock

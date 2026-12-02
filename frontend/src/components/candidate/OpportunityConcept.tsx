@@ -1,5 +1,6 @@
 "use client";
 import Link from "next/link";
+import type { FindingSelection } from "./CloudReviewReportView";
 import { officialEntityLabel } from "@/lib/officialTopicGroups";
 
 const input = "field";
@@ -12,6 +13,7 @@ export default function OpportunityConcept(props: any) {
     targetPrice, setTargetPrice, name, variant, unit, pieces, diff, refIds,
     busy, saveConcept, versions, topicEvidence, removeTopicSelection, listingOptimizerHref,
     comparableReferences, comparableRefIds, setComparableRefIds, feedbackHypotheses, onAdoptFeedback,
+    cloudSelections = [] as FindingSelection[], removeCloudSelection,
   } = props;
   const current = concepts.find((item: any) => item.concept_id === concept);
   const currentVersion = current?.versions?.find((item: any) => item.version_id === current.current_version_id);
@@ -22,13 +24,14 @@ export default function OpportunityConcept(props: any) {
   const draftAttributes = attributes.filter((item: AttributeDraft) => item.key || item.value).map((item: AttributeDraft) => [item.key, item.value] as [string, string]).sort(([a], [b]) => a.localeCompare(b));
   const savedTopics = (currentVersion?.topic_evidence || []).map((item: any) => item.selection).sort((a: any, b: any) => `${a.snapshot_id}:${a.component_key}:${a.collection}:${a.index}`.localeCompare(`${b.snapshot_id}:${b.component_key}:${b.collection}:${b.index}`));
   const draftTopics = (topicEvidence || []).map((item: any) => item.selection).sort((a: any, b: any) => `${a.snapshot_id}:${a.component_key}:${a.collection}:${a.index}`.localeCompare(`${b.snapshot_id}:${b.component_key}:${b.collection}:${b.index}`));
+  const cloudKeys = (items: FindingSelection[]) => items.map(item => `${item.report_id}:${item.finding_id}`).sort().join(",");
   const unsaved = conceptMode !== "version" || !currentVersion || currentVersion.version_id !== conceptBaseVersion ||
     currentVersion.name !== name || currentVersion.differentiation !== diff || currentVersion.variant?.name !== variant ||
     JSON.stringify(savedAttributes) !== JSON.stringify(draftAttributes) || currentVersion.sales_unit?.label !== unit ||
     String(currentVersion.sales_unit?.units_per_sale ?? "") !== pieces || String(currentVersion.target_price_usd ?? "") !== targetPrice.trim() ||
     JSON.stringify([...(currentVersion.reference_ids || [])].sort()) !== JSON.stringify([...refIds].sort()) ||
     JSON.stringify([...(currentVersion.comparable_reference_ids || [])].sort()) !== JSON.stringify([...comparableRefIds].sort()) ||
-    JSON.stringify(savedTopics) !== JSON.stringify(draftTopics);
+    JSON.stringify(savedTopics) !== JSON.stringify(draftTopics) || cloudKeys(currentVersion.cloud_review_evidence || []) !== cloudKeys(cloudSelections);
   const updateAttribute = (rowId: string, field: "key" | "value", value: string) => {
     setAttributes((items: AttributeDraft[]) => items.map((item) => item.id === rowId ? { ...item, [field]: value } : item));
   };
@@ -88,6 +91,17 @@ export default function OpportunityConcept(props: any) {
           <button type="button" className="mt-1 text-xs text-blue-700 underline" onClick={() => onAdoptFeedback(item)}>加入待验证规格与出处</button>
         </li>)}</ul>
       </details>}
+      {cloudSelections.length > 0 && <section className="space-y-2 rounded-lg border border-slate-200 p-3" aria-label="评论研究洞察">
+        <h3 className="text-sm font-semibold">评论研究洞察</h3>
+        {cloudSelections.map((item: FindingSelection) => <article key={`${item.report_id}:${item.finding_id}`} className="border-t border-slate-100 py-2 text-sm">
+          <p className="font-medium">{item.title} · {item.asin}</p>
+          {item.action && <p className="text-slate-700">{item.action}</p>}
+          <div className="mt-2 flex flex-wrap gap-3 text-xs">
+            <Link className="text-teal-800 underline" href={`/review-report/${item.report_id}#finding-${item.finding_id}`} target="_blank">查看报告出处</Link>
+            <button type="button" className="text-slate-600 underline" onClick={() => removeCloudSelection(item)}>从草稿移除</button>
+          </div>
+        </article>)}
+      </section>}
       <section className="space-y-2 border-y border-slate-200 py-4" aria-label="方案研究依据">
         <div><h3 className="text-sm font-medium">官方主题研究依据</h3><p className="mt-1 text-xs text-slate-500">仅作为方案研究线索保留原文和来源，不表示已证实为产品缺陷或需求。</p></div>
         {topicEvidence.length === 0 ? <p className="text-xs text-slate-500">当前草稿未引用官方主题。</p> : topicEvidence.map((item: any, index: number) => {

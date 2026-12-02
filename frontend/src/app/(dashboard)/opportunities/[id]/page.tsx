@@ -1,4 +1,5 @@
 "use client";
+import type { FindingSelection } from "@/components/candidate/CloudReviewReportView";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { journeyToolHref, opportunityLocationHref, opportunityNextHref, resolveOpportunityLocation, type OpportunityLocation } from "@/lib/journeyNavigation";
@@ -65,6 +66,7 @@ export default function OpportunityDetail() {
     [role, setRole] = useState("direct"),
     [refIds, setRefIds] = useState<string[]>([]),
     [topicSelections, setTopicSelections] = useState<any[]>([]),
+    [cloudSelections, setCloudSelections] = useState<FindingSelection[]>([]),
     [name, setName] = useState(""),
     [diff, setDiff] = useState(""),
     [variant, setVariant] = useState(""),
@@ -114,6 +116,7 @@ export default function OpportunityDetail() {
       setAttributes(Object.entries(saved?.variant?.attributes || {}).map(([key,value])=>({id:id(),key,value:String(value)})));
       setUnit(saved?.sales_unit?.label || "");setPieces(String(saved?.sales_unit?.units_per_sale ?? 1));setTargetPrice(saved?.target_price_usd==null ? "" : String(saved.target_price_usd));
       setRefIds(saved?.reference_ids || []);setTopicSelections((saved?.topic_evidence || []).map((item:any)=>item.selection));
+      setCloudSelections(saved?.scope && sameOpportunityScope(saved.scope, value.research_scope) ? saved.cloud_review_evidence || [] : []);
       setComparableRefIds(saved?.comparable_reference_ids || []);
     }
     if(selectionRef.current.version!==location.version || selectionRef.current.match!==location.match){
@@ -143,6 +146,7 @@ export default function OpportunityDetail() {
     opportunityRef.current=x;
     if (topicScope.current && !sameOpportunityScope(topicScope.current, x.research_scope)) {
       setTopicSelections([]);
+      setCloudSelections([]);
       setComparableRefIds([]);
       setConceptError("研究范围已变化，已清除草稿中的官方主题引用；请重新核对当前范围的研究依据。");
     }
@@ -173,7 +177,7 @@ export default function OpportunityDetail() {
     setO(null);setError("");setNotice("");setConflict(false);setBusy(false);setReviewAsin("");invalidateReusePreview();
     setExistingProject("");setReuseCandidate("");setConceptError("");
     setVersion("");setMatch("");setQuote("");setPrimary("");setSupplier("");setPrice("");setCurrency("");setMoq("");setDate("");setReference("");setMinQty("");setMaxQty("");setLead("");setReason("");setConfirmed(false);
-    setRefIds([]);setComparableRefIds([]);setTopicSelections([]);setConcept("");setConceptBaseVersion("");setConceptMode("new");setName("");setDiff("");setVariant("");setAttributes([]);setUnit("");setPieces("1");setTargetPrice("");
+    setRefIds([]);setComparableRefIds([]);setTopicSelections([]);setCloudSelections([]);setConcept("");setConceptBaseVersion("");setConceptMode("new");setName("");setDiff("");setVariant("");setAttributes([]);setUnit("");setPieces("1");setTargetPrice("");
     load().catch(() => {if(routeOpRef.current===opId)setError("机会资料读取失败");});
     const onPop=()=>{if(opportunityRef.current?.opportunity_id===opId)restoreLocation(opportunityRef.current);};
     window.addEventListener("popstate",onPop);
@@ -498,6 +502,7 @@ export default function OpportunityDetail() {
     setRefIds([]);
     setComparableRefIds([]);
     setTopicSelections([]);
+    setCloudSelections([]);
   };
   const selectConcept = (conceptId: string) => {
     if (!conceptId) { clearConceptDraft(); return; }
@@ -519,10 +524,12 @@ export default function OpportunityDetail() {
     setRefIds(current.reference_ids || []);
     if (sameOpportunityScope(current.scope, o?.research_scope)) {
       setComparableRefIds(current.comparable_reference_ids || []);
+      setCloudSelections(current.cloud_review_evidence || []);
       setTopicSelections(Array.isArray(current.topic_evidence) ? current.topic_evidence.map((item: any) => item.selection) : current.topic_selections || []);
     } else {
       setComparableRefIds([]);
       setTopicSelections([]);
+      setCloudSelections([]);
       setConceptError("此方案版本来自旧研究范围。主题引用已清空；新版本保存前请重新选择当前范围的研究依据。");
     }
   };
@@ -552,10 +559,30 @@ export default function OpportunityDetail() {
     }
     setNotice("主题已加入方案草稿；保存方案版本后才会归档。");
   };
+  const adoptCloudFinding = (item: FindingSelection) => {
+    const reference = refs.find((ref: any) => ref.asin === item.asin && ref.role !== "excluded" && sameOpportunityScope(ref.scope, o?.research_scope));
+    if (!reference) {
+      setConceptError("此评论报告的参考商品需要在当前研究范围有效。");
+      return;
+    }
+    if (cloudSelections.some(value => value.report_id === item.report_id && value.finding_id === item.finding_id)) return;
+    if (cloudSelections.length >= 30) {
+      setNotice("评论研究引用已达 30 条，请先整理方案草稿。");
+      return;
+    }
+    setRefIds(items => [...new Set([...items, reference.reference_id])]);
+    setCloudSelections(items => [...items, item]);
+    setNotice("评论洞察已加入产品方案草稿，保存方案版本后会归档出处。");
+  };
   const removeTopicSelection = (selection: any) => setTopicSelections((items) => items.filter((item) => !sameTopicSelection(item, selection)));
   const saveConcept = async () => {
     setConceptError("");
     if(concept && concepts.find((item:any)=>item.concept_id===concept)?.current_version_id!==conceptBaseVersion){setConceptError("已保存方案版本已变化；请重新选择最新方案核对，或明确复制当前内容为新方案。");return;}
+    if (cloudSelections.some(item => !refs.some((ref: any) => ref.asin === item.asin && refIds.includes(ref.reference_id)
+      && ref.role !== "excluded" && sameOpportunityScope(ref.scope, o?.research_scope)))) {
+      setConceptError("请恢复评论洞察对应的方案参考商品，或从草稿移除此条洞察。");
+      return;
+    }
     const unselectedTopic = topicSelections.find((selection: any) => {
       const asin = String(selection.component_key || "").startsWith("reference_") ? String(selection.component_key).slice("reference_".length) : "";
       return !refs.some((item: any) => item.asin === asin && item.role !== "excluded" && refIds.includes(item.reference_id));
@@ -597,6 +624,7 @@ export default function OpportunityDetail() {
         reference_ids: refIds,
         comparable_reference_ids: comparableRefIds.filter((referenceId) => refIds.includes(referenceId) && refs.some((item: any) => item.reference_id === referenceId && item.role === "direct" && sameOpportunityScope(item.scope, o.research_scope))),
         topic_selections: topicSelections,
+        cloud_review_selections: cloudSelections.map(({ report_id, finding_id }) => ({ report_id, finding_id })),
         variant: { name: variant, attributes: attributeValues },
         sales_unit: { label: unit, units_per_sale: units },
         target_price_usd: price,
@@ -714,7 +742,7 @@ export default function OpportunityDetail() {
             renderReviews={(objectAsin, productImage) => <OpportunityOfficialReview key={`${opId}:${objectAsin}`} asin={objectAsin}
               opportunityId={opId} kickoff={reviewKickoff} busy={busy || reuseBusy || conflict} write={write} onReload={load} productImage={productImage}
               onAdopt={refs.some((ref: any) => ref.asin === objectAsin && refIds.includes(ref.reference_id)) ? addTopicSelection : undefined}
-              selectedTopics={topicSelections} />}
+              selectedTopics={topicSelections} onCloudAdopt={adoptCloudFinding} selectedCloud={cloudSelections} />}
             onSourcing={() => openOpportunityNextStep("SOURCE_MISSING")}
             supplierHref={(objectAsin) => opportunitySupplierHref(opId, objectAsin, selected?.version_id)}
             sourcingPlans={{
@@ -847,6 +875,8 @@ export default function OpportunityDetail() {
           saveConcept={saveConcept}
           versions={versions}
           listingOptimizerHref={opportunityToolHref("/listing-optimizer", conceptBaseVersion || undefined)}
+          cloudSelections={cloudSelections}
+          removeCloudSelection={(item: FindingSelection) => setCloudSelections(items => items.filter(value => value.report_id !== item.report_id || value.finding_id !== item.finding_id))}
           topicEvidence={topicSelections.map((selection: any) => {
             const saved = versions.flatMap((item: any) => item.topic_evidence || []).find((item: any) => sameTopicSelection(item.selection, selection));
             const source = (o.research_results || []).find((item: any) => item.snapshot_id === selection.snapshot_id);

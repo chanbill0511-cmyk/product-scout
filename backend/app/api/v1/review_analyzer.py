@@ -5,6 +5,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from app.api.v1.auth import require_owner
+from app.api.v1.cloud_review_reports import router as research_reports_router
 from app.api.v1.opportunity_research import guarded
 from app.schemas.common import APIResponse
 from app.schemas.opportunity import ASIN, DiscoveryId, RequestIdentity
@@ -16,6 +17,7 @@ from app.services import review_cloud_analysis as cloud_analysis
 from app.services.opportunity_review_insights import catalog_feedback, opportunity_feedback, standalone_feedback, summarize_feedback
 
 router = APIRouter()
+router.include_router(research_reports_router)
 
 OpportunityId = Annotated[str, Field(min_length=1, max_length=100)]
 
