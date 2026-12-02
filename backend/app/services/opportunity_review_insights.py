@@ -9,6 +9,7 @@ import httpx
 
 from app.integrations.ai_provider import LOCAL_OLLAMA
 from app.services.amazon_research_jobs import ResearchJobError
+from app.services.amazon_market_research_service import normalize_references
 from app.services.integration_runtime_service import external_calls_disabled
 from app.services.opportunity_decision import US_MARKETPLACE_ID, _timestamp
 
@@ -22,6 +23,65 @@ RANKED_ENDPOINTS = {
     "review_impact": ("item_review_topics_impact", "asin"),
     "return_topics": ENDPOINTS["return_topics"],
 }
+
+
+def _catalog_product(bundle, asin, now):
+    evidence = (((bundle.get("components") or {}).get("catalog") or {}).get("last_success") or {})
+    wrapper = evidence.get("payload") or {}
+    item = wrapper.get("payload") or {}
+    stamp = _timestamp(evidence.get("observed_at"))
+    if (item.get("asin") != asin or wrapper.get("marketplace_id") != US_MARKETPLACE_ID or not stamp
+            or stamp > now or not evidence.get("source_evidence_id") or not evidence.get("evidence_version")):
+        return None
+    ref = normalize_references({"items": [item]}, evidence, {"marketplace": "US"})[0]
+    summary = next((row for row in item.get("summaries") or []
+                    if isinstance(row, dict) and row.get("marketplaceId") == US_MARKETPLACE_ID), {})
+    classification = summary.get("browseClassification")
+    classification = classification if isinstance(classification, dict) else {}
+    return {"asin": asin, "title": ref["title"], "brand": ref["brand"], "image": ref["main_image_url"],
+            "parents": ref["parent_asins"], "children": ref["child_asins"], "class_name": classification.get("displayName"),
+            "observed_at": evidence["observed_at"], "evidence_id": evidence["source_evidence_id"]}
+
+
+def _with_opportunity_product(report, opportunity, asin):
+    if not report:
+        return report
+    rows = [item for item in opportunity["references"] if item.get("scope") == opportunity["research_scope"]]
+    reference = next((item for item in rows if item["asin"] == asin), {})
+    product = report.get("product") or {"asin": asin, "title": reference.get("title"), "brand": reference.get("brand"),
+                                        "parents": [], "children": []}
+    parents = set(product.get("parents", []))
+    anchors = parents | {asin}
+    product["children"] = sorted(set(product.get("children", [])) | {
+        item["asin"] for item in rows if anchors.intersection(item.get("parent_asins") or [])
+        and item.get("source_type") == "OBSERVED"
+    } | {child for item in rows if item["asin"] in parents and item.get("source_type") == "OBSERVED"
+         for child in item.get("child_asins") or []})
+    decision = opportunity.get("decision_analysis") or {}
+    offers = [*decision.get("competitors", []), *decision.get("reference_prices", [])]
+    price = next((row.get("price") for row in offers if row.get("asin") == asin), None)
+    report["product"] = {**product, "price": price}
+    return report
+
+
+def _subtopics(evidence, asin):
+    raw = evidence.get("payload") or {}
+    if raw.get("asin") != asin or raw.get("marketplaceId") != US_MARKETPLACE_ID:
+        return {}
+    result = {}
+    topics = raw.get("topics") or {}
+    if not isinstance(topics, dict):
+        return {}
+    for polarity in ("positive", "negative"):
+        rows = topics.get(polarity + "Topics")
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or not isinstance(row.get("topic"), str) or not isinstance(row.get("subtopics"), list):
+                continue
+            result[(polarity, row["topic"].casefold().strip())] = list(dict.fromkeys(
+                label[:160] for item in row["subtopics"][:8] if isinstance(item, dict)
+                and isinstance((label := item.get("subtopic")), str) and label.strip()
+            ))
+    return result
 
 
 def _project(record, asin, now, *, archived=False):
@@ -45,6 +105,7 @@ def _project(record, asin, now, *, archived=False):
         state = "unavailable"
         if entity and evidence_id and observed and observed <= now and expires:
             state = "observed" if now < expires and nested.get("status") in {"available", "empty", "partial"} else "historical"
+            subtopics = _subtopics(evidence, asin) if entity_type == "asin" else {}
             rows = bundle.get(collection)
             if isinstance(rows, list):
                 rows = [(index, topic) for index, topic in enumerate(rows) if isinstance(topic, dict) and topic.get("endpoint") == endpoint]
@@ -61,7 +122,8 @@ def _project(record, asin, now, *, archived=False):
                                    "sentiment": topic.get("sentiment"), "entity_id": entity, "entity_type": entity_type,
                                    "metrics": topic.get("metrics"), "evidence_id": evidence_id, "observed_at": evidence["observed_at"],
                                    "report_period": topic.get("report_period"), "endpoint": endpoint,
-                                   "historical": state == "historical"})
+                                   "historical": state == "historical",
+                                   "subtopics": subtopics.get((topic.get("sentiment"), label.casefold().strip()), [])})
             else:
                 state = "unavailable"
         statuses[bucket] = state
@@ -73,7 +135,8 @@ def _project(record, asin, now, *, archived=False):
     trends = _review_trends(trend_evidence, asin, now) if trend_component.get("status") in {"available", "empty"} else []
     statuses["review_trends"] = "observed" if trends else "empty" if trend_component.get("status") == "empty" else "unavailable"
     return {"asin": asin, "snapshot_id": record.get("snapshot_id"), "component_key": key, "archived": archived,
-            "topics": topics, "trends": trends, "statuses": statuses, "errors": errors, "partial": component.get("status") == "partial"}
+            "topics": topics, "trends": trends, "statuses": statuses, "errors": errors,
+            "product": _catalog_product(bundle, asin, now), "partial": component.get("status") == "partial"}
 
 
 def _review_trends(evidence, asin, now):
@@ -125,7 +188,9 @@ def opportunity_feedback(queue, opportunity_id, asin, job_id=None):
             raise ResearchJobError("DISCOVERY_SCOPE_MISMATCH")
         result = job.get("result") or {}
         archived = any(item.get("snapshot_id") == result.get("snapshot_id") for item in archives)
-        return _project(result, asin, now, archived=archived) if result.get("scope") == scope else None
+        if result.get("scope") != scope:
+            return None
+        return _with_opportunity_product(_project(result, asin, now, archived=archived), opportunity, asin)
     generation, account = queue.client.credential_scope, queue.service.account()
     with queue.db.read() as tx:
         authorized = {(row.payload.get("result") or {}).get("snapshot_id") for row in tx.list(queue.namespace)
@@ -145,11 +210,12 @@ def opportunity_feedback(queue, opportunity_id, asin, job_id=None):
                 for topic in result["topics"]:
                     topic["historical"] = True
             options.append(result)
-    return max(options, key=lambda item: (
+    selected = max(options, key=lambda item: (
         any(topic["collection"] == "review_topics" and not topic["historical"] for topic in item["topics"]),
         max((topic["observed_at"] for topic in item["topics"]), default=""),
         item["statuses"].get("review_impact") in {"observed", "empty"},
     ), default=None)
+    return _with_opportunity_product(selected, opportunity, asin)
 
 
 def catalog_feedback(queue, owner, catalog_job_id, asin, job_id):

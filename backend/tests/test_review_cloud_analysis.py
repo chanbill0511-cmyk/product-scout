@@ -95,3 +95,50 @@ def test_manual_samples_preview_and_confirm_before_cloud(monkeypatch):
 
 async def invalid_sample_citation(*args, **kwargs):
     return json.dumps({"findings": [{"dimension": "experience", "finding": "未引用样本", "support": ["R42"]}]})
+
+
+def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_data(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from app.core.selection_db import SelectionDB
+    from app.services import official_review_insights as deep
+    from test_official_review_report import feedback
+
+    db = SelectionDB(tmp_path / "official.sqlite")
+    config = ModelConfig("test-cloud", api_key="fixture")
+    calls = []
+    observation = feedback("e9fa8343-adcc-4fd5-a5ce-71fc1c8ba455")
+
+    class Provider:
+        def __init__(self, _):
+            pass
+
+        async def chat(self, messages, system, *, json_output):
+            sent = json.loads(messages[0]["content"])
+            calls.append(sent)
+            assert all(set(item) == {"id", "dimension", "cue"} for item in sent["signals"])
+            assert "B0FYLYCM5X" not in str(sent)
+            assert "Organizing Capabilities" not in str(sent)
+            assert "numberOfMentions" not in str(sent)
+            return json.dumps({"findings": [{"kind": "验样方法", "title": "核对收纳", "action": "取样试装常用物品",
+                                            "hypothesis": "", "support": [sent["signals"][0]["id"]]}]})
+
+    monkeypatch.setattr(deep, "DeepSeekProvider", Provider)
+    monkeypatch.setattr(cloud, "deepseek_config", lambda: config)
+    monkeypatch.setattr(cloud, "external_calls_disabled", lambda: False)
+    monkeypatch.setattr(review_analyzer, "_official_review", lambda *_: observation)
+    monkeypatch.setattr(review_analyzer, "_authority", lambda: ["cred", {}])
+    monkeypatch.setattr(review_analyzer, "opportunity_discovery_jobs", SimpleNamespace(db=db))
+    app = FastAPI()
+    app.include_router(review_analyzer.router)
+    app.dependency_overrides[review_analyzer.require_owner] = lambda: SimpleNamespace(id="owner")
+    client = TestClient(app)
+    request = {"asin": "B0FYLYCM5X", "snapshot_id": observation["snapshot_id"]}
+    preview = client.post("/official/insights/preview", json=request).json()["data"]
+    run = {**request, "expected_model": config.model, "preview_id": preview["preview_id"]}
+    assert client.post("/official/insights", json=dict(run, confirmed=False)).status_code == 422
+    assert client.post("/official/insights", json=dict(run, confirmed=True, preview_id="f"*64)).status_code == 409
+    assert not calls
+    response = client.post("/official/insights", json=dict(run, confirmed=True))
+    assert response.status_code == 200 and response.json()["data"]["findings"][0]["refs"]
+    assert client.post("/official/insights", json=dict(run, confirmed=True)).status_code == 200
+    assert calls == [{"signals": preview["signals"]}]

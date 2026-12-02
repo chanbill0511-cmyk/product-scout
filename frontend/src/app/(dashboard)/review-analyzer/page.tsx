@@ -204,7 +204,7 @@ export default function ReviewAnalyzerPage() {
       {/* Header */}
       <div className="mb-6">
         <h2 className="text-3xl font-bold text-slate-900">评论分析</h2>
-        <p className="text-slate-500 mt-1">输入美国站商品 ASIN，整理官方评价主题、痛点和可验证的改进方向。</p>
+        <p className="text-slate-500 mt-1">输入美国站 ASIN，生成基于 Amazon 官方证据的评论深度报告。</p>
       </div>
 
       <nav className="mb-4 flex flex-wrap gap-2" aria-label="评论分析方式">

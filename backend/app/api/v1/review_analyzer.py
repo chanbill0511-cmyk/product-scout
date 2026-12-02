@@ -13,6 +13,8 @@ from app.services.ai_task_service import ai_task_service
 from app.services.amazon_research_jobs import amazon_research_jobs
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
 from app.services.official_review_reports import generate_report, read_report
+from app.services import official_review_insights as deep_insights
+from app.services.amazon_market_research_service import digest
 from app.services import review_cloud_analysis as cloud_analysis
 from app.services.opportunity_review_insights import catalog_feedback, opportunity_feedback, standalone_feedback, summarize_feedback
 
@@ -53,7 +55,8 @@ def official_review(asin: Annotated[str, Query(pattern=r"^[A-Z0-9]{10}$")],
                     catalog_job_id: Optional[DiscoveryId] = None, job_id: Optional[DiscoveryId] = None):
     review = _official_review(owner, asin, opportunity_id, catalog_job_id, job_id)
     report = read_report(opportunity_discovery_jobs.db, str(owner.id), _authority(), review) if review else None
-    return APIResponse(data={"review": review, "report": report}, source="real")
+    insights = deep_insights.read_cloud(opportunity_discovery_jobs.db, report, cloud_analysis.deepseek_config()) if report else None
+    return APIResponse(data={"review": review, "report": report, "insights": insights}, source="real")
 
 
 class OfficialSummaryRequest(BaseModel):
@@ -77,6 +80,53 @@ async def official_review_report(req: OfficialSummaryRequest, owner=Depends(requ
     if not current or current["snapshot_id"] != req.snapshot_id:
         raise HTTPException(409, detail={"code": "REVIEW_EVIDENCE_CHANGED"})
     return APIResponse(data=report, source="derived")
+
+
+class OfficialInsightRun(OfficialSummaryRequest):
+    preview_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_model: str = Field(min_length=1, max_length=128)
+    confirmed: bool = Field(strict=True)
+
+
+def _current_insight_report(req, owner):
+    review = _official_review(owner, req.asin.upper(), req.opportunity_id, req.catalog_job_id, req.job_id)
+    if not review or review["snapshot_id"] != req.snapshot_id:
+        raise HTTPException(409, detail={"code": "REVIEW_EVIDENCE_CHANGED"})
+    return read_report(opportunity_discovery_jobs.db, str(owner.id), _authority(), review)
+
+
+def _insight_preview_id(report, config):
+    return digest([deep_insights.cloud_identity(report, config), report["snapshot_id"], config.api_key])
+
+
+@router.post("/official/insights/preview")
+def official_insights_preview(req: OfficialSummaryRequest, owner=Depends(require_owner)):
+    report = _current_insight_report(req, owner)
+    model = cloud_analysis.deepseek_config()
+    payload, _ = deep_insights.cloud_input(report)
+    return APIResponse(data={"preview_id": _insight_preview_id(report, model), "signals": payload["signals"],
+                            "model": model.model, "configured": bool(model.api_key),
+                            "enabled": not cloud_analysis.external_calls_disabled()}, source="derived")
+
+
+@router.post("/official/insights")
+async def official_insights(req: OfficialInsightRun, owner=Depends(require_owner)):
+    config = _confirmed_cloud_config(req)
+
+    def still_current():
+        report = _current_insight_report(req, owner)
+        if _insight_preview_id(report, cloud_analysis.deepseek_config()) != req.preview_id:
+            raise HTTPException(409, detail={"code": "REVIEW_EVIDENCE_CHANGED"})
+        return report
+
+    report = still_current()
+    if not deep_insights.cloud_input(report)[0]["signals"]:
+        raise HTTPException(422, detail={"code": "REVIEW_SIGNAL_UNAVAILABLE"})
+    try:
+        data = await deep_insights.generate_cloud(opportunity_discovery_jobs.db, report, config, still_current)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(502, detail={"code": "CLOUD_ANALYSIS_UNAVAILABLE"}) from exc
+    return APIResponse(data=data, source="derived")
 
 
 @router.post("/official/summary")

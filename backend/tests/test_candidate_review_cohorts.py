@@ -1,10 +1,12 @@
+from datetime import datetime, timezone
+
 import httpx
 import pytest
 
 from app.api.v1 import candidates
 from app.core.selection_db import DocumentTransaction
 from app.main import app
-from app.services import candidate_workbench_service
+from app.services import candidate_project_service, candidate_workbench_service
 from app.services.candidate_project_service import CandidateProjectStore
 
 
@@ -38,7 +40,14 @@ async def post(client, path, payload, project=None):
     return response.json()["data"]
 
 
-async def test_two_launches_keep_independent_review_heads_and_scope(client):
+async def test_two_launches_keep_independent_review_heads_and_scope(client, monkeypatch):
+    class ReviewClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            fixed = cls(2026, 11, 20, 12, tzinfo=timezone.utc)
+            return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
+
+    monkeypatch.setattr(candidate_project_service, "datetime", ReviewClock)
     project = (await post(client, "/api/v1/candidates/from-1688", {
         **source("123456"), "marketplace": "US", "keyword": "Cohort fixture",
     }))["project"]

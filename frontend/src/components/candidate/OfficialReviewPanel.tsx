@@ -1,22 +1,20 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ArrowRight, MessageSquare, Sparkles } from "lucide-react";
 import CloudReviewAnalysis from "@/components/candidate/CloudReviewAnalysis";
 import type { FindingSelection } from "@/components/candidate/CloudReviewReportView";
-import ReviewDimensions, { type ReviewDimension } from "@/components/candidate/ReviewDimensions";
-import ProductImage from "@/components/product/ProductImage";
+import OfficialReviewCloud from "./OfficialReviewCloud";
+import { DeepFindings, OfficialSources, ProductOverview, RiskCards, TopicBoards, TrendsAndReturns, evidenceLabels,
+  type CloudInsights, type OfficialReport, type OfficialTopic } from "./OfficialReviewDetails";
+import { officialReviewMarkdown } from "./officialReviewExport";
 import { apiRequest } from "@/lib/api";
 import { formatOfficialTopicMetrics } from "@/lib/officialTopicMetrics";
 import { jobPath, opportunityError, useDiscoveryJob } from "@/lib/useDiscoveryJob";
 
 const path = "/api/v1/review-analyzer/official";
-type Topic = {
-  topic: string; collection: string; index: number; topic_id?: string; sentiment?: string;
-  entity_id: string; entity_type: string; metrics?: Record<string, unknown>; evidence_id: string;
-  observed_at: string; historical: boolean; endpoint?: string;
-  report_period?: { label?: string; start_date?: string; end_date?: string }[];
-};
+type Topic = OfficialTopic;
 type Review = { snapshot_id: string; archived: boolean; topics: Topic[]; statuses: Record<string, string>; errors: Record<string, string> };
 type TopicSelection = { snapshot_id: string; component_key: string; collection: string; index: number; topic_id?: string };
 type ReportRow = {
@@ -26,17 +24,16 @@ type ReportRow = {
   evidence_level?: "observed" | "limited" | "unknown" | "historical";
   trend?: { evidence_id: string; observed_at: string; points: { start: string; end: string; value: number }[] } | null;
 };
-type Report = {
+type Report = OfficialReport & {
   snapshot_id: string; report_id: string; mode: "rules" | "ai"; model?: string; model_state?: string;
   generated_at?: string; summary: string; strengths: ReportRow[]; pain_points: ReportRow[];
   statuses: Record<string, string>; can_generate: boolean; available_topics: number;
-  dimensions?: ReviewDimension[];
   quick_read?: { strength: string | null; pain_point: string | null; weak_issues: number };
 };
 type ResearchJob = { job_id: string; status: string; phase?: string; result_available?: boolean; operation?: string; parameters?: { asins?: string[] }; error_code?: string; binding_status?: string };
 type Scope = { asin: string; opportunity_id?: string; catalog_job_id?: string; job_id?: string };
 type Common = { asin: string; onClose?: () => void };
-const sections = { overview: "综合判断", dimensions: "评价维度", evidence: "官方证据" } as const;
+const sections = { overview: "综合判断", dimensions: "评价主题", insights: "深度洞察", trends: "趋势与类目", evidence: "证据依据" } as const;
 type Section = keyof typeof sections;
 const sectionKeys = Object.keys(sections) as Section[];
 type Adopt = (topic: TopicSelection, hypothesis?: string) => void;
@@ -48,10 +45,6 @@ const errors: Record<string, string> = {
   HTTP_404: "Amazon 未找到商品反馈，请核对美国站 ASIN",
   INTEGRATION_BUDGET_EXHAUSTED: "当日 Amazon 调用额度已用完", CANCELLED: "查询已取消",
   PROCESS_INTERRUPTED: "任务因服务重启中断", REVISION_CONFLICT: "机会有更新，所取主题尚未归档",
-};
-const states: Record<string, string> = { observed: "已取得", historical: "历史", empty: "已查，未返回主题", unavailable: "未取得" };
-const labels: Record<string, string> = {
-  review_topics: "提及量榜", review_impact: "评分影响榜", review_trends: "商品主题趋势", return_topics: "类目退货",
 };
 function isSelected(first: TopicSelection, second: TopicSelection) {
   return first.snapshot_id === second.snapshot_id && first.component_key === second.component_key &&
@@ -115,6 +108,9 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
 }) {
   const [review, setReview] = useState<Review | null>(null);
   const [report, setReport] = useState<Report | null>(null);
+  const [cloud, setCloud] = useState<CloudInsights | null>(null);
+  const [sourceFilter, setSourceFilter] = useState<string[]>([]);
+  const [printing, setPrinting] = useState(false);
   const [readError, setReadError] = useState("");
   const [reading, setReading] = useState(Boolean(scope));
   const [generating, setGenerating] = useState(false);
@@ -147,11 +143,13 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
     setReading(Boolean(scopeKey));
     if (!scopeKey) return;
     const params = new URLSearchParams(JSON.parse(scopeKey));
-    apiRequest<{ review: Review | null; report: Report | null }>(`${path}?${params}`, { signal: abort.signal })
+    apiRequest<{ review: Review | null; report: Report | null; insights?: CloudInsights | null }>(`${path}?${params}`, { signal: abort.signal })
       .then(result => {
         if (!abort.signal.aborted) {
           setReview(result.review);
           setReport(result.report);
+          setCloud(result.insights || null);
+          setSourceFilter([]);
         }
       })
       .catch(error => { if (!abort.signal.aborted) setReadError(opportunityError(error, "暂时无法读取此 ASIN 的证据与报告。")); })
@@ -159,6 +157,13 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
     return () => abort.abort();
   }, [scopeKey, retry]);
   useEffect(() => () => localAI.current?.abort(), []);
+  useEffect(() => {
+    if (!printing) return;
+    const finished = () => setPrinting(false);
+    window.addEventListener("afterprint", finished);
+    const frame = requestAnimationFrame(() => window.print());
+    return () => { cancelAnimationFrame(frame); window.removeEventListener("afterprint", finished); };
+  }, [printing]);
 
   async function generate(activeReport: Report) {
     if (!scope || localAI.current) return;
@@ -209,7 +214,6 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
   }, [intent, pending, reading, generating, report, review, actionError, scopeKey]);
 
   const returnTopics = review?.topics.filter(item => item.collection === "return_topics") || [];
-  const relatedScopes = review?.topics.filter(item => item.collection === "review_topics" && Object.keys(item.metrics || {}).some(key => key !== "asin" && item.metrics?.[key])) || [];
   const busy = pending || reading || generating;
   const dates = review?.topics.filter(topic => topic.entity_type === "asin" && topic.entity_id === asin)
     .map(topic => topic.observed_at.slice(0, 10)).sort() || [];
@@ -222,21 +226,33 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
     setSection(next);
     document.getElementById(`${tabId}-tab-${next}`)?.focus();
   };
+  const showEvidence = (ids: string[] = []) => {
+    setSourceFilter(ids);
+    changeSection("evidence");
+  };
+  function download() {
+    if (!report) return;
+    const url = URL.createObjectURL(new Blob([officialReviewMarkdown(report, returnTopics, cloud)], { type: "text/markdown;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url; anchor.download = `ProductScout-official-review-${asin}.md`; anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
   return <section id="opportunity-feedback" tabIndex={-1} className="review-reader min-w-0" aria-label={`官方评论分析 ${asin}`}>
     <header className="space-y-3">
       {!inOpportunity && <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="flex items-center gap-2 text-lg font-semibold"><MessageSquare size={17} className="text-teal-700" />商品评论分析</h3>
+        <h3 className="flex items-center gap-2 text-lg font-semibold"><MessageSquare size={17} className="text-teal-700" />官方评论深度报告</h3>
         {onClose && <button type="button" onClick={onClose} className="btn-light">收起评论分析</button>}
       </div>}
       <div className="review-meta">
         <p>ASIN {asin} · Amazon 美国站{review?.archived && " · 已归档至此机会"}</p>
         {observed && <p>商品主题观察于 {observed}</p>}
       </div>
+      <ProductOverview product={report?.product} asin={asin} image={productImage} evidence={report ? () => showEvidence() : undefined} />
       <div className="review-tools">
         {report && <div role="tablist" aria-label="评论报告内容" className="review-tabs">
           {sectionKeys.map((key, index) => <button key={key} type="button" role="tab" id={`${tabId}-tab-${key}`}
             aria-selected={section === key} aria-controls={`${tabId}-panel-${key}`} tabIndex={section === key ? 0 : -1}
-            onClick={() => setSection(key)} onKeyDown={event => {
+            onClick={() => { if (key === "evidence") setSourceFilter([]); setSection(key); }} onKeyDown={event => {
               let target: Section;
               if (event.key === "ArrowLeft") target = sectionKeys[(index + sectionKeys.length - 1) % sectionKeys.length];
               else if (event.key === "ArrowRight") target = sectionKeys[(index + 1) % sectionKeys.length];
@@ -247,7 +263,8 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
               changeSection(target);
             }}>{sections[key]}</button>)}
         </div>}
-        <div className="review-cloud"><CloudReviewAnalysis key={`${scope?.opportunity_id || ""}:${asin}`} asin={asin} opportunityId={scope?.opportunity_id} onAdopt={onCloudAdopt} selected={selectedCloud} /></div>
+        {report && scope && <div className="review-cloud"><OfficialReviewCloud key={report.snapshot_id} scope={scope}
+          snapshot={report.snapshot_id} cloud={cloud} onResult={data => { setCloud(data); changeSection("insights"); }} /></div>}
       </div>
       <div className="review-model-actions">
         {report && <span className="flex items-center gap-2 text-xs font-medium text-teal-800">
@@ -259,6 +276,8 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
             {generating ? "正在生成 AI 报告…" : report?.model_state === "unavailable" ? "重试 AI 分析" : "生成评论分析"}
           </button>}
           {report && <button type="button" className="review-recheck" disabled={busy} onClick={() => void begin(true)}>重新核对官方证据</button>}
+          {report && <><button type="button" className="btn-light" onClick={download}>导出 Markdown</button>
+            <button type="button" className="btn-light" onClick={() => setPrinting(true)}>打印／保存 PDF</button></>}
           {actions}
         </div>
       </div>
@@ -280,21 +299,21 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
             <p>{quick?.strength && quick.pain_point ? `优先核对「${quick.pain_point}」的实际表现。` :
               quick?.strength && quick.weak_issues ? "当前主要负向主题仅有少量提及或缺少提及量，先列入样品观察。" : report.summary}</p>
           </div>
-          {productImage && <ProductImage url={productImage} source="amazon" className="review-product-image" title={`${asin} 的目录主图`} detail />}
         </div>
-        <div className="review-pair">
+        <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <ReportGroup title="值得保留的卖点" rows={strengths.slice(0, 2)} adopt={adoption} selected={selectedTopics} compact />
           <ReportGroup title="优先核对的痛点" rows={issues.slice(0, 2)} adopt={adoption} selected={selectedTopics} compact />
+          <div className="sm:col-span-2 lg:col-span-1"><RiskCards report={report} concise evidence={showEvidence} /></div>
         </div>
         <div className="review-deeper">
-          <button type="button" onClick={() => changeSection("dimensions")}>查看全部评价维度 <ArrowRight size={14}/></button>
-          <button type="button" onClick={() => changeSection("evidence")}>核对官方证据 <ArrowRight size={14}/></button>
+          <button type="button" onClick={() => changeSection("dimensions")}>查看正负主题双榜 <ArrowRight size={14}/></button>
+          <button type="button" onClick={() => showEvidence()}>核对官方证据 <ArrowRight size={14}/></button>
         </div>
       </div>
       <div role="tabpanel" id={`${tabId}-panel-dimensions`} aria-labelledby={`${tabId}-tab-dimensions`} hidden={section !== "dimensions"}>
         {section === "dimensions" && <div className="space-y-4">
-          <ReviewDimensions dimensions={report.dimensions || []} />
-          <details className="review-evidence-group"><summary>商品主题解读与核验动作</summary>
+          <TopicBoards report={report} evidence={showEvidence} />
+          <details className="review-evidence-group"><summary>本地主题解读及方案引用</summary>
             <div className="review-pair">
               <ReportGroup title="值得保留的卖点" rows={strengths} adopt={adoption} selected={selectedTopics} />
               <ReportGroup title="优先核对的痛点" rows={issues} adopt={adoption} selected={selectedTopics} />
@@ -302,29 +321,32 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
           </details>
         </div>}
       </div>
+      <div role="tabpanel" id={`${tabId}-panel-insights`} aria-labelledby={`${tabId}-tab-insights`} hidden={section !== "insights"}>
+        {section === "insights" && <DeepFindings report={report} cloud={cloud} evidence={showEvidence} />}
+      </div>
+      <div role="tabpanel" id={`${tabId}-panel-trends`} aria-labelledby={`${tabId}-tab-trends`} hidden={section !== "trends"}>
+        {section === "trends" && <TrendsAndReturns report={report} returns={returnTopics} />}
+      </div>
       <div role="tabpanel" id={`${tabId}-panel-evidence`} aria-labelledby={`${tabId}-tab-evidence`} hidden={section !== "evidence"}>
         {section === "evidence" && <div className="space-y-3">
-      <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600" aria-label="证据覆盖">
-        {Object.entries(labels).map(([key, label]) => <span key={key}>{label} · {states[report.statuses[key]] || "待核对"}</span>)}
-      </div>
-      {review && Object.entries(review.errors).filter(([key, code]) => key in labels && code !== "PARTIAL_RESULT")
-        .map(([key, code]) => <p key={key} className="text-xs text-amber-800">{labels[key]} · {errors[code] || code}</p>)}
-      {relatedScopes.length > 0 && <details className="rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-700">
-        <summary className="cursor-pointer font-medium">商品主题的父子变体与类目指标</summary>
-        <p className="my-2 text-slate-600">这些指标按各自范围展示。</p>
-        {relatedScopes.map(topic => <Evidence key={`${topic.evidence_id}:${topic.index}`} topic={topic} />)}
-      </details>}
-      <details className="rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-700">
-        <summary className="cursor-pointer font-medium">类目退货主题 · {states[report.statuses.return_topics] || "待核对"}</summary>
-        {returnTopics.map(topic => <Evidence key={topic.index} topic={topic} />)}
-      </details>
-      <details className="rounded-lg border border-slate-200 px-3 py-2 text-xs text-slate-700">
-        <summary className="cursor-pointer font-medium">全部已取得的商品主题 · {report.available_topics}</summary>
-        {review?.topics.filter(topic => topic.collection === "review_topics").map(topic => <Evidence key={topic.index} topic={topic} scoped />)}
-      </details>
+          {review && Object.entries(review.errors).filter(([key, code]) => key in evidenceLabels && code !== "PARTIAL_RESULT")
+            .map(([key, code]) => <p key={key} className="text-xs text-amber-800">{evidenceLabels[key]} · {errors[code] || code}</p>)}
+          <OfficialSources report={report} filter={sourceFilter} clearFilter={() => setSourceFilter([])} />
         </div>}
       </div>
+      {printing && createPortal(<article className="official-review-print space-y-4">
+        <header><h1 className="text-2xl font-semibold">官方评论深度报告</h1>
+          <p className="text-xs">ProductScout · Amazon 美国站 · 快照 {report.snapshot_id}</p></header>
+        <ProductOverview product={report.product} asin={asin} />
+        <p className="font-semibold">{report.summary}</p>
+        <RiskCards report={report} concise />
+        <TopicBoards report={report} printing />
+        <DeepFindings report={report} cloud={cloud} />
+        <TrendsAndReturns report={report} returns={returnTopics} printing />
+        <OfficialSources report={report} filter={[]} />
+      </article>, document.body)}
     </>}
+    <div className="mt-4"><CloudReviewAnalysis key={`${scope?.opportunity_id || ""}:${asin}`} asin={asin} opportunityId={scope?.opportunity_id} onAdopt={onCloudAdopt} selected={selectedCloud} /></div>
   </section>;
 }
 

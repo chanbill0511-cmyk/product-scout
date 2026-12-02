@@ -138,3 +138,27 @@ def test_dimensions_keep_opposed_signals_weak_counts_periods_and_source_scope(tm
     assert not context["entries"] and not category["entries"]
     review["topics"][-1]["historical"] = True
     assert not reports._render(review)["dimensions"][1]["entries"]
+
+
+def test_deep_report_keeps_full_topic_banks_disagreement_and_only_local_dimensions(tmp_path):
+    from app.services.official_review_insights import cloud_input
+
+    data = feedback()
+    strong = data["topics"][0]
+    data["topics"] += [
+        {**strong, "topic": "Size-Overall", "index": 5, "sentiment": "positive",
+         "metrics": {"asin": {"numberOfMentions": 11, "occurrencePercentage": 13.1, "starRatingImpact": 1.2}}},
+        {**strong, "topic": "Size-Overall", "index": 6, "sentiment": "negative",
+         "metrics": {"asin": {"numberOfMentions": 1, "occurrencePercentage": 25, "starRatingImpact": -0.04}}},
+    ]
+    report = reports.read_report(SelectionDB(tmp_path / "deep.sqlite"), "owner", ["cred", {}], data)
+    assert len(report["topics"]) == 5
+    pair, = report["disagreements"]
+    assert pair["positive"]["mentions"] == 11 and pair["negative"]["mentions"] == 1
+    assert report["insights"]["combined"][0]["refs"]
+    assert any("线索有限" == entry["status"] and "总尺寸" in entry["hypothesis"] for entry in report["insights"]["issues"])
+    outgoing, refs = cloud_input(report)
+    assert all(set(row) == {"id", "dimension", "cue"} for row in outgoing["signals"])
+    assert {"id": "S1", "dimension": "尺寸与适配", "cue": "同类反馈有分歧"} in outgoing["signals"]
+    assert len(refs["S1"]) == 2
+    assert not any(value in str(outgoing) for value in (ASIN, "Size-Overall", "13.1", strong["evidence_id"], pair["positive"]["id"]))

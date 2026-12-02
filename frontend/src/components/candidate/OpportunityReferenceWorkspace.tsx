@@ -71,7 +71,7 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
   if (canSource && current.asin === reviewAsin) {
     return <div id="opportunity-references" tabIndex={-1} className="review-workspace">
       <header className="review-workspace-heading">
-        <h2 ref={readerHeading} tabIndex={-1}>商品评论分析</h2>
+        <h2 ref={readerHeading} tabIndex={-1}>官方评论深度报告</h2>
         <select className="field" aria-label="切换报告商品" value={current.reference_id} onChange={event => {
           const next = reviewRows.find(row => row.reference_id === event.target.value);
           if (next) { setActiveId(next.reference_id); onShowReviews(next.asin, false); }

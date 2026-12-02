@@ -168,7 +168,7 @@ export default function CloudReviewAnalysis({ asin, opportunityId, onAdopt, sele
       setOpened(event.currentTarget.open);
       if (event.currentTarget.open && !options) void run("读取设置与历史…", load);
     }}>
-    <summary className="cursor-pointer text-sm font-semibold text-teal-800">云端深度分析</summary>
+    <summary className="cursor-pointer text-sm font-semibold text-teal-800">导入样本研究</summary>
     {opened && <>
       <p className="mt-2 text-xs leading-relaxed text-slate-600">导入有权发送的逐条评论，由 DeepSeek 生成可回查、打印和归档的研究报告。Amazon 官方归档留在本机。</p>
       {error && <p role="alert" className="mt-2 text-sm text-amber-800">{error}</p>}

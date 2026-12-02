@@ -11,6 +11,7 @@ import httpx
 from app.integrations.ai_provider import LOCAL_OLLAMA
 from app.services.amazon_market_research_service import digest
 from app.services.review_dimensions import review_dimensions
+from app.services.official_review_insights import decorate, deeper_findings
 from app.services.integration_runtime_service import external_calls_disabled
 
 NAMESPACE = "official_review_reports"
@@ -62,11 +63,12 @@ def _rows(review):
             "percentage": _number(own.get("occurrencePercentage")),
             "impact": _number(own.get("starRatingImpact")),
             "orders": sorted({"impact" if item.get("endpoint") == IMPACT else "mentions" for item in sources if not item["historical"]}),
-            "sources": sources, "trend": trend if not primary["historical"] else None,
+            "sources": sources, "subtopics": primary.get("subtopics", []), "trend": trend if not primary["historical"] else None,
             "selection": {"snapshot_id": review["snapshot_id"], "component_key": review["component_key"],
                           "collection": "review_topics", "index": primary["index"],
                           **({"topic_id": primary["topic_id"]} if primary.get("topic_id") else {})},
         })
+    decorate(results)
     return results
 
 
@@ -108,9 +110,24 @@ def _render(review, interpretations=(), *, mode="rules", model=None, generated_a
         f"可保留的体验：{primary['label']}" if primary else None,
         f"优先核对：{issue['label']}" if issue else "痛点证据有限，先列入观察" if weak_issues else None,
     ))) or "当前暂无可用于得出商品结论的评价主题。"
+    latest = {}
+    for row in rows:
+        if not row["historical"]:
+            latest.setdefault(_topic_key(row)[1], {})[row["sentiment"]] = row
+    disagreements = [
+        {"positive": pair["positive"], "negative": pair["negative"]}
+        for pair in latest.values() if pair.keys() >= {"positive", "negative"}
+    ]
+    disagreements.sort(key=lambda pair: -(pair["positive"]["mentions"] or 0) - (pair["negative"]["mentions"] or 0))
+    trends = [
+        {**trend, "label": TRANSLATIONS.get(_topic_key(trend)[1], trend["topic"])}
+        for trend in review.get("trends", [])
+    ]
     return {"schema": VERSION, "asin": review["asin"], "marketplace": "US", "snapshot_id": review["snapshot_id"],
             "mode": mode, "model": model, "model_state": model_state, "generated_at": generated_at,
-            "dimensions": review_dimensions(review, rows),
+            "dimensions": review_dimensions(review, rows), "topics": rows,
+            "disagreements": disagreements, "insights": deeper_findings(positives, negatives, disagreements),
+            "trends": trends, "product": review.get("product"),
             "summary": summary, "strengths": positives, "pain_points": negatives,
             "available_topics": len(rows), "statuses": review["statuses"],
             "quick_read": {"strength": primary["label"] if primary else None, "pain_point": issue["label"] if issue else None,
