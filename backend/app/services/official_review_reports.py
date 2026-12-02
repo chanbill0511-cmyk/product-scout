@@ -10,6 +10,7 @@ import httpx
 
 from app.integrations.ai_provider import LOCAL_OLLAMA
 from app.services.amazon_market_research_service import digest
+from app.services.review_dimensions import review_dimensions
 from app.services.integration_runtime_service import external_calls_disabled
 
 NAMESPACE = "official_review_reports"
@@ -109,6 +110,7 @@ def _render(review, interpretations=(), *, mode="rules", model=None, generated_a
     ))) or "当前暂无可用于得出商品结论的评价主题。"
     return {"schema": VERSION, "asin": review["asin"], "marketplace": "US", "snapshot_id": review["snapshot_id"],
             "mode": mode, "model": model, "model_state": model_state, "generated_at": generated_at,
+            "dimensions": review_dimensions(review, rows),
             "summary": summary, "strengths": positives, "pain_points": negatives,
             "available_topics": len(rows), "statuses": review["statuses"],
             "quick_read": {"strength": primary["label"] if primary else None, "pain_point": issue["label"] if issue else None,

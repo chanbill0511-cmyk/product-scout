@@ -2,7 +2,7 @@
 
 import { useRef, useState } from "react";
 import Link from "next/link";
-import { ArrowUpRight, Search } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Search } from "lucide-react";
 import ProductImage from "@/components/product/ProductImage";
 import { productImageUrl } from "@/lib/productImageUrl";
 import { sameOpportunityScope } from "@/lib/opportunityScope";
@@ -28,7 +28,7 @@ type Props = {
   sourcingPlans: { selectedId: string; options: { id: string; label: string }[]; onSelect: (id: string) => void };
   busy: boolean; onRole: (id: string, role: Role) => void; onUse: (id: string, selected: boolean) => void;
   onResearch: (snapshotId: string) => void; onFindImage: (asin: string) => void; onSourcing: () => void;
-  reviewAsin: string; onShowReviews: (asin: string) => void; renderReviews: (asin: string) => React.ReactNode;
+  reviewAsin: string; onShowReviews: (asin: string, kickoff?: boolean) => void; renderReviews: (asin: string, productImage?: string | null) => React.ReactNode;
 };
 
 export default function OpportunityReferenceWorkspace({ references, images, scope, competitors, selectedIds, comparableIds, salesUnit, matches, feedback, supplierHref, sourcingPlans, busy, onRole, onUse, onResearch, onFindImage, onSourcing, reviewAsin, onShowReviews, renderReviews }: Props) {
@@ -36,18 +36,25 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
   const [filter, setFilter] = useState("current");
   const [activeId, setActiveId] = useState("");
   const inspectorRef = useRef<HTMLElement>(null);
+  const listScroll = useRef<HTMLDivElement>(null);
+  const reviewTrigger = useRef<HTMLButtonElement>(null);
+  const readerHeading = useRef<HTMLHeadingElement>(null);
+  const returnPosition = useRef<{ page: number; list: number } | null>(null);
   const offers = new Map(competitors.map((row) => [row.asin, row]));
-  const rows = references.flatMap((row) => {
+  const allRows = references.map((row) => {
     const current = sameOpportunityScope(row.scope, scope);
-    if (filter === "history" ? current : !current || filter !== "current" && row.role !== filter) return [];
-    const query = search.trim().toLowerCase();
-    if (query && !`${row.asin} ${row.title || ""} ${row.brand || ""}`.toLowerCase().includes(query)) return [];
     const archived = current ? images[row.asin] : undefined;
     const rawImage = row.source_type === "OBSERVED" && productImageUrl(row.main_image_url, "amazon") ? row.main_image_url : archived?.url;
     const imageSource = rawImage === row.main_image_url ? row.research_result_id : archived?.snapshot_id;
-    return [{ ...row, current, rawImage, imageSource, offer: current ? offers.get(row.asin) : undefined }];
+    return { ...row, current, rawImage, imageSource, offer: current ? offers.get(row.asin) : undefined };
   });
-  const current = rows.find((row) => row.asin === reviewAsin && row.current && row.role !== "excluded") ?? rows.find((row) => row.reference_id === activeId) ?? rows[0];
+  const query = search.trim().toLowerCase();
+  const rows = allRows.filter(row => {
+    const matchesRole = filter === "history" ? !row.current : row.current && (filter === "current" || row.role === filter);
+    return matchesRole && `${row.asin} ${row.title || ""} ${row.brand || ""}`.toLowerCase().includes(query);
+  });
+  const reviewRows = allRows.filter(row => row.current && row.role !== "excluded");
+  const current = reviewRows.find(row => row.asin === reviewAsin) ?? rows.find((row) => row.reference_id === activeId) ?? rows[0];
   const price = current?.offer?.price;
   const history = current?.offer?.price_history || [];
   const cues = current?.current ? feedback.filter((item) => item.asins.includes(current.asin)).slice(0, 2) : [];
@@ -61,6 +68,43 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
     ? [row.offer.price.price_min_usd] : []).sort((a, b) => a - b);
   const median = observed.length ? (observed[Math.floor((observed.length - 1) / 2)] + observed[Math.floor(observed.length / 2)]) / 2 : null;
   const usd = (value: number) => new Intl.NumberFormat("en-US", {style:"currency", currency:"USD"}).format(value);
+  if (canSource && current.asin === reviewAsin) {
+    return <div id="opportunity-references" tabIndex={-1} className="review-workspace">
+      <header className="review-workspace-heading">
+        <h2 ref={readerHeading} tabIndex={-1}>商品评论分析</h2>
+        <select className="field" aria-label="切换报告商品" value={current.reference_id} onChange={event => {
+          const next = reviewRows.find(row => row.reference_id === event.target.value);
+          if (next) { setActiveId(next.reference_id); onShowReviews(next.asin, false); }
+        }}>
+          {reviewRows.map(row =>
+            <option key={row.reference_id} value={row.reference_id}>{row.title || row.asin}{row.title && ` · ${row.asin}`}</option>)}
+        </select>
+        <button type="button" className="btn-light" onClick={() => {
+          setActiveId(current.reference_id);
+          if (!rows.some(row => row.reference_id === current.reference_id)) {
+            setSearch("");
+            setFilter("current");
+          }
+          onShowReviews("");
+          requestAnimationFrame(() => {
+            const saved = returnPosition.current;
+            reviewTrigger.current?.focus({ preventScroll: true });
+            if (saved) {
+              if (listScroll.current) listScroll.current.scrollTop = saved.list;
+              window.scrollTo(0, saved.page);
+            } else {
+              inspectorRef.current?.scrollIntoView({ block: "start" });
+            }
+          });
+        }}><ArrowLeft size={16} aria-hidden="true" />返回商品列表</button>
+      </header>
+      {renderReviews(current.asin, current.rawImage)}
+      <div className="review-use">
+        <span>{used ? "此商品已用于当前方案" : "选择此商品后，可将评论依据加入方案草稿。"}</span>
+        <button type="button" className="btn-light" disabled={busy} onClick={() => onUse(current.reference_id, !used)}>{used ? "从方案移除" : "用于方案"}</button>
+      </div>
+    </div>;
+  }
   return <div id="opportunity-references" tabIndex={-1} className="reference-workspace">
     <section aria-labelledby="reference-table-title" className="reference-list">
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
@@ -77,13 +121,13 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
         <span>{comparable.length ? `${observed.length}/${comparable.length} 个可比竞品有近期报价` : "暂无已核对的可比竞品"}</span>
         {median !== null && <span>报价下限中位数 {usd(median)} · {usd(observed[0])}–{usd(observed[observed.length - 1])} · 不含运费</span>}
       </p>}
-      <div className="reference-table-scroll">
+      <div ref={listScroll} className="reference-table-scroll">
         <table className="reference-table">
           <thead><tr><th scope="col">商品 / ASIN</th><th scope="col">报价</th><th scope="col">类型</th></tr></thead>
           <tbody>{rows.map((row) => <tr key={row.reference_id} data-active={row.reference_id === current?.reference_id}>
             <td><button type="button" aria-pressed={row.reference_id === current?.reference_id} onClick={() => {
               setActiveId(row.reference_id);
-              if (reviewAsin && row.asin !== reviewAsin) onShowReviews("");
+              if (reviewAsin) onShowReviews("");
               if (window.matchMedia("(max-width: 820px)").matches) requestAnimationFrame(() => {
                 inspectorRef.current?.scrollIntoView({ block: "start" });
                 inspectorRef.current?.focus({ preventScroll: true });
@@ -143,10 +187,15 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
         </section>}
         <div className="mt-4 flex flex-wrap items-end gap-3">
           <button type="button" className={used ? "btn-light" : "btn-dark"} disabled={busy || current.role === "excluded" || !current.current} onClick={() => onUse(current.reference_id, !used)}>{used ? "从方案移除" : "用于方案"}</button>
-          {canSource && <button type="button" className="btn-light" aria-expanded={reviewAsin === current.asin} onClick={() => {
+          {canSource && <button ref={reviewTrigger} type="button" className="btn-light" onClick={() => {
+            returnPosition.current = { page: window.scrollY, list: listScroll.current?.scrollTop || 0 };
             setActiveId(current.reference_id);
-            onShowReviews(reviewAsin === current.asin ? "" : current.asin);
-          }}>{reviewAsin === current.asin ? "收起报告" : "生成评论分析"}</button>}
+            onShowReviews(current.asin);
+            requestAnimationFrame(() => {
+              readerHeading.current?.scrollIntoView({ block: "start" });
+              readerHeading.current?.focus({ preventScroll: true });
+            });
+          }}>生成评论分析</button>}
           {canSource && sourcingPlans.options.length > 0 && <label className="min-w-0 max-w-full text-xs text-slate-600">找货方案
             <select className="field mt-1 max-w-full" value={sourcingPlans.selectedId} disabled={busy} onChange={(event) => sourcingPlans.onSelect(event.target.value)}>
               <option value="">暂不指定方案</option>
@@ -158,7 +207,6 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
             {Object.entries(roles).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select></label>
         </div>
-        {canSource && reviewAsin === current.asin && <div className="mt-4">{renderReviews(current.asin)}</div>}
       </> : <p className="py-6 text-sm text-slate-600">选择列表中的商品，查看主图、报价和来源。</p>}
     </section>
   </div>;

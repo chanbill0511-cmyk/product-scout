@@ -127,9 +127,9 @@ export default function OpportunityDetail() {
     locationOwner.current=opId;
     window.history.replaceState(window.history.state,"",opportunityLocationHref(opId,location,query.toString()));
   };
-  const showReviews = (asin: string) => {
+  const showReviews = (asin: string, kickoff = true) => {
     setReviewAsin(asin);
-    setReviewKickoff(asin ? 1 : 0);
+    setReviewKickoff(asin && kickoff ? 1 : 0);
     const current = new URL(window.location.href);
     if (asin) current.searchParams.set("review_asin", asin);
     else {
@@ -613,12 +613,16 @@ export default function OpportunityDetail() {
       setNotice("方案版本已保存");
     }
   };
+  const readingReview = tab === "references" && !!reviewAsin && refs.some((ref: any) =>
+    ref.asin === reviewAsin && ref.role !== "excluded" && sameOpportunityScope(ref.scope, o.research_scope));
   return (
     <main className="app-page mx-auto max-w-[1440px]">
       <p className="flex flex-wrap items-center gap-2 text-sm text-slate-600">
         <Link href="/opportunities" className="text-primary-700">市场机会</Link><span aria-hidden="true">/</span><span>美国站</span>
         <span>· {o.status === "archived" ? "已归档" : o.status === "watch" ? "观察中" : "进行中"}</span>
+        {readingReview && <span>· {o.keyword}</span>}
       </p>
+      <div hidden={readingReview}>
       <div className="mt-2 flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="mt-1 text-3xl font-semibold">{o.keyword}</h1>
@@ -635,6 +639,7 @@ export default function OpportunityDetail() {
         versionId={screeningVersion?.version_id} target={screeningVersion?.target_price_usd ?? o.target_price_min}
         fulfillment={o.fulfillment} busy={busy} onSave={data => write("/profit-screen", data)} />}
         <OpportunitySettings opportunity={o} write={write} />
+      </div>
       {error && (
         <p
           role="alert"
@@ -706,8 +711,8 @@ export default function OpportunityDetail() {
             onFindImage={(objectAsin) => openOpportunityNextStep("COMPETITOR_PRICE_MISSING", `cover:${objectAsin}`)}
             reviewAsin={reviewAsin}
             onShowReviews={showReviews}
-            renderReviews={(objectAsin) => <OpportunityOfficialReview key={`${opId}:${objectAsin}`} asin={objectAsin}
-              opportunityId={opId} kickoff={reviewKickoff} busy={busy || reuseBusy || conflict} write={write} onReload={load} onClose={() => showReviews("")}
+            renderReviews={(objectAsin, productImage) => <OpportunityOfficialReview key={`${opId}:${objectAsin}`} asin={objectAsin}
+              opportunityId={opId} kickoff={reviewKickoff} busy={busy || reuseBusy || conflict} write={write} onReload={load} productImage={productImage}
               onAdopt={refs.some((ref: any) => ref.asin === objectAsin && refIds.includes(ref.reference_id)) ? addTopicSelection : undefined}
               selectedTopics={topicSelections} />}
             onSourcing={() => openOpportunityNextStep("SOURCE_MISSING")}
@@ -718,6 +723,7 @@ export default function OpportunityDetail() {
               onSelect: selectVersion,
             }}
           />
+          <div hidden={readingReview} className="space-y-5">
           <div className="grid gap-3 sm:grid-cols-[1fr_160px_auto]">
             <label>
               <span className="text-xs">ASIN</span>
@@ -780,6 +786,7 @@ export default function OpportunityDetail() {
             <Link href={opportunityToolHref("/review-analyzer")} className="text-blue-700">
               独立评论分析
             </Link>
+          </div>
           </div>
         </section>
       )}

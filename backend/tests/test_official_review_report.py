@@ -115,3 +115,26 @@ def test_single_mention_does_not_become_a_headline_pain_point(tmp_path):
     assert report["pain_points"][0]["priority"] == []
     assert report["pain_points"][0]["percentage"] == 25
     assert report["can_generate"]
+
+
+def test_dimensions_keep_opposed_signals_weak_counts_periods_and_source_scope(tmp_path):
+    review = feedback()
+    positive = review["topics"][0]
+    review["topics"].append({**positive, "sentiment": "negative", "index": 5, "evidence_id": "single",
+                             "metrics": {"asin": {"numberOfMentions": 1}}})
+    review["trends"] = [{"topic": positive["topic"], "sentiment": "positive", "evidence_id": "trend",
+                         "observed_at": positive["observed_at"], "points": [
+                             {"start": "2026-08-01", "end": "2026-08-31", "value": 0},
+                             {"start": "2026-10-01", "end": "2026-10-31", "value": 10}]}]
+    report = reports.read_report(SelectionDB(tmp_path / "report.db"), "owner", ["cred", {}], review)
+    themes, mixed, weak, trends, category, context = report["dimensions"]
+    assert "999" not in str(themes) and len(mixed["entries"]) == 1
+    assert "17 次" in mixed["entries"][0]["text"] and "1 次" in mixed["entries"][0]["text"]
+    assert [(s["id"], s["index"], s["sentiment"]) for s in mixed["entries"][0]["sources"]] == [
+        (positive["evidence_id"], 0, "positive"), ("single", 5, "negative"),
+    ]
+    assert weak["entries"][0]["sources"][0]["id"] == "single"
+    assert "为 0%" in trends["entries"][0]["text"] and trends["entries"][0]["sources"][0]["id"] == "trend"
+    assert not context["entries"] and not category["entries"]
+    review["topics"][-1]["historical"] = True
+    assert not reports._render(review)["dimensions"][1]["entries"]

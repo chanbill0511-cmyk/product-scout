@@ -90,8 +90,7 @@ def official_cloud_options(owner=Depends(require_owner)):
     return APIResponse(data=cloud_analysis.cloud_options(), source="manual")
 
 
-@router.post("/official/cloud-analysis")
-async def official_cloud_analysis(req: cloud_analysis.CloudAnalysisRequest, owner=Depends(require_owner)):
+def _confirmed_cloud_config(req):
     if not req.confirmed:
         raise HTTPException(422, detail={"code": "CLOUD_ANALYSIS_CONFIRMATION_REQUIRED"})
     if cloud_analysis.external_calls_disabled():
@@ -101,8 +100,39 @@ async def official_cloud_analysis(req: cloud_analysis.CloudAnalysisRequest, owne
         raise HTTPException(503, detail={"code": "DEEPSEEK_NOT_CONFIGURED"})
     if req.expected_model != config.model:
         raise HTTPException(409, detail={"code": "CLOUD_MODEL_CHANGED"})
+    return config
+
+
+@router.post("/official/cloud-analysis")
+async def official_cloud_analysis(req: cloud_analysis.CloudAnalysisRequest, owner=Depends(require_owner)):
+    config = _confirmed_cloud_config(req)
     try:
         result = await cloud_analysis.build_cloud_validation_plan(req, config)
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
+        raise HTTPException(502, detail={"code": "CLOUD_ANALYSIS_UNAVAILABLE"}) from exc
+    return APIResponse(data=result, source="derived")
+
+
+@router.post("/samples/preview")
+def sample_preview(req: cloud_analysis.ManualSamples, owner=Depends(require_owner)):
+    try:
+        payload, preview_id = cloud_analysis.prepare_samples(req)
+    except ValueError as exc:
+        raise HTTPException(422, detail={"code": "EMPTY_REVIEW_SAMPLE"}) from exc
+    return APIResponse(data={**payload, "preview_id": preview_id}, source="manual")
+
+
+@router.post("/samples/cloud-analysis")
+async def sample_cloud_analysis(req: cloud_analysis.ConfirmedSamples, owner=Depends(require_owner)):
+    config = _confirmed_cloud_config(req)
+    try:
+        payload, preview_id = cloud_analysis.prepare_samples(req)
+    except ValueError as exc:
+        raise HTTPException(422, detail={"code": "EMPTY_REVIEW_SAMPLE"}) from exc
+    if preview_id != req.preview_id:
+        raise HTTPException(409, detail={"code": "REVIEW_SAMPLE_PREVIEW_CHANGED"})
+    try:
+        result = await cloud_analysis.analyze_samples(payload, config)
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as exc:
         raise HTTPException(502, detail={"code": "CLOUD_ANALYSIS_UNAVAILABLE"}) from exc
     return APIResponse(data=result, source="derived")
