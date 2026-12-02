@@ -32,6 +32,7 @@ export function officialReviewMarkdown(report: OfficialReport, returns: Official
       if (item.hypothesis) lines.push(`- 待验证解释　${clean(item.hypothesis)}`);
       lines.push(`- 怎么验　${clean(item.action)}`);
       if (item.decision) lines.push(`- 验完怎么决定　${clean(item.decision)}`);
+      if (item.proposed_test_parameters) lines.push("- 以上数值为 AI 建议的验样条件。");
       lines.push(`- 来源　${item.refs.map(id => {
         const row = byId.get(id);
         if (!row) return "待核对";

@@ -10,7 +10,8 @@ type Preview = { preview_id: string; model: string; enabled: boolean; configured
 const base = "/api/v1/review-analyzer/official/insights";
 const rejectionLabels: Record<string, string> = {
   field_shape: "分析字段缺失或格式错误", missing_reference: "未填写线索编号",
-  unknown_reference: "线索编号无效", numeric_claim: "含未提供的数字或比例",
+  unknown_reference: "线索编号无效", numeric_claim: "含无依据的数字或统计结论",
+  invalid_test_parameter: "数字缺少明确的验样步骤或单位",
   duplicate: "内容重复", tradeoff_dimensions: "设计取舍仅引用单一维度",
 };
 const rejectionSummary = (counts?: Record<string, number>) => Object.entries(rejectionLabels)

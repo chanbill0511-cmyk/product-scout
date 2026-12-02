@@ -131,8 +131,8 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
             finding = {"kind": "设计取舍", "title": "核对“取用”和稳定性的取舍",
                        "observation": "收纳和稳定性是独立线索，可能在满载取用时相互影响。",
                        "hypothesis": "若常用较重物品集中在一侧，取出时的侧向作用可能带动底座。",
-                       "action": "1. 在同一台面上对照均匀与偏侧装载。\n2、逐件取出并记录底座位移。",
-                       "decision": "若偏侧装载可稳定取出则保留格位设计，否则先调整底座或重物格布局。",
+                       "action": "1. 在同一台面上对照加载２kg与500g。\n2、静置24小时再逐件取出并记录底座位移。",
+                       "decision": "若在2kg偏侧加载下重复10次取放后仍稳固则保留格位，否则先调整底座。",
                        "support": "，".join(f" [{key.lower()}] " for key in support),
                        "extra_provider_field": "不展示"}
             if len(calls) == 1:
@@ -144,7 +144,9 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
                 return json.dumps({"findings": [
                     {**finding, "support": ["S999"]}, {**finding, "support": []},
                     {**finding, "support": [support[0]]}, {**finding, "observation": "有 90% 的买家提出类似反馈。"},
-                    {**finding, "action": None},
+                    {**finding, "action": None}, {**finding, "action": "有九成买家反馈掉落，建议做挂载验证。"},
+                    {**finding, "action": "请把样品编号 8848 放入清单，并对照空载表现。"},
+                    {**finding, "action": "这个样品可承重2kg，请按实测条件再验证。"},
                 ]})
             return json.dumps({"findings": [{
                 "kind": "使用情境", "title": "高频取用的模拟使用",
@@ -179,7 +181,8 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
     invalid = client.post("/official/insights", json=dict(run, confirmed=True))
     assert invalid.status_code == 502
     assert invalid.json()["detail"] == {"code": "CLOUD_EVIDENCE_INSUFFICIENT", "rejections": {
-        "unknown_reference": 1, "missing_reference": 1, "tradeoff_dimensions": 1, "numeric_claim": 1, "field_shape": 1,
+        "unknown_reference": 1, "missing_reference": 1, "tradeoff_dimensions": 1, "numeric_claim": 3, "field_shape": 1,
+        "invalid_test_parameter": 1,
     }}
     assert client.get("/official", params={"asin": request["asin"]}).json()["data"]["insights"]["version"] == 1
     response = client.post("/official/insights", json=dict(run, confirmed=True))
@@ -189,9 +192,11 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
     assert result["partial"] is True and len(result["findings"]) == 2
     assert result["findings"][0]["kind"] == "设计取舍"
     assert result["findings"][0]["action"].startswith("在同一台面")
+    assert "静置24小时" in result["findings"][0]["action"]
+    assert result["findings"][0]["proposed_test_parameters"] is True
     assert result["rejections"] == {"unknown_reference": 1}
     assert "extra_provider_field" not in result["findings"][0]
-    assert "偏侧装载" in result["findings"][0]["decision"]
+    assert "重复10次" in result["findings"][0]["decision"]
     assert client.get("/official", params={"asin": request["asin"]}).json()["data"]["insights"] == result
     assert client.post("/official/insights", json=dict(run, confirmed=True)).status_code == 200
     assert calls == [{"signals": preview["signals"], "context": preview["context"]}] * 4

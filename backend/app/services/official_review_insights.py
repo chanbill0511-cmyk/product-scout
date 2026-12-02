@@ -239,7 +239,9 @@ async def _call_cloud(config, payload, refs):
         "其余有依据时给原因假设、使用情境。描述用户任务、物理或操作机理、在哪个使用环节发生，避免编造用户群、结构、评论原文和统计。"
         "每项的 observation 解释关联的线索，hypothesis 解释条件和机制，action 写明用什么、怎么对照、观察什么，"
         "decision 写出测试出现不同结果时应保留或改规格、改说明、继续观察的条件。"
-        "support 必须是提供的编号数组。正文避免统计数字、百分比和评论原文，用一段简明中文分别写每个字段。"
+        "support 必须是提供的编号数组。标题、观察和原因假设只用定性文字。"
+        "action 或 decision 可以提出有单位的测试条件，例如建议静置24小时再挂载2千克做对照，或若重复10次后仍松动则调整结构。"
+        "具体数值只能是待执行的验样条件。所有字段都禁止编造商品规格、销量、评论数量、评分或百分比。"
         '仅返回 JSON：{"findings":[{"kind":"设计取舍","title":"选品判断","observation":"线索和局限",'
         '"hypothesis":"条件和机制","action":"测试操作","decision":"结果如何改变决策","support":["S1","S2"]}]}。'
     )
@@ -276,6 +278,39 @@ async def _call_cloud(config, payload, refs):
 
 _FINDING_TEXT = ("title", "observation", "hypothesis", "action", "decision")
 _LIST_MARKER = re.compile(r"^[ \t]*(?:(?:\d{1,2})[.、)）．:：]|[（(]\d{1,2}[）)])[ \t]*(?!\d)", re.M)
+_HAS_NUMBER = re.compile(r"\d|[%％]|百分之|[一二三四五六七八九十两半]+成(?:的|以上|以下|左右|买家|用户|$)")
+_STATS_OR_SPEC = re.compile(
+    r"销量|销售额|购买量|购买率|评论数|评价数|提及量|评分|均星|星级|占比|"
+    r"百分比|退货率|发生率|故障率|通过率|标称|额定|认证|承重上限|最大承重|可承重|能承重|"
+    r"(?:官方|厂商|商家|卖家)(?:称|确认|给出)|(?:评论|评价|买家|用户)(?:显示|称|提到|反馈|报告|表示)|实测(?:证实|显示|表明)"
+)
+_TEST_CONTEXT = re.compile(
+    r"测试|试验|验样|核验|验证|试装|对照|观察|测量|实测|记录|计时|静置|等待|"
+    r"固化|晾干|加载|挂载|悬挂|挂上|承载|置于|放入|放置|装入|重复|循环|检查|施加|"
+    r"模拟|调到|调至|维持|保持|抽取|比较"
+)
+_TEST_QUANTITY = re.compile(
+    r"(?<![a-z0-9.])\d+(?:\.\d+)?(?:\s*[-–~～至]\s*\d+(?:\.\d+)?)?\s*"
+    r"(?:小时|分钟|秒钟|毫秒|秒|天|周|次|轮|组|件|套|遍|档|毫米|厘米|米|千克|公斤|克|磅|"
+    r"盎司|升|毫升|摄氏度|度|°\s*[CF]?|mm|cm|kg|lbs?|oz|ml|ms|min|sec|hr|"
+    r"g|m|h|s|l|N)(?![a-z0-9])",
+    re.I,
+)
+
+
+def _numeric_rejection(item):
+    has_test_parameters = False
+    for key in _FINDING_TEXT:
+        value = normalize("NFKC", getattr(item, key))
+        for clause in re.split(r"[。；;！!?？\n]", value):
+            if not _HAS_NUMBER.search(clause):
+                continue
+            if key not in {"action", "decision"} or _STATS_OR_SPEC.search(clause) or re.search(r"%|百分之", clause):
+                return "numeric_claim", False
+            if not _TEST_CONTEXT.search(clause) or _HAS_NUMBER.search(_TEST_QUANTITY.sub("", clause)):
+                return "invalid_test_parameter", False
+            has_test_parameters = True
+    return None, has_test_parameters
 
 
 def _support_tokens(value):
@@ -321,8 +356,9 @@ def _validate_cloud_findings(result, payload, refs):
             rejected["field_shape"] += 1
             continue
         body = [getattr(item, key) for key in _FINDING_TEXT]
-        if any(re.search(r"\d|[%％]", value) for value in body):
-            rejected["numeric_claim"] += 1
+        rejection, has_test_parameters = _numeric_rejection(item)
+        if rejection:
+            rejected[rejection] += 1
             continue
         normalized = [re.sub(r"\W", "", value) for value in body]
         if len(set(normalized)) != len(normalized) or normalized[0] in seen_titles:
@@ -333,6 +369,7 @@ def _validate_cloud_findings(result, payload, refs):
             continue
         seen_titles.add(normalized[0])
         findings.append({**item.model_dump(exclude={"support"}),
+                         **({"proposed_test_parameters": True} if has_test_parameters else {}),
                          "refs": list(dict.fromkeys(row for key in support for row in refs[key]))})
     findings.sort(key=lambda entry: entry["kind"] != "设计取舍")
     if not findings:
