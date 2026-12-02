@@ -1,15 +1,14 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { ArrowRight, MessageSquare, Sparkles } from "lucide-react";
 import CloudReviewAnalysis from "@/components/candidate/CloudReviewAnalysis";
 import type { FindingSelection } from "@/components/candidate/CloudReviewReportView";
 import OfficialReviewCloud from "./OfficialReviewCloud";
 import { DeepFindings, OfficialSources, ProductOverview, RiskCards, TopicBoards, TrendsAndReturns, evidenceLabels,
   type CloudInsights, type OfficialReport, type OfficialTopic } from "./OfficialReviewDetails";
-import { officialReviewMarkdown, officialReviewTitle } from "./officialReviewExport";
-import { apiRequest } from "@/lib/api";
+import { officialReviewMarkdown } from "./officialReviewExport";
+import { apiFetch, apiRequest } from "@/lib/api";
 import { formatOfficialTopicMetrics } from "@/lib/officialTopicMetrics";
 import { jobPath, opportunityError, useDiscoveryJob } from "@/lib/useDiscoveryJob";
 
@@ -110,7 +109,8 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
   const [report, setReport] = useState<Report | null>(null);
   const [cloud, setCloud] = useState<CloudInsights | null>(null);
   const [sourceFilter, setSourceFilter] = useState<string[]>([]);
-  const [printing, setPrinting] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
   const [readError, setReadError] = useState("");
   const [reading, setReading] = useState(Boolean(scope));
   const [generating, setGenerating] = useState(false);
@@ -157,13 +157,6 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
     return () => abort.abort();
   }, [scopeKey, retry]);
   useEffect(() => () => localAI.current?.abort(), []);
-  useEffect(() => {
-    if (!printing) return;
-    const finished = () => setPrinting(false);
-    window.addEventListener("afterprint", finished);
-    const frame = requestAnimationFrame(() => window.print());
-    return () => { cancelAnimationFrame(frame); window.removeEventListener("afterprint", finished); };
-  }, [printing]);
 
   async function generate(activeReport: Report) {
     if (!scope || localAI.current) return;
@@ -231,12 +224,31 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
     setSourceFilter(ids);
     changeSection("evidence");
   };
-  function download() {
-    if (!report) return;
-    const url = URL.createObjectURL(new Blob([officialReviewMarkdown(report, returnTopics, cloud)], { type: "text/markdown;charset=utf-8" }));
-    const anchor = document.createElement("a");
-    anchor.href = url; anchor.download = `ProductScout-${cloud?.version === 2 ? "deepseek-review" : "official-review"}-${asin}.md`; anchor.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  async function download(format: "md" | "pdf") {
+    if (!report || exporting) return;
+    const markdown = officialReviewMarkdown(report, returnTopics, cloud);
+    const analyzed = cloud?.version === 2;
+    setExportError("");
+    if (format === "pdf") setExporting(true);
+    try {
+      const file = format === "md" ? new Blob([markdown], { type: "text/markdown;charset=utf-8" }) :
+        await apiFetch(path + "/export/pdf", {
+          method: "POST", body: JSON.stringify({ asin, cloud: analyzed, markdown }),
+        }).then(response => response.blob());
+      if (format === "pdf" && file.type !== "application/pdf") throw new Error("Unexpected PDF response");
+      const url = URL.createObjectURL(file);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `ProductScout-${analyzed ? "deepseek" : "official"}-review-${asin}.${format}`;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch {
+      setExportError("导出失败，稍后可再次下载。");
+    } finally {
+      if (format === "pdf") setExporting(false);
+    }
   }
   return <section id="opportunity-feedback" tabIndex={-1} className="review-reader min-w-0" aria-label={`官方评论分析 ${asin}`}>
     <header className="space-y-3">
@@ -277,9 +289,10 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
             {generating ? "正在生成 AI 报告…" : report?.model_state === "unavailable" ? "重试 AI 分析" : "生成评论分析"}
           </button>}
           {report && <button type="button" className="review-recheck" disabled={busy} onClick={() => void begin(true)}>重新核对官方证据</button>}
-          {report && <><button type="button" className="btn-light" disabled={reading} onClick={download}>
+          {report && <><button type="button" className="btn-light" disabled={reading || exporting} onClick={() => void download("md")}>
             {cloud?.version === 2 ? "导出 DeepSeek 报告" : "导出本机报告"} · Markdown</button>
-            <button type="button" className="btn-light" disabled={reading} onClick={() => setPrinting(true)}>打印／保存 PDF</button></>}
+            <button type="button" className="btn-light" disabled={reading || exporting} onClick={() => void download("pdf")}>
+              {exporting ? "正在生成 PDF…" : "下载 PDF"}</button></>}
           {actions}
         </div>
       </div>
@@ -287,6 +300,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
         {pending ? "后台正在核对商品评价。完成后会继续生成报告。" : generating ? "本地模型正在归纳卖点、痛点和核验动作。" : "正在读取已归档证据…"}
       </p>}
       {actionError && <p role="alert" className="text-xs text-amber-800">{actionError}</p>}
+      {exportError && <p role="alert" className="text-xs text-amber-800">{exportError}</p>}
       {readError && <p role="alert" className="text-xs text-amber-800">{readError} <button className="underline" type="button" onClick={() => setRetry(value => value + 1)}>重读证据</button></p>}
       {!report && !busy && !actionError && <p className="text-xs text-slate-600">生成后可查看商品卖点、主要痛点和验证方向。</p>}
       {report?.model_state === "unavailable" && <p role="status" className="text-xs text-amber-800">本地模型暂未返回可用报告，当前展示官方证据快览。</p>}
@@ -341,17 +355,6 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
           <OfficialSources report={report} filter={sourceFilter} clearFilter={() => setSourceFilter([])} />
         </div>}
       </div>
-      {printing && createPortal(<article className="official-review-print space-y-4">
-        <header><h1 className="text-2xl font-semibold">{officialReviewTitle(cloud)}</h1>
-          <p className="text-xs">ProductScout · Amazon 美国站 · 快照 {report.snapshot_id}</p></header>
-        <ProductOverview product={report.product} asin={asin} />
-        <p className="font-semibold">{report.summary}</p>
-        <DeepFindings report={report} cloud={cloud} />
-        <RiskCards report={report} concise />
-        <TopicBoards report={report} printing />
-        <TrendsAndReturns report={report} returns={returnTopics} printing />
-        <OfficialSources report={report} filter={[]} />
-      </article>, document.body)}
     </>}
     <div className="mt-4"><CloudReviewAnalysis key={`${scope?.opportunity_id || ""}:${asin}`} asin={asin} opportunityId={scope?.opportunity_id} onAdopt={onCloudAdopt} selected={selectedCloud} /></div>
   </section>;

@@ -1,5 +1,6 @@
 import json
 
+import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -118,7 +119,8 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
         def __init__(self, _):
             pass
 
-        async def chat(self, messages, system, *, json_output):
+        async def chat(self, messages, system, *, json_output, raise_http_errors):
+            assert json_output and raise_http_errors
             sent = json.loads(messages[0]["content"])
             calls.append(sent)
             assert all(set(item) == {"id", "dimension", "cue"} for item in sent["signals"])
@@ -126,22 +128,26 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
             assert "Organizing Capabilities" not in str(sent)
             assert "numberOfMentions" not in str(sent)
             support = list({signal["dimension"]: signal["id"] for signal in sent["signals"]}.values())
-            finding = {"kind": "设计取舍", "title": "核对取用和稳定性的取舍",
+            finding = {"kind": "设计取舍", "title": "核对“取用”和稳定性的取舍",
                        "observation": "收纳和稳定性是独立线索，可能在满载取用时相互影响。",
                        "hypothesis": "若常用较重物品集中在一侧，取出时的侧向作用可能带动底座。",
                        "action": "在同一台面上对照均匀与偏侧装载，逐件取出并记录底座位移。",
                        "decision": "若偏侧装载可稳定取出则保留格位设计，否则先调整底座或重物格布局。",
-                       "support": support}
+                       "support": [f" {key.lower()} " for key in support],
+                       "extra_provider_field": "不展示"}
             if len(calls) == 1:
-                return json.dumps({"findings": [finding]})  # A single card is insufficient for a multi-dimension run.
-            return json.dumps({"findings": [finding, {
+                request = httpx.Request("POST", "https://api.deepseek.com/chat/completions")
+                httpx.Response(402, request=request).raise_for_status()
+            if len(calls) == 2:
+                return "   "
+            return json.dumps({"findings": [{
                 "kind": "使用情境", "title": "高频取用的模拟使用",
                 "observation": "收纳主题提示有必要单独检验常用小件的取放体验。",
                 "hypothesis": "取用路径被相邻物品占据时，分类收纳的优势可能会减弱。",
                 "action": "装入常用物与备用物并模拟单手取放，记录是否必须腾挪邻格。",
                 "decision": "若取放反复碰到邻格，调整开口方向；否则保留现有布置。",
                 "support": [support[0]],
-            }]})
+            }, finding, {**finding, "support": ["S999"]}]})
 
     monkeypatch.setattr(deep, "DeepSeekProvider", Provider)
     monkeypatch.setattr(cloud, "deepseek_config", lambda: config)
@@ -160,13 +166,37 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
     assert client.post("/official/insights", json=dict(run, confirmed=True, preview_id="f"*64)).status_code == 409
     assert not calls
     assert preview["context"] == "浴室台面收纳"
-    assert client.post("/official/insights", json=dict(run, confirmed=True)).status_code == 502
+    declined = client.post("/official/insights", json=dict(run, confirmed=True))
+    assert declined.status_code == 402 and declined.json()["detail"]["code"] == "CLOUD_BALANCE_REQUIRED"
+    empty = client.post("/official/insights", json=dict(run, confirmed=True))
+    assert empty.status_code == 502 and empty.json()["detail"]["code"] == "CLOUD_RESPONSE_EMPTY"
     assert client.get("/official", params={"asin": request["asin"]}).json()["data"]["insights"]["version"] == 1
     response = client.post("/official/insights", json=dict(run, confirmed=True))
     assert response.status_code == 200
     result = response.json()["data"]
     assert result["version"] == 2 and len(result["findings"][0]["refs"]) == 2
+    assert result["partial"] is True and len(result["findings"]) == 2
+    assert result["findings"][0]["kind"] == "设计取舍"
+    assert "extra_provider_field" not in result["findings"][0]
     assert "偏侧装载" in result["findings"][0]["decision"]
     assert client.get("/official", params={"asin": request["asin"]}).json()["data"]["insights"] == result
     assert client.post("/official/insights", json=dict(run, confirmed=True)).status_code == 200
-    assert calls == [{"signals": preview["signals"], "context": preview["context"]}] * 2
+    assert calls == [{"signals": preview["signals"], "context": preview["context"]}] * 3
+
+
+def test_official_pdf_download_requires_owner_and_returns_an_attachment():
+    app = FastAPI()
+    app.include_router(review_analyzer.router)
+    client = TestClient(app)
+    url = "/official/export/pdf"
+    request = {"asin": "B0FYLYCM5X", "cloud": True,
+               "markdown": "# 官方评论报告\n\n## DeepSeek 深度分析\n\n验完怎么决定\n"}
+    assert client.post(url, json=request).status_code == 401
+    app.dependency_overrides[review_analyzer.require_owner] = lambda: object()
+    response = client.post(url, json=request)
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "application/pdf"
+    assert response.headers["content-disposition"] == 'attachment; filename="ProductScout-deepseek-review-B0FYLYCM5X.pdf"'
+    assert response.headers["cache-control"] == "no-store"
+    assert response.content.startswith(b"%PDF-")
+    assert client.post(url, json={**request, "asin": "../../../secret"}).status_code == 422

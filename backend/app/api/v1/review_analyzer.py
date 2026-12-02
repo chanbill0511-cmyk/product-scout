@@ -1,8 +1,10 @@
 """AI 评论分析 API"""
 import json
+import logging
 from typing import Annotated, Optional
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from app.api.v1.auth import require_owner
 from app.api.v1.cloud_review_reports import router as research_reports_router
@@ -13,12 +15,14 @@ from app.services.ai_task_service import ai_task_service
 from app.services.amazon_research_jobs import amazon_research_jobs
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
 from app.services.official_review_reports import generate_report, read_report
+from app.services.official_review_pdf import render_pdf
 from app.services import official_review_insights as deep_insights
 from app.services.amazon_market_research_service import digest
 from app.services import review_cloud_analysis as cloud_analysis
 from app.services.opportunity_review_insights import catalog_feedback, opportunity_feedback, standalone_feedback, summarize_feedback
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 router.include_router(research_reports_router)
 
 OpportunityId = Annotated[str, Field(min_length=1, max_length=100)]
@@ -124,9 +128,25 @@ async def official_insights(req: OfficialInsightRun, owner=Depends(require_owner
         raise HTTPException(422, detail={"code": "REVIEW_SIGNAL_UNAVAILABLE"})
     try:
         data = await deep_insights.generate_cloud(opportunity_discovery_jobs.db, report, config, still_current)
-    except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-        raise HTTPException(502, detail={"code": "CLOUD_ANALYSIS_UNAVAILABLE"}) from exc
+    except deep_insights.OfficialCloudError as exc:
+        logger.warning("Official review analysis failed: %s", exc.code)
+        raise HTTPException(exc.status, detail={"code": exc.code}) from None
     return APIResponse(data=data, source="derived")
+
+
+class OfficialPdfRequest(BaseModel):
+    asin: ASIN
+    cloud: bool = False
+    markdown: str = Field(min_length=1, max_length=160_000)
+
+
+@router.post("/official/export/pdf", response_class=Response)
+def export_official_pdf(req: OfficialPdfRequest, owner=Depends(require_owner)):
+    edition = "deepseek" if req.cloud else "official"
+    file_name = f"ProductScout-{edition}-review-{req.asin.upper()}.pdf"
+    return Response(render_pdf(req.markdown, req.asin.upper()), media_type="application/pdf",
+                    headers={"Content-Disposition": f'attachment; filename="{file_name}"',
+                             "Cache-Control": "no-store"})
 
 
 @router.post("/official/summary")

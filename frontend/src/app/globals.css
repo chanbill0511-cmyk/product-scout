@@ -143,11 +143,3 @@ body {
   .cloud-review-print table { min-width: 0; }
   .cloud-review-print { color: #17262a; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
 }
-
-.official-review-print { display: none; }
-@media print {
-  body:has(> .official-review-print) > :not(.official-review-print) { display: none !important; }
-  .official-review-print { display: block; color: #17262a; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
-  .official-review-print h1, .official-review-print h3, .official-review-print h4 { break-after: avoid; }
-  .official-review-print li { break-inside: avoid; }
-}

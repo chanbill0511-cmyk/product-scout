@@ -10,7 +10,7 @@ export function officialReviewMarkdown(report: OfficialReport, returns: Official
   const analyzed = cloud?.version === 2;
   const lines = [`# ${officialReviewTitle(cloud)}`, "",
     `${clean(product?.title || report.asin)} · ASIN ${report.asin} · Amazon 美国站`,
-    analyzed ? `DeepSeek / ${clean(cloud.model)} · ${cloud.generated_at.slice(0, 10)}` :
+    analyzed ? `DeepSeek / ${clean(cloud.model)} · ${cloud.generated_at.slice(0, 10)}${cloud.partial ? " · 已归档部分有依据的判断" : ""}` :
       "深度分析状态：未生成新版 DeepSeek 分析。本文件含本机证据与判断。",
     "", "## 选品结论", "", clean(report.summary)];
   const rows = report.topics || [];

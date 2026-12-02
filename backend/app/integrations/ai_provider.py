@@ -72,7 +72,8 @@ class DeepSeekProvider:
     def __init__(self, config: ModelConfig):
         self.config = config
 
-    async def chat(self, messages: list, system_prompt: str = "", *, json_output: bool = False) -> str:
+    async def chat(self, messages: list, system_prompt: str = "", *, json_output: bool = False,
+                   raise_http_errors: bool = False) -> str:
         import httpx
 
         formatted = []
@@ -98,6 +99,8 @@ class DeepSeekProvider:
                 },
             )
             if response.status_code != 200:
+                if raise_http_errors:
+                    response.raise_for_status()
                 return f"API 请求失败 (HTTP {response.status_code})：{response.text[:300]}"
             data = response.json()
             return data["choices"][0]["message"]["content"] or ""

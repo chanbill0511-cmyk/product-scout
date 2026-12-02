@@ -7,6 +7,7 @@ import json
 import re
 from typing import Literal
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.integrations.ai_provider import DeepSeekProvider
@@ -189,19 +190,25 @@ def cloud_input(report, *, legacy=False):
 
 
 class CloudFinding(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
     kind: Literal["设计取舍", "原因假设", "使用情境"]
-    title: str = Field(min_length=5, max_length=60)
-    observation: str = Field(min_length=14, max_length=160)
-    hypothesis: str = Field(min_length=14, max_length=220)
-    action: str = Field(min_length=14, max_length=260)
-    decision: str = Field(min_length=14, max_length=220)
+    title: str = Field(min_length=4, max_length=80)
+    observation: str = Field(min_length=8, max_length=240)
+    hypothesis: str = Field(min_length=8, max_length=320)
+    action: str = Field(min_length=8, max_length=360)
+    decision: str = Field(min_length=8, max_length=320)
     support: list[str] = Field(min_length=1, max_length=5)
 
 
 class CloudOutput(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    findings: list[CloudFinding] = Field(min_length=1, max_length=8)
+    findings: list[object] = Field(min_length=1, max_length=12)
+
+
+class OfficialCloudError(Exception):
+    def __init__(self, code: str, status: int = 502):
+        self.code = code
+        self.status = status
+        super().__init__(code)
 
 
 def cloud_identity(report, config, *, legacy=False):
@@ -222,41 +229,73 @@ def read_cloud(db, report, config, *, include_legacy=True):
 
 async def _call_cloud(config, payload, refs):
     provider = DeepSeekProvider(replace(config, max_tokens=3400, temperature=0.2))
-    text = await provider.chat(
-        [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+    prompt = (
         "你是选品研究员。输入是本机归纳的体验线索，可能附通用使用场景。生成简体中文决策报告。"
-        "至少两个不同维度时，首条必须是设计取舍并引用不同维度。解释同一设计如何改善一种体验却可能损害另一种。"
+        "输出两到四条。至少两个不同维度时，提供至少一条设计取舍，并引用两个不同维度的编号。解释同一设计如何改善一种体验却可能损害另一种。"
         "同一维度有正负反馈时解释在什么条件下可能分化。低样本线索只提出验证方向。"
         "其余有依据时给原因假设、使用情境。描述用户任务、物理或操作机理、在哪个使用环节发生，避免编造用户群、结构、评论原文和统计。"
         "每项的 observation 解释关联的线索，hypothesis 解释条件和机制，action 写明用什么、怎么对照、观察什么，"
         "decision 写出测试出现不同结果时应保留或改规格、改说明、继续观察的条件。"
-        "只使用输入编号做引用，正文不写数字、百分比、引语或证据编号。禁止重复项目或用换词复述输入。"
+        "只在 support 内填写输入编号。正文避免量化数字、百分比和评论原文，用一段简明中文分别写每个字段。"
         '仅返回 JSON：{"findings":[{"kind":"设计取舍","title":"选品判断","observation":"线索和局限",'
-        '"hypothesis":"条件和机制","action":"测试操作","decision":"结果如何改变决策","support":["S1","S2"]}]}。',
-        json_output=True,
+        '"hypothesis":"条件和机制","action":"测试操作","decision":"结果如何改变决策","support":["S1","S2"]}]}。'
     )
-    result = CloudOutput.model_validate_json(text)
+    try:
+        text = await provider.chat(
+            [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}], prompt,
+            json_output=True, raise_http_errors=True,
+        )
+    except httpx.HTTPStatusError as exc:
+        status = exc.response.status_code
+        code, response_status = {
+            400: ("CLOUD_MODEL_REQUEST_REJECTED", 502),
+            401: ("CLOUD_KEY_REJECTED", 502), 403: ("CLOUD_KEY_REJECTED", 502),
+            402: ("CLOUD_BALANCE_REQUIRED", 402), 404: ("CLOUD_MODEL_REQUEST_REJECTED", 502),
+            429: ("CLOUD_RATE_LIMITED", 429),
+        }.get(status, ("CLOUD_PROVIDER_ERROR", 502))
+        raise OfficialCloudError(code, response_status) from None
+    except httpx.TimeoutException:
+        raise OfficialCloudError("CLOUD_PROVIDER_TIMEOUT", 504) from None
+    except httpx.HTTPError:
+        raise OfficialCloudError("CLOUD_PROVIDER_CONNECTION_FAILED") from None
+    except (ValueError, KeyError, TypeError, IndexError):
+        raise OfficialCloudError("CLOUD_RESPONSE_UNREADABLE") from None
+
+    if not isinstance(text, str) or not text.strip():
+        raise OfficialCloudError("CLOUD_RESPONSE_EMPTY")
+    text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text, flags=re.I)
+    try:
+        result = CloudOutput.model_validate_json(text)
+    except ValueError:
+        raise OfficialCloudError("CLOUD_RESPONSE_UNREADABLE") from None
     findings = []
     dimensions = {entry["id"]: entry["dimension"] for entry in payload["signals"]}
     cross_dimension = len(set(dimensions.values())) >= 2
     seen_titles = set()
-    for item in result.findings:
+    for raw in result.findings:
+        try:
+            item = CloudFinding.model_validate(raw)
+        except ValueError:
+            continue
+        support = [key.upper() for key in item.support]
         body = [item.title, item.observation, item.hypothesis, item.action, item.decision]
-        if not set(item.support) <= refs.keys() or any(re.search(r"\d|[%％“”]", value) for value in body):
-            raise ValueError("Invalid cloud insight")
+        if not set(support) <= refs.keys() or any(re.search(r"\d|[%％]", value) for value in body):
+            continue
         normalized = [re.sub(r"\W", "", value) for value in body]
-        if any(len(value) < (5 if index == 0 else 12) for index, value in enumerate(normalized)):
-            raise ValueError("Missing cloud reasoning")
         if len(set(normalized)) != len(normalized) or normalized[0] in seen_titles:
-            raise ValueError("Repeated cloud reasoning")
+            continue
+        if item.kind == "设计取舍" and len({dimensions[key] for key in support}) < 2:
+            continue
         seen_titles.add(normalized[0])
-        if item.kind == "设计取舍" and len({dimensions[key] for key in item.support}) < 2:
-            raise ValueError("Trade-off needs evidence from different dimensions")
         findings.append({**item.model_dump(exclude={"support"}),
-                         "refs": list(dict.fromkeys(row for key in item.support for row in refs[key]))})
-    if cross_dimension and (len(findings) < 2 or findings[0]["kind"] != "设计取舍"):
-        raise ValueError("Missing cross-dimension decision")
-    return findings
+                         "refs": list(dict.fromkeys(row for key in support for row in refs[key]))})
+    findings.sort(key=lambda entry: entry["kind"] != "设计取舍")
+    if not findings:
+        raise OfficialCloudError("CLOUD_EVIDENCE_INSUFFICIENT")
+    partial = len(findings) < len(result.findings) or (
+        cross_dimension and (len(findings) < 2 or findings[0]["kind"] != "设计取舍")
+    )
+    return findings[:8], partial
 
 
 _inflight = {}
@@ -269,10 +308,11 @@ async def generate_cloud(db, report, config, still_current):
     identity = cloud_identity(report, config)
     async def execute():
         payload, refs = cloud_input(report)
-        findings = await _call_cloud(config, payload, refs)
+        findings, partial = await _call_cloud(config, payload, refs)
         still_current()
         stamp = datetime.now(timezone.utc).isoformat()
-        value = {"version": VERSION, "model": config.model, "generated_at": stamp, "findings": findings}
+        value = {"version": VERSION, "model": config.model, "generated_at": stamp, "findings": findings,
+                 "partial": partial}
         with db.write() as tx:
             row = tx.get(NAMESPACE, identity)
             if row:

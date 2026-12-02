@@ -18,7 +18,7 @@ export type TopicRow = {
   orders: string[]; evidence_level?: string; subtopics?: string[]; sources: OfficialTopic[]; trend?: Trend | null;
 };
 export type Finding = { title: string; observation?: string; hypothesis?: string; action: string; decision?: string; refs: string[]; status?: string; kind?: string };
-export type CloudInsights = { model: string; generated_at: string; findings: Finding[]; version?: number };
+export type CloudInsights = { model: string; generated_at: string; findings: Finding[]; version?: number; partial?: boolean };
 export type ReviewProduct = { asin: string; title?: string; brand?: string; class_name?: string; image?: string;
   parents?: string[]; children?: string[]; observed_at?: string; evidence_id?: string;
   price?: { state: string; price_min_usd?: number; price_max_usd?: number; observed_at?: string; source_evidence_id?: string } };
