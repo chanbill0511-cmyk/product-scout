@@ -14,6 +14,8 @@ const rejectionLabels: Record<string, string> = {
   invalid_test_parameter: "数字缺少明确的验样步骤或单位",
   duplicate: "内容重复", tradeoff_dimensions: "设计取舍仅引用单一维度",
   no_usable_analysis: "缺少可用的假设、核验动作或决策条件",
+  negative_reference_required: "原因判断缺少负向或分歧依据",
+  section_context_incomplete: "缺少该维度所需的分析内容",
 };
 const rejectionSummary = (counts?: Record<string, number>, unit = "条") => Object.entries(rejectionLabels)
   .filter(([key]) => (counts?.[key] || 0) > 0)
@@ -46,7 +48,7 @@ export default function OfficialReviewCloud({ scope, snapshot, cloud, onResult, 
   const inflight = useRef<AbortController | null>(null);
   useEffect(() => () => inflight.current?.abort(), []);
   const subject = { ...scope, snapshot_id: snapshot };
-  const analyzed = cloud?.version === 2;
+  const analyzed = cloud?.version === 3;
   const omittedFields = rejectionSummary(cloud?.omissions, "处");
   const rejectedFindings = rejectionSummary(cloud?.rejections);
 
@@ -79,12 +81,12 @@ export default function OfficialReviewCloud({ scope, snapshot, cloud, onResult, 
   return <details className="min-w-0 rounded-xl border border-teal-200 bg-white px-4 py-3" onToggle={event => {
     if (event.currentTarget.open && !preview && !analyzed) void load();
   }}>
-    <summary className="cursor-pointer text-sm font-semibold text-teal-800">{analyzed ? "DeepSeek 深度分析已生成" : "生成 DeepSeek 深度分析"}</summary>
-    <p className="mt-2 text-xs leading-relaxed text-slate-600">DeepSeek 结合下列通用体验线索分析设计取舍、可能原因和验样决策。商品 ASIN、官方主题原始名称、数值、原文与证据编号留在本机。</p>
+    <summary className="cursor-pointer text-sm font-semibold text-teal-800">{analyzed ? "DeepSeek 多维评论报告已生成" : "生成 DeepSeek 多维评论报告"}</summary>
+    <p className="mt-2 text-xs leading-relaxed text-slate-600">DeepSeek 结合下列通用体验线索分别分析差评原因、使用情境和综合取舍。商品 ASIN、官方主题原始名称、数值、原文与证据编号留在本机。</p>
     {analyzed && <p className="mt-2 text-sm">{cloud.partial ? "已归档部分有依据的判断" : "已归档"} · {cloud.model} · {cloud.generated_at.slice(0, 10)}，可在「深度洞察」查看。</p>}
     {analyzed && !!omittedFields && <p className="mt-2 text-xs text-slate-600">已保留可核对内容 · 省略字段 · {omittedFields}</p>}
     {analyzed && !!rejectedFindings && <p className="mt-2 text-xs text-slate-600">未收录的判断 · {rejectedFindings}</p>}
-    {cloud && !analyzed && <p className="mt-2 text-sm">已有历史云端验样建议，可用同一份证据生成新版深度分析。</p>}
+    {cloud && !analyzed && <p className="mt-2 text-sm">已保留旧版云端报告。可用同一份证据生成多维报告。</p>}
     {busy && <p role="status" className="mt-2 text-sm">{busy}</p>}
     {error && <p role="alert" className="mt-2 text-sm text-amber-800">{error}{" "}
       {!preview && <button type="button" className="underline" onClick={load}>重新预览</button>}{" "}
@@ -97,7 +99,7 @@ export default function OfficialReviewCloud({ scope, snapshot, cloud, onResult, 
           {preview.context && <p className="mt-2 text-xs">通用使用情境 · {preview.context}</p>}
           <ul className="my-2 flex flex-wrap gap-2 text-xs">{preview.signals.map(item =>
             <li className="rounded bg-slate-50 px-2 py-1" key={item.id}>{item.id} · {item.dimension} · {item.cue}</li>)}</ul>
-          <button className="btn-dark" type="button" disabled={!!busy} onClick={() => run("正在分析设计取舍和样品验证路径…", async signal => {
+          <button className="btn-dark" type="button" disabled={!!busy} onClick={() => run("正在生成差评原因、使用情境和综合洞察…", async signal => {
             const data = await apiRequest<CloudInsights>(base, { method: "POST", signal, body: JSON.stringify({
               ...subject, preview_id: preview.preview_id, expected_model: preview.model, confirmed: true,
             }) }, 72_000);

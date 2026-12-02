@@ -59,6 +59,7 @@ test("review exports identify the edition and put referenced decisions before ev
     "@/components/product/ProductImage": { __esModule: true, default: () => null },
     "@/lib/officialTopicMetrics": load("lib/officialTopicMetrics.ts"),
     "./OfficialReviewBrief": brief,
+    "./officialReviewPresentation": presentation,
   });
   const { officialReviewMarkdown } = load("components/candidate/officialReviewExport.ts", {
     "./OfficialReviewDetails": details, "./officialReviewPresentation": presentation,
@@ -67,6 +68,7 @@ test("review exports identify the edition and put referenced decisions before ev
   const report = { asin: "B000000001", snapshot_id: "fixture", summary: "保留分类收纳", statuses: {},
     topics: [
       { id: "fit", label: "整体尺寸", sentiment: "negative", mentions: 1, sources: [{ evidence_id: "archive-source", index: 2 }] },
+      { id: "size", label: "整体尺寸", sentiment: "positive", mentions: 8, sources: [] },
       { id: "store", label: "收纳整理", sentiment: "positive", mentions: 10, sources: [] },
       { id: "old", label: "历史提及", sentiment: "positive", historical: true, mentions: 100, sources: [] },
       { id: "unknown", label: "缺少计数", sentiment: "negative", mentions: null, sources: [] },
@@ -75,24 +77,38 @@ test("review exports identify the edition and put referenced decisions before ev
   const local = officialReviewMarkdown(report, []);
   const historic = officialReviewMarkdown(report, [], { version: 1, model: "old", findings: [decision] });
   const cloud = {
-    version: 2, model: "fixture-model", generated_at: "2026-12-02", findings: [{ ...decision, title: "先核对格位和取用空间" }],
+    version: 3, model: "fixture-model", generated_at: "2026-12-02", findings: [decision],
+    sections: {
+      causes: [{ ...decision, title: "尺寸不符的原因假设", hypothesis: "外形可能限制手部取放。" }],
+      scenarios: [{ ...decision, title: "日常收纳", scenario: "用完后整理窄台面", task: "在保持邻格物品原位时取回常用物。" }],
+      synthesis: [{ ...decision, title: "先核对格位和取用空间" }],
+    },
   };
   const enhanced = officialReviewMarkdown(report, [], cloud);
   assert.match(local, /^# 官方评论报告 · 本机证据与判断/);
   assert.match(local, /未生成新版 DeepSeek 分析/);
   assert.match(historic, /历史云端验样建议/);
-  assert.match(enhanced, /^# 官方评论报告 · DeepSeek 深度分析/);
+  assert.match(enhanced, /^# 官方评论报告 · DeepSeek 多维分析/);
   assert.match(enhanced, /验完怎么决定　拿取受阻时调整格位/);
   assert.match(enhanced, /整体尺寸（负向，archive-source#3）/);
-  const quick = enhanced.split("## 官方反馈速览")[1].split("## DeepSeek 深度分析")[0];
+  const quick = enhanced.split("## 用户反馈分布")[1].split("## 差评痛点")[0];
   assert.match(quick, /\| 正向 \| 收纳整理 \| 10 \|/);
   assert.match(quick, /\| 负向 \| 整体尺寸 \| 1 \|/);
   assert.doesNotMatch(quick, /历史提及|缺少计数/);
+  assert.match(enhanced, /\| 整体尺寸 \| 提及 8 次 \| 提及 1 次 \|/);
+  for (const heading of ["差评痛点", "评价主题表现", "常见差评问题与可能原因", "使用情境洞察", "综合洞察"]) {
+    assert.ok(enhanced.includes("## " + heading));
+  }
+  const oldEdition = officialReviewMarkdown(report, [], { ...cloud, version: 2, sections: undefined });
+  assert.match(oldEdition, /旧版归档尚未生成该维度/);
+  assert.match(oldEdition, /## 旧版云端判断/);
   assert.ok(enhanced.indexOf("先核对格位和取用空间") < enhanced.indexOf("## 证据附录"));
   const html = renderToStaticMarkup(React.createElement(brief.OfficialReviewBrief, { report, cloud }));
-  assert.match(html, /官方反馈速览/);
+  assert.match(html, /用户反馈分布/);
   assert.match(html, /width:100%/);
   assert.match(html, /width:10%/);
   assert.match(html, /展开分析过程/);
-  assert.doesNotMatch(html, /历史提及|缺少计数/);
+  assert.match(html, /正负反馈并存/);
+  assert.match(html, /用户任务/);
+  assert.doesNotMatch(html, /历史提及/);
 });

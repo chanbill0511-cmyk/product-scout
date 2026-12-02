@@ -65,6 +65,19 @@
 .nextStep strong, .details dt { display: block; font-size: .75rem; font-weight: 680; color: #336759; }
 .nextStep p, .details dd { margin-top: .09rem; font-size: .85rem; line-height: 1.65; white-space: pre-line; }
 .note { margin-top: .35rem; color: var(--report-muted); font-size: .73rem; }
+.sectionEmpty { margin-top: .6rem; color: var(--report-muted); font-size: .82rem; }
+.sectionFields { display: grid; gap: .55rem; margin-bottom: .65rem; }
+.sectionFields dt { font-size: .75rem; font-weight: 680; color: #336759; }
+.sectionFields dd { margin-top: .12rem; font-size: .86rem; line-height: 1.65; }
+.painPoints { margin-top: .6rem; }
+.painPoints li { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.55fr); gap: .7rem; border-top: 1px solid var(--report-line); padding: .65rem 0; font-size: .82rem; overflow-wrap: anywhere; }
+.painPoints small, .mixed { display: block; margin-top: .2rem; font-size: .72rem; color: var(--report-muted); }
+.mixed { color: #79552f; font-weight: 500; }
+.topicTable { width: 100%; table-layout: fixed; border-collapse: collapse; margin-top: .65rem; font-size: .81rem; overflow-wrap: anywhere; }
+.topicTable :is(th, td) { padding: .52rem .42rem; text-align: left; vertical-align: top; border-bottom: 1px solid var(--report-line); }
+.topicTable thead th { background: #edf5ef; font-size: .78rem; }
+.topicTable thead th:first-child { width: 28%; }
+.tableEvidence { display: inline-block; margin-left: .3rem; color: #245e51; font-size: .73rem; text-decoration: underline; }
 .details { margin-top: .65rem; border-top: 1px solid var(--report-line); padding-top: .45rem; }
 .details summary { display: flex; cursor: pointer; justify-content: space-between; align-items: center; color: #375e55; font-size: .8rem; }
 .details summary::-webkit-details-marker { display: none; }
@@ -75,4 +88,6 @@
 @media (max-width: 640px) {
   .hero, .columns, .cards { grid-template-columns: minmax(0, 1fr); }
   .brief { gap: 1rem; }
+  .topicTable :is(th, td) { padding: .4rem .2rem; font-size: .73rem; }
+  .painPoints li { grid-template-columns: minmax(0, 1fr); gap: .2rem; }
 }

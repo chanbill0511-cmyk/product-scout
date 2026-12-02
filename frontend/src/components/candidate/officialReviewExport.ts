@@ -1,14 +1,15 @@
-import { evidenceLabels, metricText, quoteLabel, trendPeriods, type OfficialReport, type OfficialTopic, type CloudInsights } from "./OfficialReviewDetails";
-import { cloudLead, feedbackHighlights } from "./officialReviewPresentation";
+import { evidenceLabels, quoteLabel, trendPeriods, type OfficialReport, type OfficialTopic, type CloudInsights } from "./OfficialReviewDetails";
+import { cloudLead, currentFeedback, feedbackHighlights, metricText, painPointStrength, studySections, themePerformance } from "./officialReviewPresentation";
 
 const clean = (value: string) => value.replace(/[\r\n]+/g, " ").replace(/[<>]/g, character => character === "<" ? "&lt;" : "&gt;").replace(/[|]/g, "\\|");
 
 export const officialReviewTitle = (cloud?: CloudInsights | null) =>
-  cloud?.version === 2 ? "官方评论报告 · DeepSeek 深度分析" : "官方评论报告 · 本机证据与判断";
+  cloud?.version === 3 ? "官方评论报告 · DeepSeek 多维分析" :
+    cloud?.version === 2 ? "官方评论报告 · DeepSeek 深度分析" : "官方评论报告 · 本机证据与判断";
 
 export function officialReviewMarkdown(report: OfficialReport, returns: OfficialTopic[], cloud?: CloudInsights | null) {
   const product = report.product;
-  const analyzed = cloud?.version === 2;
+  const analyzed = cloud?.version === 2 || cloud?.version === 3;
   const lines = [`# ${officialReviewTitle(cloud)}`, "",
     `${clean(product?.title || report.asin)} · ASIN ${report.asin} · Amazon 美国站`,
     analyzed ? `DeepSeek / ${clean(cloud.model)} · ${cloud.generated_at.slice(0, 10)}${cloud.partial ? " · 已归档部分有依据的判断" : ""}` :
@@ -22,30 +23,50 @@ export function officialReviewMarkdown(report: OfficialReport, returns: Official
   }
   const { positive, negative } = feedbackHighlights(report);
   if (lead && (positive.length || negative.length)) {
-    lines.push("", "## 官方反馈速览", "", "正负主题共用提及次数刻度，每侧最多四项。", "",
+    lines.push("", "## 用户反馈分布", "", "正负主题共用提及次数刻度，每侧最多四项。", "",
       "| 方向 | 主题 | 提及次数 |", "| --- | --- | --- |");
     for (const row of positive) lines.push(`| 正向 | ${clean(row.label)} | ${row.mentions} |`);
     for (const row of negative) lines.push(`| 负向 | ${clean(row.label)} | ${row.mentions} |`);
   }
+  if (analyzed) {
+    const painPoints = currentFeedback(report).filter(row => row.sentiment === "negative").slice(0, 6);
+    const themes = themePerformance(report);
+    if (!positive.length && !negative.length) lines.push("", "## 用户反馈分布", "", "暂无可绘制的提及次数。");
+    lines.push("", "## 差评痛点", "");
+    if (painPoints.length) {
+      lines.push("| 痛点 | 官方指标 | 线索强度 |", "| --- | --- | --- |");
+      for (const row of painPoints) lines.push(`| ${clean(row.label)} | ${metricText(row)} | ${painPointStrength(row)} |`);
+    } else lines.push("当前无可列出的负向主题。");
+    lines.push("", "## 评价主题表现", "");
+    if (themes.length) {
+      lines.push("| 主题 | 正向表现 | 负向表现 |", "| --- | --- | --- |");
+      for (const row of themes) lines.push(`| ${clean(row.label)} | ${row.positive ? metricText(row.positive) : "无该方向记录"} | ${row.negative ? metricText(row.negative) : "无该方向记录"} |`);
+    } else lines.push("当前无可对照的商品主题。");
+  }
   const rows = report.topics || [];
   const byId = new Map(rows.map(row => [row.id, row]));
   const blocks = [
-    ...(analyzed ? [{ title: "DeepSeek 深度分析", items: cloud.findings }] : []),
+    ...(analyzed ? studySections.map(section => ({ title: section.title, items: cloud.sections?.[section.id],
+      empty: cloud.version === 3 ? "本次没有通过证据校验的该维度判断。" : "旧版归档尚未生成该维度。" })) : []),
+    ...(cloud?.version === 2 ? [{ title: "旧版云端判断", items: cloud.findings }] : []),
     { title: "本机片段分析", items: report.insights?.snippets },
     { title: "本机跨主题判断", items: report.insights?.combined },
     { title: "待复现的问题", items: report.insights?.issues },
     { title: "待验证的使用情境", items: report.insights?.contexts },
     ...(cloud && !analyzed ? [{ title: `历史云端验样建议 · ${cloud.model}`, items: cloud.findings }] : []),
   ];
+  if (analyzed && cloud.omissions && Object.keys(cloud.omissions).length) {
+    lines.push("", "本机已省略未通过校验的云端字段。");
+  }
   for (const block of blocks) {
-    if (!block.items?.length) continue;
+    if (!block.items?.length && !("empty" in block)) continue;
     lines.push("", `## ${clean(block.title)}`, "");
-    if (block.title === "DeepSeek 深度分析" && cloud?.omissions && Object.keys(cloud.omissions).length) {
-      lines.push("本机已省略未通过校验的字段，以下保留可核对的内容。", "");
-    }
+    if (!block.items?.length && "empty" in block && block.empty) lines.push(block.empty);
     for (const item of block.items || []) {
       lines.push(`### ${clean(item.title)}`, "");
       if (item.observation) lines.push(clean(item.observation));
+      if (item.scenario) lines.push(`- 场景　${clean(item.scenario)}`);
+      if (item.task) lines.push(`- 用户任务　${clean(item.task)}`);
       if (item.hypothesis) lines.push(`- 待验证解释　${clean(item.hypothesis)}`);
       if (item.action) lines.push(`- 怎么验　${clean(item.action)}`);
       if (item.decision) lines.push(`- 验完怎么决定　${clean(item.decision)}`);

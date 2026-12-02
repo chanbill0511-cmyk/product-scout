@@ -235,7 +235,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
   async function download(format: "md" | "pdf") {
     if (!report || exporting) return;
     const markdown = officialReviewMarkdown(report, returnTopics, cloud);
-    const analyzed = cloud?.version === 2;
+    const analyzed = cloud?.version === 2 || cloud?.version === 3;
     setExportError("");
     if (format === "pdf") setExporting(true);
     try {
@@ -300,7 +300,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
           </button>}
           {report && <button type="button" className="review-recheck" disabled={busy} onClick={() => void begin(true)}>重新核对官方证据</button>}
           {report && <><button type="button" className="btn-light" disabled={reading || exporting} onClick={() => void download("md")}>
-            {cloud?.version === 2 ? "导出 DeepSeek 报告" : "导出本机报告"} · Markdown</button>
+            {cloud?.version === 2 || cloud?.version === 3 ? "导出 DeepSeek 报告" : "导出本机报告"} · Markdown</button>
             <button type="button" className="btn-light" disabled={reading || exporting} onClick={() => void download("pdf")}>
               {exporting ? "正在生成 PDF…" : "下载 PDF"}</button></>}
           {actions}

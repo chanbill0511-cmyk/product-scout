@@ -15,7 +15,7 @@ from app.integrations.ai_provider import DeepSeekProvider
 from app.services.amazon_market_research_service import digest
 
 NAMESPACE = "official_review_cloud_insights"
-VERSION = 2
+VERSION = 3
 # These are application-defined dimensions and tests. Amazon topic labels are
 # matched locally; the model only receives these dimensions and anonymous cues.
 DIMENSIONS = {
@@ -151,7 +151,7 @@ def deeper_findings(positives, negatives, disagreements, rows):
     return {"issues": issues[:4], "contexts": list(by_stage.values())[:5], "combined": combined}
 
 
-def cloud_input(report, *, legacy=False):
+def cloud_input(report, *, legacy=False, version=None):
     """Allowlisted, locally synthesized cues. Never copy official rows or metrics."""
     groups = []
     rows = [*report["strengths"], *report["pain_points"]] if legacy else sorted(
@@ -171,6 +171,9 @@ def cloud_input(report, *, legacy=False):
             if not legacy and pair["negative"]["evidence_level"] != "observed":
                 cue = "有正负反馈，负向依据有限"
             groups.insert(0, (dimension, cue, [pair["positive"]["id"], pair["negative"]["id"]]))
+    if not legacy and (version or VERSION) >= 3:
+        # Keep negative evidence available for the cause section when positive themes dominate by volume.
+        groups.sort(key=lambda item: item[1] not in _NEGATIVE_CUES)
     refs, signals, used = {}, [], set()
     for dimension, cue, ids in groups:
         if (dimension, cue) in used:
@@ -187,11 +190,17 @@ def cloud_input(report, *, legacy=False):
         description = " ".join(product.get(key) or "" for key in ("title", "class_name"))
         if re.search(r"\b(toothbrush holder|bathroom (counter )?organi[sz]er)", description, re.I):
             payload["context"] = "浴室台面收纳"
+        elif (version or VERSION) >= 3 and re.search(r"\bshower cadd(?:y|ies)\b", description, re.I):
+            payload["context"] = "淋浴墙面收纳"
     return payload, refs
 
 
 class CloudOutput(BaseModel):
     findings: list[object] = Field(min_length=1, max_length=12)
+
+
+_SECTION_KINDS = {"causes": "原因假设", "scenarios": "使用情境", "synthesis": "设计取舍"}
+_NEGATIVE_CUES = {"有负向反馈依据", "低样本负向线索", "同类反馈有分歧", "有正负反馈，负向依据有限"}
 
 
 class OfficialCloudError(Exception):
@@ -202,9 +211,9 @@ class OfficialCloudError(Exception):
         super().__init__(code)
 
 
-def cloud_identity(report, config, *, legacy=False):
-    payload, _ = cloud_input(report, legacy=legacy)
-    return digest([1 if legacy else VERSION, report["report_id"], config.model, config.api_base, payload])
+def cloud_identity(report, config, *, legacy=False, version=None):
+    payload, _ = cloud_input(report, legacy=legacy, version=version)
+    return digest([1 if legacy else version or VERSION, report["report_id"], config.model, config.api_base, payload])
 
 
 def read_cloud(db, report, config, *, include_legacy=True):
@@ -213,26 +222,30 @@ def read_cloud(db, report, config, *, include_legacy=True):
         if row:
             return row.payload
         if include_legacy:
+            previous = tx.get(NAMESPACE, cloud_identity(report, config, version=2))
+            if previous:
+                return previous.payload
             old = tx.get(NAMESPACE, cloud_identity(report, config, legacy=True))
             return {**old.payload, "version": 1} if old else None
         return None
 
 
 async def _call_cloud(config, payload, refs):
-    provider = DeepSeekProvider(replace(config, max_tokens=3400, temperature=0.2))
+    provider = DeepSeekProvider(replace(config, max_tokens=4200, temperature=0.2))
     prompt = (
-        "你是选品研究员。输入是本机归纳的体验线索，可能附通用使用场景。生成简体中文决策报告。"
-        "输出两到四条。至少两个不同维度时，提供至少一条设计取舍，并引用两个不同维度的编号。解释同一设计如何改善一种体验却可能损害另一种。"
-        "同一维度有正负反馈时解释在什么条件下可能分化。低样本线索只提出验证方向。"
-        "其余有依据时给原因假设、使用情境。描述用户任务、物理或操作机理、在哪个使用环节发生，避免编造用户群、结构、评论原文和统计。"
-        "每项的 observation 解释关联的线索，hypothesis 解释条件和机制，action 写明用什么、怎么对照、观察什么，"
-        "decision 写出测试出现不同结果时应保留或改规格、改说明、继续观察的条件。"
-        "support 必须是提供的编号数组。标题、观察和原因假设只用定性文字。"
-        "action 或 decision 可以提出有单位的测试条件，例如建议静置24小时再挂载2千克做对照，或若重复10次后仍松动则调整结构。"
-        "具体数值只能是待执行的验样条件。所有字段都禁止编造商品规格、销量、评论数量、评分或百分比。"
-        "线索不足时可省略 observation 或 hypothesis，避免用无依据描述补全；至少给出具体核验动作或可验证假设。"
-        '仅返回 JSON：{"findings":[{"kind":"设计取舍","title":"选品判断","observation":"线索和局限",'
-        '"hypothesis":"条件和机制","action":"测试操作","decision":"结果如何改变决策","support":["S1","S2"]}]}。'
+        "你是选品研究员。根据匿名体验线索，用简体中文分别分析三个章节。每章一到两条，每字段尽量一句话；"
+        "证据不足则返回空数组。反馈排行、提及量等统计由本机计算。"
+        "causes 分析常见差评问题和可能原因：只从负向或正负分歧线索出发，写出问题、可能触发的条件和复现办法。"
+        "scenarios 分析待核验的使用情境：scenario 写具体环境或使用环节，task 写用户此时要完成的操作与目标，"
+        "再写可能受影响的体验和验样动作。情境是用于验证的推演，不能声称已识别买家群体或某场景的频率。"
+        "synthesis 给出综合洞察：必须引用两个不同维度，说明保留什么、两者怎么相互影响、优先验证什么，"
+        "decision 写清哪种验样结果意味着保留、改规格或改说明。三个章节不要复述同一条判断。"
+        "每项 support 只填写已提供的编号。标题、观察、可能原因、情境和任务使用定性文字。"
+        "action 或 decision 可提出有单位的待执行测试条件。任何字段都不编造商品规格、评论原文、销量、评分或统计。"
+        '仅返回 JSON：{"causes":[{"title":"待复现的问题","observation":"反馈线索","hypothesis":"触发条件与原因",'
+        '"action":"如何复现","support":["S2"]}],"scenarios":[{"title":"待验证的场景","scenario":"环境或环节",'
+        '"task":"用户要完成的任务","action":"如何模拟","support":["S1"]}],"synthesis":[{"title":"设计取舍",'
+        '"observation":"两个体验的关联","action":"优先验样","decision":"不同结果如何决策","support":["S1","S2"]}]}。'
     )
     try:
         text = await provider.chat(
@@ -259,14 +272,14 @@ async def _call_cloud(config, payload, refs):
         raise OfficialCloudError("CLOUD_RESPONSE_EMPTY")
     text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", text, flags=re.I)
     try:
-        result = CloudOutput.model_validate_json(text)
+        result = json.loads(text)
     except ValueError:
         raise OfficialCloudError("CLOUD_RESPONSE_UNREADABLE") from None
-    return _validate_cloud_findings(result, payload, refs)
+    return _validate_cloud_sections(result, payload, refs)
 
 
 _FINDING_TEXT = ("title", "observation", "hypothesis", "action", "decision")
-_FIELD_MAX = dict(zip(_FINDING_TEXT, (80, 240, 320, 360, 320)))
+_FIELD_MAX = dict(zip(_FINDING_TEXT, (80, 240, 320, 360, 320))) | {"scenario": 160, "task": 180}
 _CLOUD_KINDS = ("设计取舍", "原因假设", "使用情境")
 _LIST_MARKER = re.compile(r"^[ \t]*(?:(?:\d{1,2})[.、)）．:：]|[（(]\d{1,2}[）)])[ \t]*(?!\d)", re.M)
 _HAS_NUMBER = re.compile(r"\d|[%％]|百分之|[一二三四五六七八九十两半]+成(?:的|以上|以下|左右|买家|用户|$)")
@@ -332,7 +345,7 @@ def _support_tokens(value):
     return list(dict.fromkeys(keys))
 
 
-def _validate_cloud_findings(result, payload, refs):
+def _validate_cloud_findings(result, payload, refs, *, section=None):
     findings, rejected, omitted = [], Counter(), Counter()
     dimensions = {entry["id"]: entry["dimension"] for entry in payload["signals"]}
     cross_dimension = len(set(dimensions.values())) >= 2
@@ -351,14 +364,25 @@ def _validate_cloud_findings(result, payload, refs):
         if len(support) > 5:
             rejected["field_shape"] += 1
             continue
-        kind = raw.get("kind")
+        kind = _SECTION_KINDS[section] if section else raw.get("kind")
+        if section == "causes" and not any(
+            entry["id"] in support and entry["cue"] in _NEGATIVE_CUES for entry in payload["signals"]
+        ):
+            rejected["negative_reference_required"] += 1
+            continue
         if kind == "设计取舍" and len({dimensions[key] for key in support}) < 2:
             rejected["tradeoff_dimensions"] += 1
             continue
 
         fields, failures, field_contents = {}, {}, set()
         has_test_parameters = False
-        for key in ("action", "decision", "hypothesis", "observation", "title"):
+        keys = ("action", "decision", "hypothesis", "observation", "title")
+        if section == "scenarios":
+            keys += ("scenario", "task")
+        for key in keys:
+            if section and key not in raw and key not in {"title", "scenario", "task"}:
+                fields[key] = ""
+                continue
             value, reason, parameters = _finding_text(key, raw.get(key))
             if reason:
                 failures[key] = reason
@@ -371,6 +395,10 @@ def _validate_cloud_findings(result, payload, refs):
                     field_contents.add(content)
             fields[key] = value
             has_test_parameters |= bool(value and parameters)
+        required = {"causes": ("hypothesis",), "scenarios": ("scenario", "task"), "synthesis": ("decision",)}.get(section, ())
+        if any(not fields[key] for key in required):
+            rejected["section_context_incomplete"] += 1
+            continue
         if not any(fields[key] for key in ("action", "hypothesis", "decision")):
             rejected["no_usable_analysis"] += 1
             continue
@@ -390,12 +418,40 @@ def _validate_cloud_findings(result, payload, refs):
                          **({"proposed_test_parameters": True} if has_test_parameters else {}),
                          "refs": list(dict.fromkeys(row for key in support for row in refs[key]))})
     findings.sort(key=lambda entry: entry["kind"] != "设计取舍")
-    if not findings:
+    if not findings and not section:
         raise OfficialCloudError("CLOUD_EVIDENCE_INSUFFICIENT", rejections=dict(rejected))
     partial = bool(omitted) or len(findings) < len(result.findings) or (
         cross_dimension and (len(findings) < 2 or findings[0]["kind"] != "设计取舍")
     )
     return findings[:8], partial, dict(rejected), dict(omitted)
+
+
+def _validate_cloud_sections(raw, payload, refs):
+    if not isinstance(raw, dict) or not any(name in raw for name in _SECTION_KINDS):
+        raise OfficialCloudError("CLOUD_RESPONSE_UNREADABLE")
+    sections, rejected, omitted = {}, Counter(), Counter()
+    for name in _SECTION_KINDS:
+        rows = raw.get(name, [])
+        if not isinstance(rows, list):
+            rejected["field_shape"] += 1
+            sections[name] = []
+            continue
+        section, _, failures, omissions = _validate_cloud_findings(
+            CloudOutput(findings=rows[:6]), payload, refs, section=name,
+        ) if rows else ([], False, {}, {})
+        sections[name] = section[:2]
+        rejected.update(failures)
+        omitted.update(omissions)
+    if not any(sections.values()):
+        raise OfficialCloudError("CLOUD_EVIDENCE_INSUFFICIENT", rejections=dict(rejected))
+    signals = payload["signals"]
+    applicable = {"scenarios"}
+    if any(entry["cue"] in _NEGATIVE_CUES for entry in signals):
+        applicable.add("causes")
+    if len({entry["dimension"] for entry in signals}) >= 2:
+        applicable.add("synthesis")
+    partial = bool(rejected or omitted or any(not sections[name] for name in applicable))
+    return sections, partial, dict(rejected), dict(omitted)
 
 
 _inflight = {}
@@ -408,10 +464,11 @@ async def generate_cloud(db, report, config, still_current):
     identity = cloud_identity(report, config)
     async def execute():
         payload, refs = cloud_input(report)
-        findings, partial, rejections, omissions = await _call_cloud(config, payload, refs)
+        sections, partial, rejections, omissions = await _call_cloud(config, payload, refs)
         still_current()
         stamp = datetime.now(timezone.utc).isoformat()
-        value = {"version": VERSION, "model": config.model, "generated_at": stamp, "findings": findings,
+        value = {"version": VERSION, "model": config.model, "generated_at": stamp, "sections": sections,
+                 "findings": [item for name in ("synthesis", "causes", "scenarios") for item in sections[name]],
                  "partial": partial, "rejections": rejections, "omissions": omissions}
         with db.write() as tx:
             row = tx.get(NAMESPACE, identity)

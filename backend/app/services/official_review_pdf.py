@@ -126,8 +126,12 @@ def render_pdf(markdown: str, asin: str) -> bytes:
             story.append(chart)
             rows.clear()
             return
+        shares = {
+            ("主题", "正向表现", "负向表现"): (.24, .38, .38),
+            ("痛点", "官方指标", "线索强度"): (.26, .51, .23),
+        }.get(tuple(rows[0]), (.14, .27, .59))
         table = LongTable([[_paragraph(cell, table_cell) for cell in row] for row in rows],
-                          colWidths=[doc.width * share for share in (.14, .27, .59)],
+                          colWidths=[doc.width * share for share in shares],
                           repeatRows=1, hAlign="LEFT", spaceAfter=8)
         table.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#e8f5f3")),

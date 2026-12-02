@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import ProductImage from "@/components/product/ProductImage";
 import { formatOfficialTopicMetrics } from "@/lib/officialTopicMetrics";
 import { OfficialReviewBrief } from "./OfficialReviewBrief";
+import { metricText } from "./officialReviewPresentation";
 
 export type OfficialTopic = {
   topic: string; collection: string; index: number; topic_id?: string; sentiment?: string;
@@ -19,8 +20,9 @@ export type TopicRow = {
   mentions?: number | null; percentage?: number | null; impact?: number | null; historical: boolean;
   orders: string[]; evidence_level?: string; subtopics?: string[]; sources: OfficialTopic[]; trend?: Trend | null;
 };
-export type Finding = { title: string; observation?: string; hypothesis?: string; action: string; decision?: string; refs: string[]; snippet_refs?: string[]; status?: string; kind?: string; proposed_test_parameters?: boolean };
-export type CloudInsights = { model: string; generated_at: string; findings: Finding[]; version?: number; partial?: boolean; rejections?: Record<string, number>; omissions?: Record<string, number> };
+export type Finding = { title: string; observation?: string; hypothesis?: string; action: string; decision?: string; refs: string[]; snippet_refs?: string[]; status?: string; kind?: string; proposed_test_parameters?: boolean; scenario?: string; task?: string };
+export type StudySection = "causes" | "scenarios" | "synthesis";
+export type CloudInsights = { model: string; generated_at: string; findings: Finding[]; version?: number; sections?: Partial<Record<StudySection, Finding[]>>; partial?: boolean; rejections?: Record<string, number>; omissions?: Record<string, number> };
 export type ReviewProduct = { asin: string; title?: string; brand?: string; class_name?: string; image?: string;
   parents?: string[]; children?: string[]; observed_at?: string; evidence_id?: string;
   price?: { state: string; price_min_usd?: number; price_max_usd?: number; observed_at?: string; source_evidence_id?: string } };
@@ -61,11 +63,6 @@ export function ProductOverview({ product, asin, image, evidence }: { product?: 
     </dl>
     {evidence && <button className="text-xs font-medium text-teal-800 underline" type="button" onClick={evidence}>查看商品依据</button>}
   </section>;
-}
-
-export function metricText(row: TopicRow) {
-  return [row.mentions != null && `提及 ${row.mentions} 次`, row.percentage != null && `官方主题占比 ${row.percentage}%`,
-    row.impact != null && `评分影响 ${row.impact > 0 ? "+" : ""}${row.impact}`].filter(Boolean).join(" · ") || "商品指标未返回";
 }
 
 function Source({ item, selected }: { item: OfficialTopic; selected?: string[] }) {
@@ -140,14 +137,14 @@ export function RiskCards({ report, evidence, concise = false }: { report: Offic
 }
 
 export function DeepFindings({ report, cloud, evidence }: { report: OfficialReport; cloud?: CloudInsights | null; evidence?: (ids: string[], snippets?: string[]) => void }) {
-  const hasCloudBrief = cloud?.version === 2 && cloud.findings.length > 0;
+  const hasCloudBrief = (cloud?.version === 2 || cloud?.version === 3) && cloud.findings.length > 0;
   const blocks: [string, Finding[]][] = [
     ...(report.insights?.snippets?.length ? [["本机片段分析", report.insights.snippets] as [string, Finding[]]] : []),
     ["跨主题选品判断", report.insights?.combined || []],
     ["常见问题与验样推论", report.insights?.issues || []],
     ["使用情境与阶段线索", report.insights?.contexts || []],
   ];
-  if (cloud && cloud.version !== 2) blocks.push([`历史云端验样建议 · ${cloud.model}`, cloud.findings]);
+  if (cloud && !hasCloudBrief) blocks.push([`历史云端验样建议 · ${cloud.model}`, cloud.findings]);
   const localFindings = <div className="space-y-4">
     {blocks.map(([title, list]) => <section key={title} className={card}>
       <h3 className="font-semibold">{title}</h3>

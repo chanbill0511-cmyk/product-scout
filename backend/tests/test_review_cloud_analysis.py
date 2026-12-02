@@ -114,6 +114,8 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
     with db.write() as tx:
         tx.insert(deep.NAMESPACE, deep.cloud_identity(report, config, legacy=True),
                   {"model": config.model, "generated_at": "2026-12-01", "findings": []}, created_at="2026-12-01")
+        tx.insert(deep.NAMESPACE, deep.cloud_identity(report, config, version=2),
+                  {"version": 2, "model": config.model, "generated_at": "2026-12-02", "findings": []}, created_at="2026-12-02")
 
     class Provider:
         def __init__(self, _):
@@ -128,6 +130,8 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
             assert "Organizing Capabilities" not in str(sent)
             assert "numberOfMentions" not in str(sent)
             support = list({signal["dimension"]: signal["id"] for signal in sent["signals"]}.values())
+            negative = next(signal["id"] for signal in sent["signals"] if signal["cue"] in deep._NEGATIVE_CUES)
+            positive = next(signal["id"] for signal in sent["signals"] if signal["cue"] == "有正向体验依据")
             finding = {"kind": "设计取舍", "title": "核对“取用”和稳定性的取舍",
                        "observation": "收纳和稳定性是独立线索，可能在满载取用时相互影响。",
                        "hypothesis": "若常用较重物品集中在一侧，取出时的侧向作用可能带动底座。",
@@ -141,24 +145,24 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
             if len(calls) == 2:
                 return "   "
             if len(calls) == 3:
-                unusable = {**finding, "hypothesis": "无", "action": None, "decision": ""}
-                return json.dumps({"findings": [
+                return json.dumps({"synthesis": [
                     {**finding, "support": ["S999"]}, {**finding, "support": []},
                     {**finding, "support": [support[0]]},
-                    {**unusable, "observation": "有 90% 的买家提出类似反馈。"},
-                    {**unusable, "action": "有九成买家反馈掉落，建议做挂载验证。"},
-                    {**unusable, "action": "请把样品编号 8848 放入清单，并对照空载表现。"},
-                    {**unusable, "action": "这个样品可承重2kg，请按实测条件再验证。"},
+                    {**finding, "decision": "有九成买家反馈掉落，建议做挂载验证。"},
                     "错误的条目",
-                ]})
-            return json.dumps({"findings": [{
+                ], "causes": [{**finding, "support": [positive]}], "scenarios": [{**finding, "support": [positive]}]})
+            return json.dumps({"scenarios": [{
                 "kind": "使用情境", "title": "高频取用的模拟使用",
+                "scenario": "日常补充洗漱物品后整理台面。", "task": "单手取放常用小件同时避免碰到邻格。",
                 "observation": "收纳主题提示有必要单独检验常用小件的取放体验。",
                 "hypothesis": "取用路径被相邻物品占据时，分类收纳的优势可能会减弱。",
                 "action": "装入常用物与备用物并模拟单手取放，记录是否必须腾挪邻格。",
                 "decision": "若取放反复碰到邻格，调整开口方向；否则保留现有布置。",
-                "support": [support[0]],
-            }, finding, {**finding, "support": ["S999"]}]})
+                "support": [positive],
+            }], "synthesis": [finding, {**finding, "support": ["S999"]}],
+              "causes": [{"title": "偏侧装载时底座位移",
+                          "hypothesis": "偏侧装载可能增加架体受力不均的风险。",
+                          "action": "对照空载与偏侧装载后观察位移。", "support": [negative]}]})
 
     monkeypatch.setattr(deep, "DeepSeekProvider", Provider)
     monkeypatch.setattr(cloud, "deepseek_config", lambda: config)
@@ -184,14 +188,17 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
     invalid = client.post("/official/insights", json=dict(run, confirmed=True))
     assert invalid.status_code == 502
     assert invalid.json()["detail"] == {"code": "CLOUD_EVIDENCE_INSUFFICIENT", "rejections": {
-        "unknown_reference": 1, "missing_reference": 1, "tradeoff_dimensions": 1, "no_usable_analysis": 4, "field_shape": 1,
+        "unknown_reference": 1, "missing_reference": 1, "tradeoff_dimensions": 1,
+        "section_context_incomplete": 2, "negative_reference_required": 1, "field_shape": 1,
     }}
-    assert client.get("/official", params={"asin": request["asin"]}).json()["data"]["insights"]["version"] == 1
+    assert client.get("/official", params={"asin": request["asin"]}).json()["data"]["insights"]["version"] == 2
     response = client.post("/official/insights", json=dict(run, confirmed=True))
     assert response.status_code == 200
     result = response.json()["data"]
-    assert result["version"] == 2 and len(result["findings"][0]["refs"]) == 2
-    assert result["partial"] is True and len(result["findings"]) == 2
+    assert result["version"] == 3 and len(result["findings"][0]["refs"]) == 2
+    assert result["partial"] is True and len(result["findings"]) == 3
+    assert result["sections"]["scenarios"][0]["task"].startswith("单手取放")
+    assert result["sections"]["causes"][0]["hypothesis"].startswith("偏侧装载")
     assert result["findings"][0]["kind"] == "设计取舍"
     assert result["findings"][0]["action"].startswith("在同一台面")
     assert "静置24小时" in result["findings"][0]["action"]
@@ -234,6 +241,22 @@ def test_cloud_preserves_cited_analysis_from_four_cards_with_bad_fields():
     assert accepted[2]["title"] == "稳定性与耐用性待核对"
     assert not accepted[3]["action"] and accepted[3]["decision"]
     assert all(token not in str(accepted) for token in ("90%", "30%", "额定承重", "错误对象格式"))
+
+
+def test_multidimensional_report_keeps_supported_section_when_other_dimensions_are_missing():
+    from app.services.official_review_insights import _validate_cloud_sections
+
+    payload = {"signals": [{"id": "S1", "dimension": "稳定性与耐用性", "cue": "低样本负向线索"}]}
+    refs = {"S1": ["loose-mount"]}
+    cause = {"title": "架体松动", "hypothesis": "固定面清洁程度可能影响贴合。",
+             "action": "对照清洁前后的墙面试装并检查边缘。", "support": ["S1"]}
+    sections, partial, rejected, omitted = _validate_cloud_sections(
+        {"causes": [cause], "scenarios": [], "synthesis": [{**cause, "decision": "检查后再决定固定方式。"}]},
+        payload, refs,
+    )
+    assert partial and not sections["scenarios"] and not sections["synthesis"]
+    assert sections["causes"][0]["refs"] == ["loose-mount"]
+    assert rejected == {"tradeoff_dimensions": 1} and not omitted
 
 
 def test_official_pdf_download_requires_owner_and_returns_an_attachment():

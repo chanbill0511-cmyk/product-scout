@@ -48,6 +48,7 @@ async def test_two_launches_keep_independent_review_heads_and_scope(client, monk
             return fixed.astimezone(tz) if tz is not None else fixed.replace(tzinfo=None)
 
     monkeypatch.setattr(candidate_project_service, "datetime", ReviewClock)
+    monkeypatch.setattr(candidate_workbench_service, "datetime", ReviewClock)
     project = (await post(client, "/api/v1/candidates/from-1688", {
         **source("123456"), "marketplace": "US", "keyword": "Cohort fixture",
     }))["project"]
