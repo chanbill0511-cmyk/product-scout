@@ -19,7 +19,7 @@ export type TopicRow = {
   orders: string[]; evidence_level?: string; subtopics?: string[]; sources: OfficialTopic[]; trend?: Trend | null;
 };
 export type Finding = { title: string; observation?: string; hypothesis?: string; action: string; decision?: string; refs: string[]; snippet_refs?: string[]; status?: string; kind?: string; proposed_test_parameters?: boolean };
-export type CloudInsights = { model: string; generated_at: string; findings: Finding[]; version?: number; partial?: boolean; rejections?: Record<string, number> };
+export type CloudInsights = { model: string; generated_at: string; findings: Finding[]; version?: number; partial?: boolean; rejections?: Record<string, number>; omissions?: Record<string, number> };
 export type ReviewProduct = { asin: string; title?: string; brand?: string; class_name?: string; image?: string;
   parents?: string[]; children?: string[]; observed_at?: string; evidence_id?: string;
   price?: { state: string; price_min_usd?: number; price_max_usd?: number; observed_at?: string; source_evidence_id?: string } };
@@ -155,7 +155,7 @@ export function DeepFindings({ report, cloud, evidence }: { report: OfficialRepo
         <p className="font-medium">{item.title}{(item.status || item.kind) && <span className="ml-2 text-xs font-normal text-amber-800">{item.status || item.kind}</span>}</p>
         {item.observation && <p>{item.observation}</p>}
         {item.hypothesis && <p className="text-slate-600">待验证解释　{item.hypothesis}</p>}
-        <p className="text-teal-900">怎么验　{item.action}</p>
+        {item.action && <p className="text-teal-900">怎么验　{item.action}</p>}
         {item.decision && <p className="font-medium">验完怎么决定　{item.decision}</p>}
         {item.proposed_test_parameters && <p className="text-xs text-slate-600">以上数值为 AI 建议的验样条件。</p>}
         {evidence ? <button type="button" className="text-xs text-teal-800 underline" onClick={() => evidence(item.refs, item.snippet_refs)}>

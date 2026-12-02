@@ -26,11 +26,14 @@ export function officialReviewMarkdown(report: OfficialReport, returns: Official
   for (const block of blocks) {
     if (!block.items?.length) continue;
     lines.push("", `## ${clean(block.title)}`, "");
+    if (block.title === "DeepSeek 深度分析" && cloud?.omissions && Object.keys(cloud.omissions).length) {
+      lines.push("本机已省略未通过校验的字段，以下保留可核对的内容。", "");
+    }
     for (const item of block.items || []) {
       lines.push(`### ${clean(item.title)}`, "");
       if (item.observation) lines.push(clean(item.observation));
       if (item.hypothesis) lines.push(`- 待验证解释　${clean(item.hypothesis)}`);
-      lines.push(`- 怎么验　${clean(item.action)}`);
+      if (item.action) lines.push(`- 怎么验　${clean(item.action)}`);
       if (item.decision) lines.push(`- 验完怎么决定　${clean(item.decision)}`);
       if (item.proposed_test_parameters) lines.push("- 以上数值为 AI 建议的验样条件。");
       lines.push(`- 来源　${item.refs.map(id => {

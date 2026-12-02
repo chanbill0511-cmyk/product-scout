@@ -283,7 +283,8 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
             }}>{sections[key]}</button>)}
         </div>}
         {report && scope && <div className="review-cloud"><OfficialReviewCloud key={report.snapshot_id} scope={scope}
-          snapshot={report.snapshot_id} cloud={cloud} onResult={data => { setCloud(data); changeSection("insights"); }} /></div>}
+          snapshot={report.snapshot_id} cloud={cloud} onLocal={() => changeSection("insights")}
+          onResult={data => { setCloud(data); changeSection("insights"); }} /></div>}
       </div>
       <div className="review-model-actions">
         {report && <span className="flex items-center gap-2 text-xs font-medium text-teal-800">

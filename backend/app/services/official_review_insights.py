@@ -6,11 +6,10 @@ from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import re
-from typing import Literal
 from unicodedata import normalize
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 
 from app.integrations.ai_provider import DeepSeekProvider
 from app.services.amazon_market_research_service import digest
@@ -191,17 +190,6 @@ def cloud_input(report, *, legacy=False):
     return payload, refs
 
 
-class CloudFinding(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True, extra="ignore")
-    kind: Literal["设计取舍", "原因假设", "使用情境"]
-    title: str = Field(min_length=4, max_length=80)
-    observation: str = Field(min_length=8, max_length=240)
-    hypothesis: str = Field(min_length=8, max_length=320)
-    action: str = Field(min_length=8, max_length=360)
-    decision: str = Field(min_length=8, max_length=320)
-    support: list[str] = Field(min_length=1, max_length=5)
-
-
 class CloudOutput(BaseModel):
     findings: list[object] = Field(min_length=1, max_length=12)
 
@@ -242,6 +230,7 @@ async def _call_cloud(config, payload, refs):
         "support 必须是提供的编号数组。标题、观察和原因假设只用定性文字。"
         "action 或 decision 可以提出有单位的测试条件，例如建议静置24小时再挂载2千克做对照，或若重复10次后仍松动则调整结构。"
         "具体数值只能是待执行的验样条件。所有字段都禁止编造商品规格、销量、评论数量、评分或百分比。"
+        "线索不足时可省略 observation 或 hypothesis，避免用无依据描述补全；至少给出具体核验动作或可验证假设。"
         '仅返回 JSON：{"findings":[{"kind":"设计取舍","title":"选品判断","observation":"线索和局限",'
         '"hypothesis":"条件和机制","action":"测试操作","decision":"结果如何改变决策","support":["S1","S2"]}]}。'
     )
@@ -277,6 +266,8 @@ async def _call_cloud(config, payload, refs):
 
 
 _FINDING_TEXT = ("title", "observation", "hypothesis", "action", "decision")
+_FIELD_MAX = dict(zip(_FINDING_TEXT, (80, 240, 320, 360, 320)))
+_CLOUD_KINDS = ("设计取舍", "原因假设", "使用情境")
 _LIST_MARKER = re.compile(r"^[ \t]*(?:(?:\d{1,2})[.、)）．:：]|[（(]\d{1,2}[）)])[ \t]*(?!\d)", re.M)
 _HAS_NUMBER = re.compile(r"\d|[%％]|百分之|[一二三四五六七八九十两半]+成(?:的|以上|以下|左右|买家|用户|$)")
 _STATS_OR_SPEC = re.compile(
@@ -298,19 +289,30 @@ _TEST_QUANTITY = re.compile(
 )
 
 
-def _numeric_rejection(item):
+def _numeric_rejection(key, value):
     has_test_parameters = False
-    for key in _FINDING_TEXT:
-        value = normalize("NFKC", getattr(item, key))
-        for clause in re.split(r"[。；;！!?？\n]", value):
-            if not _HAS_NUMBER.search(clause):
-                continue
-            if key not in {"action", "decision"} or _STATS_OR_SPEC.search(clause) or re.search(r"%|百分之", clause):
-                return "numeric_claim", False
-            if not _TEST_CONTEXT.search(clause) or _HAS_NUMBER.search(_TEST_QUANTITY.sub("", clause)):
-                return "invalid_test_parameter", False
-            has_test_parameters = True
+    for clause in re.split(r"[。；;！!?？\n]", normalize("NFKC", value)):
+        if not _HAS_NUMBER.search(clause):
+            continue
+        if key not in {"action", "decision"} or _STATS_OR_SPEC.search(clause) or re.search(r"%|百分之", clause):
+            return "numeric_claim", False
+        if not _TEST_CONTEXT.search(clause) or _HAS_NUMBER.search(_TEST_QUANTITY.sub("", clause)):
+            return "invalid_test_parameter", False
+        has_test_parameters = True
     return None, has_test_parameters
+
+
+def _finding_text(key, raw):
+    if isinstance(raw, list) and 0 < len(raw) <= 6 and all(isinstance(item, str) for item in raw):
+        raw = "\n".join(raw)
+    if not isinstance(raw, str):
+        return "", "field_shape", False
+    text = _LIST_MARKER.sub("", raw).strip()
+    minimum = 2 if key == "title" else 6
+    if len(text) > _FIELD_MAX[key] or len(re.sub(r"\W", "", text)) < minimum:
+        return "", "field_shape", False
+    reason, has_parameters = _numeric_rejection(key, text)
+    return ("", reason, False) if reason else (text, None, has_parameters)
 
 
 def _support_tokens(value):
@@ -331,10 +333,10 @@ def _support_tokens(value):
 
 
 def _validate_cloud_findings(result, payload, refs):
-    findings, rejected = [], Counter()
+    findings, rejected, omitted = [], Counter(), Counter()
     dimensions = {entry["id"]: entry["dimension"] for entry in payload["signals"]}
     cross_dimension = len(set(dimensions.values())) >= 2
-    seen_titles = set()
+    seen_contents = set()
     for raw in result.findings:
         if not isinstance(raw, dict):
             rejected["field_shape"] += 1
@@ -346,38 +348,54 @@ def _validate_cloud_findings(result, payload, refs):
         if not support or not set(support) <= refs.keys():
             rejected["unknown_reference"] += 1
             continue
-        candidate = {**raw, "support": support}
-        for key in _FINDING_TEXT:
-            if isinstance(candidate.get(key), str):
-                candidate[key] = _LIST_MARKER.sub("", candidate[key])
-        try:
-            item = CloudFinding.model_validate(candidate)
-        except ValueError:
+        if len(support) > 5:
             rejected["field_shape"] += 1
             continue
-        body = [getattr(item, key) for key in _FINDING_TEXT]
-        rejection, has_test_parameters = _numeric_rejection(item)
-        if rejection:
-            rejected[rejection] += 1
-            continue
-        normalized = [re.sub(r"\W", "", value) for value in body]
-        if len(set(normalized)) != len(normalized) or normalized[0] in seen_titles:
-            rejected["duplicate"] += 1
-            continue
-        if item.kind == "设计取舍" and len({dimensions[key] for key in support}) < 2:
+        kind = raw.get("kind")
+        if kind == "设计取舍" and len({dimensions[key] for key in support}) < 2:
             rejected["tradeoff_dimensions"] += 1
             continue
-        seen_titles.add(normalized[0])
-        findings.append({**item.model_dump(exclude={"support"}),
+
+        fields, failures, field_contents = {}, {}, set()
+        has_test_parameters = False
+        for key in ("action", "decision", "hypothesis", "observation", "title"):
+            value, reason, parameters = _finding_text(key, raw.get(key))
+            if reason:
+                failures[key] = reason
+            elif key != "title":
+                content = re.sub(r"\W", "", value)
+                if content in field_contents:
+                    failures[key] = "duplicate"
+                    value = ""
+                else:
+                    field_contents.add(content)
+            fields[key] = value
+            has_test_parameters |= bool(value and parameters)
+        if not any(fields[key] for key in ("action", "hypothesis", "decision")):
+            rejected["no_usable_analysis"] += 1
+            continue
+        fingerprint = frozenset(field_contents)
+        if fingerprint in seen_contents:
+            rejected["duplicate"] += 1
+            continue
+        seen_contents.add(fingerprint)
+
+        if kind not in _CLOUD_KINDS:
+            failures["kind"] = "field_shape"
+            kind = "核验建议"
+        if not fields["title"]:
+            fields["title"] = f"{dimensions[support[0]]}待核对"
+        omitted.update(failures.values())
+        findings.append({"kind": kind, **fields,
                          **({"proposed_test_parameters": True} if has_test_parameters else {}),
                          "refs": list(dict.fromkeys(row for key in support for row in refs[key]))})
     findings.sort(key=lambda entry: entry["kind"] != "设计取舍")
     if not findings:
         raise OfficialCloudError("CLOUD_EVIDENCE_INSUFFICIENT", rejections=dict(rejected))
-    partial = len(findings) < len(result.findings) or (
+    partial = bool(omitted) or len(findings) < len(result.findings) or (
         cross_dimension and (len(findings) < 2 or findings[0]["kind"] != "设计取舍")
     )
-    return findings[:8], partial, dict(rejected)
+    return findings[:8], partial, dict(rejected), dict(omitted)
 
 
 _inflight = {}
@@ -390,11 +408,11 @@ async def generate_cloud(db, report, config, still_current):
     identity = cloud_identity(report, config)
     async def execute():
         payload, refs = cloud_input(report)
-        findings, partial, rejections = await _call_cloud(config, payload, refs)
+        findings, partial, rejections, omissions = await _call_cloud(config, payload, refs)
         still_current()
         stamp = datetime.now(timezone.utc).isoformat()
         value = {"version": VERSION, "model": config.model, "generated_at": stamp, "findings": findings,
-                 "partial": partial, "rejections": rejections}
+                 "partial": partial, "rejections": rejections, "omissions": omissions}
         with db.write() as tx:
             row = tx.get(NAMESPACE, identity)
             if row:

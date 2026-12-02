@@ -141,12 +141,15 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
             if len(calls) == 2:
                 return "   "
             if len(calls) == 3:
+                unusable = {**finding, "hypothesis": "无", "action": None, "decision": ""}
                 return json.dumps({"findings": [
                     {**finding, "support": ["S999"]}, {**finding, "support": []},
-                    {**finding, "support": [support[0]]}, {**finding, "observation": "有 90% 的买家提出类似反馈。"},
-                    {**finding, "action": None}, {**finding, "action": "有九成买家反馈掉落，建议做挂载验证。"},
-                    {**finding, "action": "请把样品编号 8848 放入清单，并对照空载表现。"},
-                    {**finding, "action": "这个样品可承重2kg，请按实测条件再验证。"},
+                    {**finding, "support": [support[0]]},
+                    {**unusable, "observation": "有 90% 的买家提出类似反馈。"},
+                    {**unusable, "action": "有九成买家反馈掉落，建议做挂载验证。"},
+                    {**unusable, "action": "请把样品编号 8848 放入清单，并对照空载表现。"},
+                    {**unusable, "action": "这个样品可承重2kg，请按实测条件再验证。"},
+                    "错误的条目",
                 ]})
             return json.dumps({"findings": [{
                 "kind": "使用情境", "title": "高频取用的模拟使用",
@@ -181,8 +184,7 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
     invalid = client.post("/official/insights", json=dict(run, confirmed=True))
     assert invalid.status_code == 502
     assert invalid.json()["detail"] == {"code": "CLOUD_EVIDENCE_INSUFFICIENT", "rejections": {
-        "unknown_reference": 1, "missing_reference": 1, "tradeoff_dimensions": 1, "numeric_claim": 3, "field_shape": 1,
-        "invalid_test_parameter": 1,
+        "unknown_reference": 1, "missing_reference": 1, "tradeoff_dimensions": 1, "no_usable_analysis": 4, "field_shape": 1,
     }}
     assert client.get("/official", params={"asin": request["asin"]}).json()["data"]["insights"]["version"] == 1
     response = client.post("/official/insights", json=dict(run, confirmed=True))
@@ -195,11 +197,43 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
     assert "静置24小时" in result["findings"][0]["action"]
     assert result["findings"][0]["proposed_test_parameters"] is True
     assert result["rejections"] == {"unknown_reference": 1}
+    assert not result["omissions"]
     assert "extra_provider_field" not in result["findings"][0]
     assert "重复10次" in result["findings"][0]["decision"]
     assert client.get("/official", params={"asin": request["asin"]}).json()["data"]["insights"] == result
     assert client.post("/official/insights", json=dict(run, confirmed=True)).status_code == 200
     assert calls == [{"signals": preview["signals"], "context": preview["context"]}] * 4
+
+
+def test_cloud_preserves_cited_analysis_from_four_cards_with_bad_fields():
+    from app.services.official_review_insights import CloudOutput, _validate_cloud_findings
+
+    payload = {"signals": [{"id": "S1", "dimension": "安装与组装"}, {"id": "S2", "dimension": "稳定性与耐用性"}]}
+    refs = {"S1": ["mounting"], "S2": ["stability"]}
+    findings = [
+        {"kind": "设计取舍", "title": "墙面适配",
+         "observation": "有90%的买家反馈脱落。", "hypothesis": "潮湿表面可能影响贴合。",
+         "action": "在相同规格的干湿墙面上试装。", "decision": "观察后再选固定方式。", "support": ["S1", "S2"]},
+        {"kind": "使用情境", "title": "检查偏载",
+         "observation": "挂载方式可能影响使用体验。", "hypothesis": "集中放置会改变受力位置。",
+         "action": ["对照空载与加载2kg。", "静置24小时再记录位移。"],
+         "decision": "换货率是30%，可据此淘汰。", "support": ["S2"]},
+        {"kind": "原因假设", "title": "2kg 额定承重",
+         "observation": "架体固定情况值得单独核验。", "hypothesis": "安装角度可能增加偏移风险。",
+         "action": "测量轻重负载下的位移。", "decision": "验证稳定后再决定规格。", "support": ["S2"]},
+        {"kind": "原因假设", "title": "取放干扰",
+         "observation": "单手取放可能对固定部位施力。", "hypothesis": "容器的形状可能改变取出方向。",
+         "action": {"含义": "错误对象格式"}, "decision": "若取放困难则调整格位。", "support": ["S1"]},
+    ]
+    accepted, partial, rejected, omitted = _validate_cloud_findings(CloudOutput(findings=findings), payload, refs)
+    assert partial and len(accepted) == 4 and not rejected
+    assert omitted == {"numeric_claim": 3, "field_shape": 1}
+    assert accepted[0]["observation"] == "" and accepted[0]["refs"] == ["mounting", "stability"]
+    assert accepted[1]["proposed_test_parameters"] and "静置24小时" in accepted[1]["action"]
+    assert accepted[1]["decision"] == ""
+    assert accepted[2]["title"] == "稳定性与耐用性待核对"
+    assert not accepted[3]["action"] and accepted[3]["decision"]
+    assert all(token not in str(accepted) for token in ("90%", "30%", "额定承重", "错误对象格式"))
 
 
 def test_official_pdf_download_requires_owner_and_returns_an_attachment():
