@@ -8,6 +8,7 @@ export type OfficialTopic = {
   topic: string; collection: string; index: number; topic_id?: string; sentiment?: string;
   entity_id: string; entity_type: string; metrics?: Record<string, unknown>; evidence_id: string;
   observed_at: string; historical: boolean; endpoint?: string; subtopics?: string[];
+  review_snippets?: { id: string; text: string; subtopic: string }[];
   report_period?: { label?: string; start_date?: string; end_date?: string }[];
 };
 export type Trend = { evidence_id: string; topic?: string; label?: string; sentiment?: string; observed_at: string;
@@ -17,15 +18,16 @@ export type TopicRow = {
   mentions?: number | null; percentage?: number | null; impact?: number | null; historical: boolean;
   orders: string[]; evidence_level?: string; subtopics?: string[]; sources: OfficialTopic[]; trend?: Trend | null;
 };
-export type Finding = { title: string; observation?: string; hypothesis?: string; action: string; decision?: string; refs: string[]; status?: string; kind?: string };
-export type CloudInsights = { model: string; generated_at: string; findings: Finding[]; version?: number; partial?: boolean };
+export type Finding = { title: string; observation?: string; hypothesis?: string; action: string; decision?: string; refs: string[]; snippet_refs?: string[]; status?: string; kind?: string };
+export type CloudInsights = { model: string; generated_at: string; findings: Finding[]; version?: number; partial?: boolean; rejections?: Record<string, number> };
 export type ReviewProduct = { asin: string; title?: string; brand?: string; class_name?: string; image?: string;
   parents?: string[]; children?: string[]; observed_at?: string; evidence_id?: string;
   price?: { state: string; price_min_usd?: number; price_max_usd?: number; observed_at?: string; source_evidence_id?: string } };
 export type OfficialReport = {
   asin: string; marketplace: string; snapshot_id: string; summary: string; product?: ReviewProduct;
   topics?: TopicRow[]; disagreements?: { positive: TopicRow; negative: TopicRow }[]; trends?: Trend[];
-  insights?: { issues: Finding[]; contexts: Finding[]; combined: Finding[] }; statuses: Record<string, string>;
+  insights?: { issues: Finding[]; contexts: Finding[]; combined: Finding[]; snippets?: Finding[] }; statuses: Record<string, string>;
+  snippet_analysis?: { available: number; analyzed: number; pending: boolean };
 };
 const sign = (value?: string) => value === "negative" ? "负向" : "正向";
 const usd = (value: number) => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(value);
@@ -65,7 +67,9 @@ export function metricText(row: TopicRow) {
     row.impact != null && `评分影响 ${row.impact > 0 ? "+" : ""}${row.impact}`].filter(Boolean).join(" · ") || "商品指标未返回";
 }
 
-function Source({ item }: { item: OfficialTopic }) {
+function Source({ item, selected }: { item: OfficialTopic; selected?: string[] }) {
+  const snippets = item.review_snippets || [];
+  const linked = selected?.length ? snippets.filter(snippet => selected.includes(snippet.id)) : [];
   const type = item.endpoint === "item_review_topics_impact" ? "评分影响榜" : item.collection === "return_topics" ? "类目退货" : "提及量榜";
   return <div className="break-words border-t border-slate-100 py-2 text-xs text-slate-700">
     <p>{type} · {item.entity_type === "asin" ? "商品" : "类目节点"} {item.entity_id} · 记录 {item.index + 1} · {item.observed_at.slice(0, 10)}{item.historical && " · 历史"}</p>
@@ -73,6 +77,15 @@ function Source({ item }: { item: OfficialTopic }) {
     {Object.entries(item.metrics || {}).flatMap(([entity, value]) => formatOfficialTopicMetrics(entity, value)).map((line, index) => <p key={index}>{line}</p>)}
     {!!item.subtopics?.length && <p>官方子主题 · {item.subtopics.join(" · ")}</p>}
     <p>证据 {item.evidence_id}</p>
+    {!!snippets.length && <details className="mt-2" open={linked.length > 0 || undefined}>
+      <summary className="cursor-pointer text-teal-800">
+        {linked.length ? `本判断引用 ${linked.length} 段` : `Amazon 返回的评论片段 · ${snippets.length} 段`}
+      </summary>
+      <ul className="mt-2 space-y-2">{(linked.length ? linked : snippets).map(snippet => <li key={snippet.id} className="border-l-2 border-teal-100 pl-2">
+        {snippet.subtopic && <p className="font-medium">{snippet.subtopic}</p>}
+        <p lang="en">{snippet.text}</p>
+      </li>)}</ul>
+    </details>}
   </div>;
 }
 
@@ -125,9 +138,10 @@ export function RiskCards({ report, evidence, concise = false }: { report: Offic
   </section>;
 }
 
-export function DeepFindings({ report, cloud, evidence }: { report: OfficialReport; cloud?: CloudInsights | null; evidence?: (ids: string[]) => void }) {
+export function DeepFindings({ report, cloud, evidence }: { report: OfficialReport; cloud?: CloudInsights | null; evidence?: (ids: string[], snippets?: string[]) => void }) {
   const blocks: [string, Finding[]][] = [
     ...(cloud?.version === 2 ? [[`DeepSeek 深度分析 · ${cloud.model}`, cloud.findings] as [string, Finding[]]] : []),
+    ...(report.insights?.snippets?.length ? [["本机片段分析", report.insights.snippets] as [string, Finding[]]] : []),
     ["跨主题选品判断", report.insights?.combined || []],
     ["常见问题与验样推论", report.insights?.issues || []],
     ["使用情境与阶段线索", report.insights?.contexts || []],
@@ -143,7 +157,8 @@ export function DeepFindings({ report, cloud, evidence }: { report: OfficialRepo
         {item.hypothesis && <p className="text-slate-600">待验证解释　{item.hypothesis}</p>}
         <p className="text-teal-900">怎么验　{item.action}</p>
         {item.decision && <p className="font-medium">验完怎么决定　{item.decision}</p>}
-        {evidence ? <button type="button" className="text-xs text-teal-800 underline" onClick={() => evidence(item.refs)}>查看依据</button> :
+        {evidence ? <button type="button" className="text-xs text-teal-800 underline" onClick={() => evidence(item.refs, item.snippet_refs)}>
+          {item.snippet_refs?.length ? "查看引用片段" : "查看依据"}</button> :
           <p className="text-xs text-slate-600">依据　{item.refs.flatMap(id => {
             const row = report.topics?.find(topic => topic.id === id);
             return row ? row.sources.map(source => `${row.label}（${sign(row.sentiment)}） ${source.evidence_id}#${source.index + 1}`) : [];
@@ -211,7 +226,7 @@ export function TrendsAndReturns({ report, returns, printing = false }: { report
   </section>;
 }
 
-export function OfficialSources({ report, filter, clearFilter }: { report: OfficialReport; filter: string[]; clearFilter?: () => void }) {
+export function OfficialSources({ report, filter, snippets, clearFilter }: { report: OfficialReport; filter: string[]; snippets: string[]; clearFilter?: () => void }) {
   const active = useMemo(() => (report.topics || []).filter(row => !filter.length || filter.includes(row.id)), [report.topics, filter]);
   return <section className="space-y-3">
     <div className="flex flex-wrap gap-3 text-xs text-slate-600" aria-label="证据覆盖">{Object.entries(evidenceLabels).map(([key, label]) =>
@@ -226,7 +241,7 @@ export function OfficialSources({ report, filter, clearFilter }: { report: Offic
       {active.map(row => <section key={row.id} className={card}>
         <h4 className="font-semibold">{row.label} · {sign(row.sentiment)}</h4>
         <p className="mt-1 text-xs">{row.topic} · {metricText(row)}</p>
-        {row.sources.map(item => <Source item={item} key={`${item.evidence_id}:${item.index}`} />)}
+        {row.sources.map(item => <Source item={item} selected={snippets} key={`${item.evidence_id}:${item.index}`} />)}
       </section>)}
     </div>
   </section>;

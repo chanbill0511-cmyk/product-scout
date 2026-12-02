@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.services import official_review_reports as reports
-from app.services.opportunity_review_insights import _review_trends
+from app.services.opportunity_review_insights import _review_trends, _topic_details, US_MARKETPLACE_ID
 from app.core.selection_db import SelectionDB
 
 ASIN = "B0FYLYCM5X"
@@ -41,6 +41,58 @@ def test_report_priority_deduplicates_both_rankings_and_uses_own_metrics(tmp_pat
     assert report["strengths"][0]["orders"] == ["impact", "mentions"]
     assert [row["priority"] for row in report["pain_points"]] == [["提及最多"], ["评分影响突出"]]
     assert report["pain_points"][1]["selection"]["index"] == 3
+
+
+def test_official_snippets_match_asin_marketplace_topic_and_preserve_subtopic():
+    evidence = {"payload": {"asin": ASIN, "marketplaceId": US_MARKETPLACE_ID, "topics": {
+        "positiveTopics": [{"topic": "Organizing   Capabilities", "reviewSnippets": ["Fits wide bottles.", None],
+                            "subtopics": [{"subtopic": "Bottle fit", "reviewSnippets": ["Fits   wide bottles."]}]}],
+    }}}
+    details = _topic_details(evidence, ASIN)[("positive", "organizing capabilities")]
+    snippet, = details["review_snippets"].values()
+    assert snippet["text"] == "Fits wide bottles." and snippet["subtopic"] == "Bottle fit"
+    assert not _topic_details(evidence, "B000000001")
+    evidence["payload"]["marketplaceId"] = "wrong-market"
+    assert not _topic_details(evidence, ASIN)
+
+
+@pytest.mark.asyncio
+async def test_legacy_report_upgrades_from_archive_and_cites_actual_snippets(monkeypatch, tmp_path):
+    from app.services.official_review_insights import cloud_input
+
+    db = SelectionDB(tmp_path / "reports.sqlite3")
+    review, authority = feedback(), ["credential", {}]
+    item = {"id": "fragment", "text": "The tall bottle fits next to the brush.", "subtopic": "Bottle clearance"}
+    review["topics"][0]["review_snippets"] = [item]
+    review["topics"][1]["review_snippets"] = [item]
+    review["topics"][-1]["review_snippets"] = [{**item, "text": "Different ASIN, unrelated evidence"}]
+    identity = reports._identity("owner", authority, review)
+    with db.write() as tx:
+        tx.insert(reports.NAMESPACE, identity, {"interpretation": {"mode": "ai", "model_state": "complete"}}, created_at="2026-11-29")
+    original = reports.read_report(db, "owner", authority, review)
+    assert original["mode"] == "ai" and original["snippet_analysis"]["pending"]
+    assert not original["insights"]["snippets"]
+    calls = []
+
+    async def interpret(facts):
+        calls.append(facts)
+        related = next(row for row in facts if row["snippets"])
+        assert len(related["snippets"]) == 1 and "Different ASIN" not in str(facts)
+        clue = related["snippets"][0]
+        assert clue["text"] == item["text"]
+        item_output = {"id": related["id"], "label": "收纳", "insight": "片段提到高瓶可放在刷具旁。",
+                       "hypothesis": "格内余量可能影响能否同时放入。", "action": "同格试摆高瓶和刷具，核对拿取余量。"}
+        return {"items": [{**item_output, "support": ["R999"]}, {**item_output, "support": [clue["id"]]}]}
+
+    monkeypatch.setattr(reports, "external_calls_disabled", lambda: False)
+    monkeypatch.setattr(reports, "local_interpret", interpret)
+    upgraded = await reports.generate_report(db, "owner", authority, review)
+    assert upgraded["report_id"] == original["report_id"]
+    assert upgraded["snippet_analysis"] == {"available": 1, "analyzed": 1, "pending": False}
+    assert upgraded["insights"]["snippets"][0]["snippet_refs"] == ["fragment"]
+    assert item["text"] not in str(cloud_input(upgraded))
+    assert await reports.generate_report(db, "owner", authority, review) == upgraded
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio

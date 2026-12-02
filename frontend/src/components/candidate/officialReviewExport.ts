@@ -17,6 +17,7 @@ export function officialReviewMarkdown(report: OfficialReport, returns: Official
   const byId = new Map(rows.map(row => [row.id, row]));
   const blocks = [
     ...(analyzed ? [{ title: "DeepSeek 深度分析", items: cloud.findings }] : []),
+    { title: "本机片段分析", items: report.insights?.snippets },
     { title: "本机跨主题判断", items: report.insights?.combined },
     { title: "待复现的问题", items: report.insights?.issues },
     { title: "待验证的使用情境", items: report.insights?.contexts },
@@ -33,7 +34,10 @@ export function officialReviewMarkdown(report: OfficialReport, returns: Official
       if (item.decision) lines.push(`- 验完怎么决定　${clean(item.decision)}`);
       lines.push(`- 来源　${item.refs.map(id => {
         const row = byId.get(id);
-        return row ? `${clean(row.label)}（${row.sentiment === "negative" ? "负向" : "正向"}，${row.sources.map(source => `${source.evidence_id}#${source.index + 1}`).join("、")}）` : "待核对";
+        if (!row) return "待核对";
+        const sources = row.sources.filter(source => !item.snippet_refs?.length ||
+          source.review_snippets?.some(snippet => item.snippet_refs?.includes(snippet.id)));
+        return `${clean(row.label)}（${row.sentiment === "negative" ? "负向" : "正向"}，${sources.map(source => `${source.evidence_id}#${source.index + 1}`).join("、")}）`;
       }).join("、")}`, "");
     }
   }

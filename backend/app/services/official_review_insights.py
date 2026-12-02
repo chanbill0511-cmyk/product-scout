@@ -1,11 +1,13 @@
 """Build evidence-linked official insights and a limited cloud hypothesis input."""
 
 import asyncio
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import re
 from typing import Literal
+from unicodedata import normalize
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -205,9 +207,10 @@ class CloudOutput(BaseModel):
 
 
 class OfficialCloudError(Exception):
-    def __init__(self, code: str, status: int = 502):
+    def __init__(self, code: str, status: int = 502, *, rejections=None):
         self.code = code
         self.status = status
+        self.rejections = rejections or {}
         super().__init__(code)
 
 
@@ -236,7 +239,7 @@ async def _call_cloud(config, payload, refs):
         "其余有依据时给原因假设、使用情境。描述用户任务、物理或操作机理、在哪个使用环节发生，避免编造用户群、结构、评论原文和统计。"
         "每项的 observation 解释关联的线索，hypothesis 解释条件和机制，action 写明用什么、怎么对照、观察什么，"
         "decision 写出测试出现不同结果时应保留或改规格、改说明、继续观察的条件。"
-        "只在 support 内填写输入编号。正文避免量化数字、百分比和评论原文，用一段简明中文分别写每个字段。"
+        "support 必须是提供的编号数组。正文避免统计数字、百分比和评论原文，用一段简明中文分别写每个字段。"
         '仅返回 JSON：{"findings":[{"kind":"设计取舍","title":"选品判断","observation":"线索和局限",'
         '"hypothesis":"条件和机制","action":"测试操作","decision":"结果如何改变决策","support":["S1","S2"]}]}。'
     )
@@ -268,34 +271,76 @@ async def _call_cloud(config, payload, refs):
         result = CloudOutput.model_validate_json(text)
     except ValueError:
         raise OfficialCloudError("CLOUD_RESPONSE_UNREADABLE") from None
-    findings = []
+    return _validate_cloud_findings(result, payload, refs)
+
+
+_FINDING_TEXT = ("title", "observation", "hypothesis", "action", "decision")
+_LIST_MARKER = re.compile(r"^[ \t]*(?:(?:\d{1,2})[.、)）．:：]|[（(]\d{1,2}[）)])[ \t]*(?!\d)", re.M)
+
+
+def _support_tokens(value):
+    entries = [value] if isinstance(value, str) else value
+    if not isinstance(entries, list) or not entries:
+        return []
+    keys = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            return None
+        cleaned = normalize("NFKC", entry).upper()
+        # Accept formatting variants only. Never infer the topic from prose.
+        parts = re.split(r"[\s,、;，；\[\]()]+", cleaned.strip())
+        if any(not re.fullmatch(r"S[1-9]\d*", part) for part in parts if part):
+            return None
+        keys.extend(part for part in parts if part)
+    return list(dict.fromkeys(keys))
+
+
+def _validate_cloud_findings(result, payload, refs):
+    findings, rejected = [], Counter()
     dimensions = {entry["id"]: entry["dimension"] for entry in payload["signals"]}
     cross_dimension = len(set(dimensions.values())) >= 2
     seen_titles = set()
     for raw in result.findings:
-        try:
-            item = CloudFinding.model_validate(raw)
-        except ValueError:
+        if not isinstance(raw, dict):
+            rejected["field_shape"] += 1
             continue
-        support = [key.upper() for key in item.support]
-        body = [item.title, item.observation, item.hypothesis, item.action, item.decision]
-        if not set(support) <= refs.keys() or any(re.search(r"\d|[%％]", value) for value in body):
+        support = _support_tokens(raw.get("support"))
+        if support == []:
+            rejected["missing_reference"] += 1
+            continue
+        if not support or not set(support) <= refs.keys():
+            rejected["unknown_reference"] += 1
+            continue
+        candidate = {**raw, "support": support}
+        for key in _FINDING_TEXT:
+            if isinstance(candidate.get(key), str):
+                candidate[key] = _LIST_MARKER.sub("", candidate[key])
+        try:
+            item = CloudFinding.model_validate(candidate)
+        except ValueError:
+            rejected["field_shape"] += 1
+            continue
+        body = [getattr(item, key) for key in _FINDING_TEXT]
+        if any(re.search(r"\d|[%％]", value) for value in body):
+            rejected["numeric_claim"] += 1
             continue
         normalized = [re.sub(r"\W", "", value) for value in body]
         if len(set(normalized)) != len(normalized) or normalized[0] in seen_titles:
+            rejected["duplicate"] += 1
             continue
         if item.kind == "设计取舍" and len({dimensions[key] for key in support}) < 2:
+            rejected["tradeoff_dimensions"] += 1
             continue
         seen_titles.add(normalized[0])
         findings.append({**item.model_dump(exclude={"support"}),
                          "refs": list(dict.fromkeys(row for key in support for row in refs[key]))})
     findings.sort(key=lambda entry: entry["kind"] != "设计取舍")
     if not findings:
-        raise OfficialCloudError("CLOUD_EVIDENCE_INSUFFICIENT")
+        raise OfficialCloudError("CLOUD_EVIDENCE_INSUFFICIENT", rejections=dict(rejected))
     partial = len(findings) < len(result.findings) or (
         cross_dimension and (len(findings) < 2 or findings[0]["kind"] != "设计取舍")
     )
-    return findings[:8], partial
+    return findings[:8], partial, dict(rejected)
 
 
 _inflight = {}
@@ -308,11 +353,11 @@ async def generate_cloud(db, report, config, still_current):
     identity = cloud_identity(report, config)
     async def execute():
         payload, refs = cloud_input(report)
-        findings, partial = await _call_cloud(config, payload, refs)
+        findings, partial, rejections = await _call_cloud(config, payload, refs)
         still_current()
         stamp = datetime.now(timezone.utc).isoformat()
         value = {"version": VERSION, "model": config.model, "generated_at": stamp, "findings": findings,
-                 "partial": partial}
+                 "partial": partial, "rejections": rejections}
         with db.write() as tx:
             row = tx.get(NAMESPACE, identity)
             if row:

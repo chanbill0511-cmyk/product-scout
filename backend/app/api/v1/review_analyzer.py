@@ -129,8 +129,8 @@ async def official_insights(req: OfficialInsightRun, owner=Depends(require_owner
     try:
         data = await deep_insights.generate_cloud(opportunity_discovery_jobs.db, report, config, still_current)
     except deep_insights.OfficialCloudError as exc:
-        logger.warning("Official review analysis failed: %s", exc.code)
-        raise HTTPException(exc.status, detail={"code": exc.code}) from None
+        logger.warning("Official review analysis failed: %s; validation=%s", exc.code, exc.rejections)
+        raise HTTPException(exc.status, detail={"code": exc.code, "rejections": exc.rejections}) from None
     return APIResponse(data=data, source="derived")
 
 

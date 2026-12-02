@@ -9,7 +9,7 @@ import httpx
 
 from app.integrations.ai_provider import LOCAL_OLLAMA
 from app.services.amazon_research_jobs import ResearchJobError
-from app.services.amazon_market_research_service import normalize_references
+from app.services.amazon_market_research_service import digest, normalize_references
 from app.services.integration_runtime_service import external_calls_disabled
 from app.services.opportunity_decision import US_MARKETPLACE_ID, _timestamp
 
@@ -64,7 +64,7 @@ def _with_opportunity_product(report, opportunity, asin):
     return report
 
 
-def _subtopics(evidence, asin):
+def _topic_details(evidence, asin):
     raw = evidence.get("payload") or {}
     if raw.get("asin") != asin or raw.get("marketplaceId") != US_MARKETPLACE_ID:
         return {}
@@ -75,12 +75,26 @@ def _subtopics(evidence, asin):
     for polarity in ("positive", "negative"):
         rows = topics.get(polarity + "Topics")
         for row in rows if isinstance(rows, list) else []:
-            if not isinstance(row, dict) or not isinstance(row.get("topic"), str) or not isinstance(row.get("subtopics"), list):
+            if not isinstance(row, dict) or not isinstance(row.get("topic"), str):
                 continue
-            result[(polarity, row["topic"].casefold().strip())] = list(dict.fromkeys(
-                label[:160] for item in row["subtopics"][:8] if isinstance(item, dict)
-                and isinstance((label := item.get("subtopic")), str) and label.strip()
-            ))
+            key = (polarity, " ".join(row["topic"].casefold().split()))
+            details = result.setdefault(key, {"subtopics": [], "review_snippets": {}})
+            subtopics = row.get("subtopics")
+            subtopics = [item for item in subtopics[:30] if isinstance(item, dict)] if isinstance(subtopics, list) else []
+            for item in [*subtopics, row]:
+                label = item.get("subtopic")
+                label = label.strip()[:160] if isinstance(label, str) else ""
+                if label and label not in details["subtopics"] and len(details["subtopics"]) < 8:
+                    details["subtopics"].append(label)
+                snippets = item.get("reviewSnippets")
+                for snippet in snippets[:30] if isinstance(snippets, list) else []:
+                    if not isinstance(snippet, str) or not snippet.strip():
+                        continue
+                    normalized = " ".join(snippet.split())
+                    snippet_id = digest([*key, normalized.casefold()])[:16]
+                    details["review_snippets"].setdefault(snippet_id, {
+                        "id": snippet_id, "text": normalized[:1600], "subtopic": label,
+                    })
     return result
 
 
@@ -105,7 +119,7 @@ def _project(record, asin, now, *, archived=False):
         state = "unavailable"
         if entity and evidence_id and observed and observed <= now and expires:
             state = "observed" if now < expires and nested.get("status") in {"available", "empty", "partial"} else "historical"
-            subtopics = _subtopics(evidence, asin) if entity_type == "asin" else {}
+            details = _topic_details(evidence, asin) if entity_type == "asin" else {}
             rows = bundle.get(collection)
             if isinstance(rows, list):
                 rows = [(index, topic) for index, topic in enumerate(rows) if isinstance(topic, dict) and topic.get("endpoint") == endpoint]
@@ -118,12 +132,14 @@ def _project(record, asin, now, *, archived=False):
                             or topic.get("marketplace") not in {"US", US_MARKETPLACE_ID}
                             or topic.get("source_evidence_id") != evidence_id):
                         continue
+                    context = details.get((topic.get("sentiment"), " ".join(label.casefold().split())), {})
                     topics.append({"topic": label, "collection": collection, "index": index, "topic_id": topic.get("topic_id"),
                                    "sentiment": topic.get("sentiment"), "entity_id": entity, "entity_type": entity_type,
                                    "metrics": topic.get("metrics"), "evidence_id": evidence_id, "observed_at": evidence["observed_at"],
                                    "report_period": topic.get("report_period"), "endpoint": endpoint,
                                    "historical": state == "historical",
-                                   "subtopics": subtopics.get((topic.get("sentiment"), label.casefold().strip()), [])})
+                                   "subtopics": context.get("subtopics", []),
+                                   "review_snippets": list(context.get("review_snippets", {}).values())[:96]})
             else:
                 state = "unavailable"
         statuses[bucket] = state

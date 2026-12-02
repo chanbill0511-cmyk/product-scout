@@ -109,6 +109,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
   const [report, setReport] = useState<Report | null>(null);
   const [cloud, setCloud] = useState<CloudInsights | null>(null);
   const [sourceFilter, setSourceFilter] = useState<string[]>([]);
+  const [snippetFilter, setSnippetFilter] = useState<string[]>([]);
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState("");
   const [readError, setReadError] = useState("");
@@ -150,6 +151,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
           setReport(result.report);
           setCloud(result.insights || null);
           setSourceFilter([]);
+          setSnippetFilter([]);
         }
       })
       .catch(error => { if (!abort.signal.aborted) setReadError(opportunityError(error, "暂时无法读取此 ASIN 的证据与报告。")); })
@@ -160,7 +162,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
 
   async function generate(activeReport: Report) {
     if (!scope || localAI.current) return;
-    if (activeReport.mode === "ai") { remember(null); return; }
+    if (activeReport.mode === "ai" && !activeReport.snippet_analysis?.pending) { remember(null); return; }
     const controller = new AbortController();
     localAI.current = controller;
     setGenerating(true);
@@ -168,8 +170,11 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
     try {
       const data = await apiRequest<Report>(`${path}/report`, {
         method: "POST", body: JSON.stringify({ ...scope, snapshot_id: activeReport.snapshot_id }), signal: controller.signal,
-      }, 76_000);
-      if (!controller.signal.aborted) setReport(data);
+      }, 115_000);
+      if (!controller.signal.aborted) {
+        setReport(data);
+        if (data.insights?.snippets?.length) changeSection("insights");
+      }
     } catch {
       if (!controller.signal.aborted) setReadError("AI 报告暂未完成，仍可查看已取得的证据并从同一快照重试。");
     } finally {
@@ -180,7 +185,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
 
   async function begin(recheck = false) {
     if (reading || pending || localAI.current) return;
-    if (!recheck && report?.mode === "ai") return;
+    if (!recheck && report?.mode === "ai" && !report.snippet_analysis?.pending) return;
     if (scope && report?.can_generate && !recheck) {
       remember({ after: "" });
       void generate(report);
@@ -220,8 +225,9 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
     setSection(next);
     document.getElementById(`${tabId}-tab-${next}`)?.focus();
   };
-  const showEvidence = (ids: string[] = []) => {
+  const showEvidence = (ids: string[] = [], snippets: string[] = []) => {
     setSourceFilter(ids);
+    setSnippetFilter(snippets);
     changeSection("evidence");
   };
   async function download(format: "md" | "pdf") {
@@ -265,7 +271,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
         {report && <div role="tablist" aria-label="评论报告内容" className="review-tabs">
           {sectionKeys.map((key, index) => <button key={key} type="button" role="tab" id={`${tabId}-tab-${key}`}
             aria-selected={section === key} aria-controls={`${tabId}-panel-${key}`} tabIndex={section === key ? 0 : -1}
-            onClick={() => { if (key === "evidence") setSourceFilter([]); setSection(key); }} onKeyDown={event => {
+            onClick={() => { if (key === "evidence") { setSourceFilter([]); setSnippetFilter([]); } setSection(key); }} onKeyDown={event => {
               let target: Section;
               if (event.key === "ArrowLeft") target = sectionKeys[(index + sectionKeys.length - 1) % sectionKeys.length];
               else if (event.key === "ArrowRight") target = sectionKeys[(index + 1) % sectionKeys.length];
@@ -285,8 +291,9 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
           {report.model && ` · ${report.model}`}{report.model_state === "partial" && " · 部分主题已有 AI 解读"}
         </span>}
         <div className="flex flex-wrap items-center gap-2">
-          {report?.mode !== "ai" && <button type="button" className="btn-dark" disabled={busy} onClick={() => void begin()}>
-            {generating ? "正在生成 AI 报告…" : report?.model_state === "unavailable" ? "重试 AI 分析" : "生成评论分析"}
+          {(report?.mode !== "ai" || report.snippet_analysis?.pending && report.can_generate) && <button type="button" className="btn-dark" disabled={busy} onClick={() => void begin()}>
+            {generating ? "正在生成 AI 报告…" : report?.snippet_analysis?.pending ? "分析已归档片段" :
+              report?.model_state === "unavailable" ? "重试 AI 分析" : "生成评论分析"}
           </button>}
           {report && <button type="button" className="review-recheck" disabled={busy} onClick={() => void begin(true)}>重新核对官方证据</button>}
           {report && <><button type="button" className="btn-light" disabled={reading || exporting} onClick={() => void download("md")}>
@@ -296,6 +303,10 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
           {actions}
         </div>
       </div>
+      {!!report?.snippet_analysis?.available && <p className="text-xs text-slate-600">
+        官方评论片段 · {report.snippet_analysis.available} 段不同文本
+        {report.snippet_analysis.analyzed > 0 && ` · 本机分析读取 ${report.snippet_analysis.analyzed} 段`}
+      </p>}
       {(pending || reading || generating) && <p role="status" className="text-xs text-slate-600">
         {pending ? "后台正在核对商品评价。完成后会继续生成报告。" : generating ? "本地模型正在归纳卖点、痛点和核验动作。" : "正在读取已归档证据…"}
       </p>}
@@ -303,7 +314,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
       {exportError && <p role="alert" className="text-xs text-amber-800">{exportError}</p>}
       {readError && <p role="alert" className="text-xs text-amber-800">{readError} <button className="underline" type="button" onClick={() => setRetry(value => value + 1)}>重读证据</button></p>}
       {!report && !busy && !actionError && <p className="text-xs text-slate-600">生成后可查看商品卖点、主要痛点和验证方向。</p>}
-      {report?.model_state === "unavailable" && <p role="status" className="text-xs text-amber-800">本地模型暂未返回可用报告，当前展示官方证据快览。</p>}
+      {report?.model_state === "unavailable" && <p role="status" className="text-xs text-amber-800">本地模型暂未返回可核对的分析，可用同一份证据重试。</p>}
     </header>
 
     {report && <>
@@ -352,7 +363,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
         {section === "evidence" && <div className="space-y-3">
           {review && Object.entries(review.errors).filter(([key, code]) => key in evidenceLabels && code !== "PARTIAL_RESULT")
             .map(([key, code]) => <p key={key} className="text-xs text-amber-800">{evidenceLabels[key]} · {errors[code] || code}</p>)}
-          <OfficialSources report={report} filter={sourceFilter} clearFilter={() => setSourceFilter([])} />
+          <OfficialSources report={report} filter={sourceFilter} snippets={snippetFilter} clearFilter={() => { setSourceFilter([]); setSnippetFilter([]); }} />
         </div>}
       </div>
     </>}

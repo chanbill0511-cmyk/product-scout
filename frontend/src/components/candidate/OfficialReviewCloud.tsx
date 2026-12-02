@@ -8,6 +8,14 @@ import type { CloudInsights } from "./OfficialReviewDetails";
 type Preview = { preview_id: string; model: string; enabled: boolean; configured: boolean; context?: string;
   signals: { id: string; dimension: string; cue: string }[] };
 const base = "/api/v1/review-analyzer/official/insights";
+const rejectionLabels: Record<string, string> = {
+  field_shape: "分析字段缺失或格式错误", missing_reference: "未填写线索编号",
+  unknown_reference: "线索编号无效", numeric_claim: "含未提供的数字或比例",
+  duplicate: "内容重复", tradeoff_dimensions: "设计取舍仅引用单一维度",
+};
+const rejectionSummary = (counts?: Record<string, number>) => Object.entries(rejectionLabels)
+  .filter(([key]) => (counts?.[key] || 0) > 0)
+  .map(([key, label]) => `${label} ${counts?.[key]} 条`).join("、");
 const cloudErrors: Record<string, string> = {
   CLOUD_MODEL_REQUEST_REJECTED: "DeepSeek 拒绝了请求。请检查设置中的模型名称。",
   CLOUD_KEY_REJECTED: "DeepSeek 拒绝了当前 API 密钥。请在设置中核对密钥。",
@@ -18,7 +26,7 @@ const cloudErrors: Record<string, string> = {
   CLOUD_PROVIDER_CONNECTION_FAILED: "本机未能连接 DeepSeek。请检查网络后重试。",
   CLOUD_RESPONSE_EMPTY: "DeepSeek 返回了空内容，可以再次确认重试。",
   CLOUD_RESPONSE_UNREADABLE: "DeepSeek 返回的内容无法解析，可以再次确认重试。",
-  CLOUD_EVIDENCE_INSUFFICIENT: "DeepSeek 返回的判断缺少可核对的线索引用，可以再次确认重试。",
+  CLOUD_EVIDENCE_INSUFFICIENT: "DeepSeek 返回的判断均未通过本机校验，可以再次确认重试。",
   DEEPSEEK_NOT_CONFIGURED: "请先在设置中配置 DeepSeek 密钥。",
   CLOUD_ANALYSIS_DISABLED: "当前环境已关闭云端调用。",
   CLOUD_MODEL_CHANGED: "云端模型已变化，请重新预览。",
@@ -46,9 +54,11 @@ export default function OfficialReviewCloud({ scope, snapshot, cloud, onResult }
       await operation(controller.signal);
     } catch (cause) {
       if (!controller.signal.aborted) {
-        const code = cause instanceof ApiError ? (cause.detail as { detail?: { code?: string } })?.detail?.code : undefined;
+        const detail = cause instanceof ApiError ? (cause.detail as { detail?: { code?: string; rejections?: Record<string, number> } })?.detail : undefined;
+        const code = detail?.code;
+        const reasons = rejectionSummary(detail?.rejections);
         if (code === "REVIEW_EVIDENCE_CHANGED" || code === "CLOUD_MODEL_CHANGED") setPreview(undefined);
-        setError((code && cloudErrors[code]) || "云端请求未完成，请检查本地服务状态后重试。");
+        setError(((code && cloudErrors[code]) || "云端请求未完成，请检查本地服务状态后重试。") + (reasons ? ` ${reasons}。` : ""));
       }
     } finally {
       if (inflight.current === controller) inflight.current = null;
@@ -67,6 +77,7 @@ export default function OfficialReviewCloud({ scope, snapshot, cloud, onResult }
     <summary className="cursor-pointer text-sm font-semibold text-teal-800">{analyzed ? "DeepSeek 深度分析已生成" : "生成 DeepSeek 深度分析"}</summary>
     <p className="mt-2 text-xs leading-relaxed text-slate-600">DeepSeek 结合下列通用体验线索分析设计取舍、可能原因和验样决策。商品 ASIN、官方主题原始名称、数值、原文与证据编号留在本机。</p>
     {analyzed && <p className="mt-2 text-sm">{cloud.partial ? "已归档部分有依据的判断" : "已归档"} · {cloud.model} · {cloud.generated_at.slice(0, 10)}，可在「深度洞察」查看。</p>}
+    {analyzed && !!rejectionSummary(cloud.rejections) && <p className="mt-2 text-xs text-slate-600">其余判断未收录 · {rejectionSummary(cloud.rejections)}</p>}
     {cloud && !analyzed && <p className="mt-2 text-sm">已有历史云端验样建议，可用同一份证据生成新版深度分析。</p>}
     {busy && <p role="status" className="mt-2 text-sm">{busy}</p>}
     {error && <p role="alert" className="mt-2 text-sm text-amber-800">{error} {!preview && <button type="button" className="underline" onClick={load}>重新预览</button>}</p>}
