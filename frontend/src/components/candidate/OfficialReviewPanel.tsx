@@ -8,6 +8,7 @@ import OfficialReviewCloud from "./OfficialReviewCloud";
 import { DeepFindings, OfficialSources, ProductOverview, RiskCards, TopicBoards, TrendsAndReturns, evidenceLabels,
   type CloudInsights, type OfficialReport, type OfficialTopic } from "./OfficialReviewDetails";
 import { officialReviewMarkdown } from "./officialReviewExport";
+import { cloudLead } from "./officialReviewPresentation";
 import { apiFetch, apiRequest } from "@/lib/api";
 import { formatOfficialTopicMetrics } from "@/lib/officialTopicMetrics";
 import { jobPath, opportunityError, useDiscoveryJob } from "@/lib/useDiscoveryJob";
@@ -219,7 +220,8 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
   const strengths = report?.strengths || [];
   const issues = report?.pain_points || [];
   const quick = report?.quick_read;
-  const leadDecision = report?.insights?.combined?.find(item => item.decision);
+  const cloudPriority = cloudLead(cloud);
+  const leadDecision = cloudPriority || report?.insights?.combined?.find(item => item.decision);
   const adoption = review?.archived ? onAdopt : undefined;
   const changeSection = (next: Section) => {
     setSection(next);
@@ -329,8 +331,9 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
           </div>
         </div>
         {leadDecision && <div className="mt-4 rounded-xl border border-teal-200 bg-white p-4">
+          {cloudPriority && <p className="mb-1 text-xs font-medium text-teal-800">DeepSeek 归纳</p>}
           <h4 className="font-semibold">{leadDecision.title}</h4>
-          <p className="mt-1 text-sm text-slate-600">{leadDecision.decision}</p>
+          <p className="mt-1 text-sm text-slate-600">{leadDecision.decision || leadDecision.action || leadDecision.hypothesis}</p>
           <button type="button" className="mt-2 text-xs text-teal-800 underline" onClick={() => changeSection("insights")}>查看判断依据和验样方法</button>
         </div>}
         <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">

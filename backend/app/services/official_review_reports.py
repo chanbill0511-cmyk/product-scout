@@ -32,6 +32,10 @@ TRANSLATIONS = {
     "ease of assembly": "安装便利",
     "assembly": "安装体验",
     "build quality": "做工质量",
+    "strength": "结构强度",
+    "adhesion/stickiness": "粘附性",
+    "ease of use": "使用便利性",
+    "rusts/corrodes": "生锈与腐蚀",
 }
 
 

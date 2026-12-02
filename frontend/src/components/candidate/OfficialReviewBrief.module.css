@@ -1,0 +1,78 @@
+.brief {
+  --report-ink: #153333;
+  --report-muted: #526966;
+  --report-line: #dae6e1;
+  display: grid;
+  gap: 1.4rem;
+  color: var(--report-ink);
+}
+
+.hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+  overflow: hidden;
+  border: 1px solid #bacfc7;
+  border-radius: 1rem;
+  background: #f7faf7;
+}
+
+.lead, .priority { min-width: 0; padding: clamp(1.1rem, 3vw, 2rem); }
+.lead h3, .priority > span { font-size: .8rem; font-weight: 650; color: #27685e; }
+.takeaway {
+  margin: .45rem 0;
+  font-size: clamp(1.32rem, 2.1vw, 1.9rem);
+  font-weight: 720;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.deck { margin-top: .55rem; color: var(--report-muted); font-size: .94rem; line-height: 1.7; overflow-wrap: anywhere; }
+.model { margin-top: .7rem; color: var(--report-muted); font-size: .75rem; }
+.priority { display: flex; flex-direction: column; justify-content: center; background: #184840; color: #f0f8f3; }
+.priority > span { color: #b8e2cb; }
+.priority > p { margin: .45rem 0 .8rem; font-size: .95rem; line-height: 1.7; overflow-wrap: anywhere; }
+.priority > button, .evidence { display: inline-flex; width: fit-content; align-items: center; gap: .35rem; font-size: .8rem; font-weight: 650; }
+.priority > button { color: #d7f3e4; }
+.priority > button:hover, .evidence:hover, .barLabel > button:hover { text-decoration: underline; }
+.feedback { padding: clamp(.9rem, 2.5vw, 1.5rem); border: 1px solid var(--report-line); border-radius: .9rem; background: white; }
+.sectionTitle { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .3rem .9rem; }
+.sectionTitle h4 { font-size: 1.08rem; font-weight: 700; }
+.sectionTitle p, .empty { color: var(--report-muted); font-size: .79rem; }
+.columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.25rem; margin-top: .9rem; }
+.direction { min-width: 0; border-top: 2px solid #3a8672; padding: .6rem .25rem .1rem; }
+.direction[data-negative] { border-top-color: #bd7844; }
+.direction h5 { margin-bottom: .55rem; font-size: .82rem; font-weight: 700; }
+.direction li { margin-bottom: .68rem; }
+.barLabel { display: flex; align-items: baseline; justify-content: space-between; gap: .7rem; font-size: .82rem; }
+.barLabel > :first-child { min-width: 0; text-align: left; overflow-wrap: anywhere; }
+.barLabel > :last-child { flex: none; color: var(--report-muted); font-variant-numeric: tabular-nums; }
+.track { height: .33rem; margin-top: .26rem; overflow: hidden; background: #eaf1ee; border-radius: .5rem; }
+.track span { display: block; height: 100%; border-radius: inherit; background: #43836e; }
+.direction[data-negative] .track { background: #f6eee5; }
+.direction[data-negative] .track span { background: #b87545; }
+.cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; margin-top: .7rem; align-items: start; }
+.analysisCard {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  padding: 1rem;
+  border: 1px solid var(--report-line);
+  border-radius: .8rem;
+  background: white;
+}
+.kind { color: #336759; font-size: .73rem; font-weight: 650; }
+.analysisCard h5 { margin: .18rem 0 .65rem; font-size: 1rem; font-weight: 700; line-height: 1.45; }
+.nextStep { display: flex; gap: .55rem; padding: .65rem .75rem; border-radius: .45rem; background: #edf5ef; }
+.nextStep svg { flex: none; margin-top: .12rem; color: #326552; }
+.nextStep strong, .details dt { display: block; font-size: .75rem; font-weight: 680; color: #336759; }
+.nextStep p, .details dd { margin-top: .09rem; font-size: .85rem; line-height: 1.65; white-space: pre-line; }
+.note { margin-top: .35rem; color: var(--report-muted); font-size: .73rem; }
+.details { margin-top: .65rem; border-top: 1px solid var(--report-line); padding-top: .45rem; }
+.details summary { display: flex; cursor: pointer; justify-content: space-between; align-items: center; color: #375e55; font-size: .8rem; }
+.details summary::-webkit-details-marker { display: none; }
+.details[open] summary svg { transform: rotate(180deg); }
+.details dl { display: grid; gap: .55rem; margin-top: .55rem; }
+.evidence { margin-top: .68rem; color: #245e51; }
+
+@media (max-width: 640px) {
+  .hero, .columns, .cards { grid-template-columns: minmax(0, 1fr); }
+  .brief { gap: 1rem; }
+}

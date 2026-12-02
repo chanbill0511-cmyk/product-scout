@@ -50,25 +50,49 @@ test("historical, excluded and absent targets keep the list available without op
 });
 
 test("review exports identify the edition and put referenced decisions before evidence tables", () => {
+  const presentation = load("components/candidate/officialReviewPresentation.ts");
+  const brief = load("components/candidate/OfficialReviewBrief.tsx", {
+    "./officialReviewPresentation": presentation,
+    "./OfficialReviewBrief.module.css": { __esModule: true, default: {} },
+  });
   const details = load("components/candidate/OfficialReviewDetails.tsx", {
     "@/components/product/ProductImage": { __esModule: true, default: () => null },
     "@/lib/officialTopicMetrics": load("lib/officialTopicMetrics.ts"),
+    "./OfficialReviewBrief": brief,
   });
-  const { officialReviewMarkdown } = load("components/candidate/officialReviewExport.ts", { "./OfficialReviewDetails": details });
-  const decision = { title: "先核对尺寸适配", hypothesis: "格内净宽可能限制取放", action: "试装常用物件", decision: "拿取受阻时调整格位", refs: ["fit"] };
+  const { officialReviewMarkdown } = load("components/candidate/officialReviewExport.ts", {
+    "./OfficialReviewDetails": details, "./officialReviewPresentation": presentation,
+  });
+  const decision = { kind: "设计取舍", title: "先核对尺寸适配", hypothesis: "格内净宽可能限制取放", action: "试装常用物件", decision: "拿取受阻时调整格位", refs: ["fit"] };
   const report = { asin: "B000000001", snapshot_id: "fixture", summary: "保留分类收纳", statuses: {},
-    topics: [{ id: "fit", label: "整体尺寸", sentiment: "negative", mentions: 1, sources: [{ evidence_id: "archive-source", index: 2 }] }],
+    topics: [
+      { id: "fit", label: "整体尺寸", sentiment: "negative", mentions: 1, sources: [{ evidence_id: "archive-source", index: 2 }] },
+      { id: "store", label: "收纳整理", sentiment: "positive", mentions: 10, sources: [] },
+      { id: "old", label: "历史提及", sentiment: "positive", historical: true, mentions: 100, sources: [] },
+      { id: "unknown", label: "缺少计数", sentiment: "negative", mentions: null, sources: [] },
+    ],
     insights: { combined: [decision] } };
   const local = officialReviewMarkdown(report, []);
   const historic = officialReviewMarkdown(report, [], { version: 1, model: "old", findings: [decision] });
-  const enhanced = officialReviewMarkdown(report, [], {
+  const cloud = {
     version: 2, model: "fixture-model", generated_at: "2026-12-02", findings: [{ ...decision, title: "先核对格位和取用空间" }],
-  });
+  };
+  const enhanced = officialReviewMarkdown(report, [], cloud);
   assert.match(local, /^# 官方评论报告 · 本机证据与判断/);
   assert.match(local, /未生成新版 DeepSeek 分析/);
   assert.match(historic, /历史云端验样建议/);
   assert.match(enhanced, /^# 官方评论报告 · DeepSeek 深度分析/);
   assert.match(enhanced, /验完怎么决定　拿取受阻时调整格位/);
   assert.match(enhanced, /整体尺寸（负向，archive-source#3）/);
+  const quick = enhanced.split("## 官方反馈速览")[1].split("## DeepSeek 深度分析")[0];
+  assert.match(quick, /\| 正向 \| 收纳整理 \| 10 \|/);
+  assert.match(quick, /\| 负向 \| 整体尺寸 \| 1 \|/);
+  assert.doesNotMatch(quick, /历史提及|缺少计数/);
   assert.ok(enhanced.indexOf("先核对格位和取用空间") < enhanced.indexOf("## 证据附录"));
+  const html = renderToStaticMarkup(React.createElement(brief.OfficialReviewBrief, { report, cloud }));
+  assert.match(html, /官方反馈速览/);
+  assert.match(html, /width:100%/);
+  assert.match(html, /width:10%/);
+  assert.match(html, /展开分析过程/);
+  assert.doesNotMatch(html, /历史提及|缺少计数/);
 });

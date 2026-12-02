@@ -1,4 +1,5 @@
 import { evidenceLabels, metricText, quoteLabel, trendPeriods, type OfficialReport, type OfficialTopic, type CloudInsights } from "./OfficialReviewDetails";
+import { cloudLead, feedbackHighlights } from "./officialReviewPresentation";
 
 const clean = (value: string) => value.replace(/[\r\n]+/g, " ").replace(/[<>]/g, character => character === "<" ? "&lt;" : "&gt;").replace(/[|]/g, "\\|");
 
@@ -13,6 +14,19 @@ export function officialReviewMarkdown(report: OfficialReport, returns: Official
     analyzed ? `DeepSeek / ${clean(cloud.model)} · ${cloud.generated_at.slice(0, 10)}${cloud.partial ? " · 已归档部分有依据的判断" : ""}` :
       "深度分析状态：未生成新版 DeepSeek 分析。本文件含本机证据与判断。",
     "", "## 选品结论", "", clean(report.summary)];
+  const lead = cloudLead(cloud);
+  if (lead) {
+    lines.push("", `> AI 归纳 · ${clean(lead.title)}`);
+    if (lead.observation) lines.push(`> ${clean(lead.observation)}`);
+    if (lead.decision || lead.action) lines.push(`> 优先核验 · ${clean(lead.decision || lead.action)}`);
+  }
+  const { positive, negative } = feedbackHighlights(report);
+  if (lead && (positive.length || negative.length)) {
+    lines.push("", "## 官方反馈速览", "", "正负主题共用提及次数刻度，每侧最多四项。", "",
+      "| 方向 | 主题 | 提及次数 |", "| --- | --- | --- |");
+    for (const row of positive) lines.push(`| 正向 | ${clean(row.label)} | ${row.mentions} |`);
+    for (const row of negative) lines.push(`| 负向 | ${clean(row.label)} | ${row.mentions} |`);
+  }
   const rows = report.topics || [];
   const byId = new Map(rows.map(row => [row.id, row]));
   const blocks = [

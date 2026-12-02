@@ -242,7 +242,10 @@ def test_official_pdf_download_requires_owner_and_returns_an_attachment():
     client = TestClient(app)
     url = "/official/export/pdf"
     request = {"asin": "B0FYLYCM5X", "cloud": True,
-               "markdown": "# 官方评论报告\n\n## DeepSeek 深度分析\n\n验完怎么决定\n"}
+               "markdown": "# 官方评论报告\n\n> AI 归纳 · 核对尺寸\n> 试装后复核拿取余量\n\n"
+                           "## 官方反馈速览\n\n| 方向 | 主题 | 提及次数 |\n| --- | --- | --- |\n"
+                           "| 正向 | 收纳整理 | 17 |\n| 负向 | 整体尺寸 | 1 |\n\n"
+                           "## DeepSeek 深度分析\n\n- 验完怎么决定　试装后复核拿取余量\n"}
     assert client.post(url, json=request).status_code == 401
     app.dependency_overrides[review_analyzer.require_owner] = lambda: object()
     response = client.post(url, json=request)

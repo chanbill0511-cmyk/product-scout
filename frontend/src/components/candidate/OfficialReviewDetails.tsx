@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react";
 import ProductImage from "@/components/product/ProductImage";
 import { formatOfficialTopicMetrics } from "@/lib/officialTopicMetrics";
+import { OfficialReviewBrief } from "./OfficialReviewBrief";
 
 export type OfficialTopic = {
   topic: string; collection: string; index: number; topic_id?: string; sentiment?: string;
@@ -139,15 +140,15 @@ export function RiskCards({ report, evidence, concise = false }: { report: Offic
 }
 
 export function DeepFindings({ report, cloud, evidence }: { report: OfficialReport; cloud?: CloudInsights | null; evidence?: (ids: string[], snippets?: string[]) => void }) {
+  const hasCloudBrief = cloud?.version === 2 && cloud.findings.length > 0;
   const blocks: [string, Finding[]][] = [
-    ...(cloud?.version === 2 ? [[`DeepSeek 深度分析 · ${cloud.model}`, cloud.findings] as [string, Finding[]]] : []),
     ...(report.insights?.snippets?.length ? [["本机片段分析", report.insights.snippets] as [string, Finding[]]] : []),
     ["跨主题选品判断", report.insights?.combined || []],
     ["常见问题与验样推论", report.insights?.issues || []],
     ["使用情境与阶段线索", report.insights?.contexts || []],
   ];
   if (cloud && cloud.version !== 2) blocks.push([`历史云端验样建议 · ${cloud.model}`, cloud.findings]);
-  return <section className="space-y-4">
+  const localFindings = <div className="space-y-4">
     {blocks.map(([title, list]) => <section key={title} className={card}>
       <h3 className="font-semibold">{title}</h3>
       {!list.length && <p className="mt-1 text-sm text-slate-500">当前证据不足以生成这部分判断。</p>}
@@ -175,6 +176,13 @@ export function DeepFindings({ report, cloud, evidence }: { report: OfficialRepo
           {evidence && <button type="button" className="mt-2 text-xs text-teal-800 underline" onClick={() => evidence([positive.id, negative.id])}>核对正反依据</button>}
         </li>)}</ul> : <p className="mt-1 text-sm text-slate-500">当前未观察到同名主题的正负记录。</p>}
     </section>
+  </div>;
+  return <section className="space-y-4">
+    {hasCloudBrief && <OfficialReviewBrief report={report} cloud={cloud} evidence={evidence} />}
+    {hasCloudBrief ? <details className="review-evidence-group">
+      <summary>本机分析与正负分歧</summary>
+      <div className="mt-3">{localFindings}</div>
+    </details> : localFindings}
   </section>;
 }
 
