@@ -13,7 +13,7 @@ from app.integrations.ai_provider import DeepSeekProvider
 from app.services.amazon_market_research_service import digest
 
 NAMESPACE = "official_review_cloud_insights"
-VERSION = 1
+VERSION = 2
 # These are application-defined dimensions and tests. Amazon topic labels are
 # matched locally; the model only receives these dimensions and anonymous cues.
 DIMENSIONS = {
@@ -59,16 +59,73 @@ def decorate(rows):
                                  else "limited" if observed <= 2 else "observed")
 
 
-def deeper_findings(positives, negatives, disagreements):
+def _mentions(row):
+    return f"{row['mentions']} 次提及" if row["mentions"] is not None else "提及量未返回"
+
+
+def _decision_patterns(rows, disagreements):
+    strengths = {}
+    for row in sorted(rows, key=lambda item: -(item["mentions"] or 0)):
+        if row["sentiment"] == "positive" and row["evidence_level"] == "observed":
+            strengths.setdefault(row["dimension"], row)
+    combined = []
+    organization, care = strengths.get("organization"), strengths.get("care")
+    fit = next((pair for pair in disagreements if pair["positive"]["dimension"] == "fit"
+                and pair["positive"]["evidence_level"] == "observed"), None)
+    if organization and fit:
+        positive, negative = fit["positive"], fit["negative"]
+        combined.append({
+            "title": "保留分类收纳，把尺寸适配列为样品放行条件",
+            "observation": f"{organization['label']}有 {_mentions(organization)}；{positive['label']}正向 {_mentions(positive)}，"
+                           f"负向 {_mentions(negative)}。正负反馈并存，适用边界需要结合实物验证。",
+            "hypothesis": "固定分格可能兼顾台面秩序和快速取用，但在窄台面或放入偏宽的物品时，格位与取用空间可能相互挤占。",
+            "action": "在正常与偏窄的台面上试摆同一组常用物品。分别记录产品外廓、格内净尺寸及取出物品所需空间。",
+            "decision": "目标物件能稳定放入且取出时无需挪动邻格，才将对应适配范围写入页面；否则先改格位或收窄适配承诺。",
+            "status": "先验适配", "refs": [organization["id"], positive["id"], negative["id"]],
+        })
+    if organization and care:
+        combined.append({
+            "title": "验证日常好取用能否延续到满载后的清洁",
+            "observation": f"{organization['label']}和{care['label']}分别有 {_mentions(organization)}和 {_mentions(care)}。"
+                           "两组记录分别支持取用和维护，无法据此判断二者是否出自同一批买家。",
+            "hypothesis": "隔间有助于分类，但接缝、积水或难以复装的部位可能增加满载后的维护成本。",
+            "action": "用同一批物品连续完成收纳、取用、拆洗、沥干和复装，记录积水点、难触达处及必须清空的格位。",
+            "decision": "保留能维持取用顺序的结构；若清洗必须腾空全部格位，优先验证局部拆洗或更易触达的结构。",
+            "status": "保留并验证", "refs": [organization["id"], care["id"]],
+        })
+    expectation = next((row for row in rows if row["dimension"] == "expectation"
+                        and row["sentiment"] == "negative" and not row["historical"]
+                        and (row["mentions"] or 0) > 0), None)
+    if fit and expectation:
+        size = fit["negative"]
+        combined.append({
+            "title": "区分实物适配缺口和详情页预期偏差",
+            "observation": f"{size['label']}负向 {_mentions(size)}，{expectation['label']}负向 {_mentions(expectation)}。"
+                           "两条主题无法说明同一买家遇到了两种问题。",
+            "hypothesis": "即使样品能容纳常规物品，示意比例或只标外廓尺寸也可能让用户高估格内空间。",
+            "action": "让试用者先按页面说明预测哪些物品能放入，再用实物试装并记录预期与结果不一致的部位。",
+            "decision": "若实物符合目标规格但预测有偏差，补格内尺寸和适配示例；若目标物品实际放不进，先调整结构或限定适配范围。",
+            "status": "分辨结构与页面问题", "refs": [size["id"], expectation["id"]],
+        })
+    return combined
+
+
+def deeper_findings(positives, negatives, disagreements, rows):
     needs = [row for row in negatives if not row["historical"]]
     active_strengths = [row for row in positives if row["evidence_level"] == "observed"]
-    issues = [
-        {"title": row["label"], "observation": "官方记录了此负向主题。",
-         "hypothesis": HYPOTHESES.get(row["dimension"], ""),
-         "action": actions_for(row), "refs": [row["id"]],
-         "status": "优先核对" if row["evidence_level"] == "observed" else "线索有限"}
-        for row in needs[:4]
-    ]
+    issues_by_dimension = {}
+    for row in needs:
+        issues_by_dimension.setdefault(row["dimension"] or row["id"], []).append(row)
+    issues = []
+    for related in issues_by_dimension.values():
+        row = related[0]
+        observation = "；".join(f"{item['label']}：{_mentions(item)}" for item in related)
+        supported = any(item["evidence_level"] == "observed" for item in related)
+        issues.append({"title": DIMENSIONS[row["dimension"]][0] if row["dimension"] else row["label"],
+                       "observation": observation,
+                       "hypothesis": HYPOTHESES.get(row["dimension"], ""),
+                       "action": actions_for(row), "refs": [item["id"] for item in related],
+                       "status": "优先核对" if supported else "线索有限"})
     contexts = [
         {"title": STAGES[row["dimension"]], "observation": f"「{row['label']}」可以作为这一环节的检查线索。",
          "action": actions_for(row), "refs": [row["id"]], "status": "按主题推导的核验情境"}
@@ -77,49 +134,68 @@ def deeper_findings(positives, negatives, disagreements):
     by_stage = {}
     for row in contexts:
         by_stage.setdefault(row["title"], row)
-    combined = []
-    if active_strengths and disagreements:
+    combined = _decision_patterns(rows, disagreements)
+    if not combined and active_strengths and disagreements:
         strength, pair = active_strengths[0], disagreements[0]
         combined.append({"title": f"保留{strength['label']}体验，先核对{pair['positive']['label']}",
                          "observation": "前一项有主要正向信号，后一项在正负反馈中均有记录。",
                          "action": actions_for(pair["negative"]), "status": "选品建议",
                          "refs": list(dict.fromkeys([strength["id"], pair["positive"]["id"], pair["negative"]["id"]]))})
-    elif active_strengths and len(active_strengths) > 1:
+    elif not combined and active_strengths and len(active_strengths) > 1:
         a, b = active_strengths[:2]
         combined.append({"title": f"同时核对{a['label']}和{b['label']}体验",
                          "observation": "两项分别出现在商品正向主题中。",
                          "action": "用同一件样品分别完成两项体验检查。", "status": "选品建议", "refs": [a["id"], b["id"]]})
-    return {"issues": issues, "contexts": list(by_stage.values())[:5], "combined": combined}
+    return {"issues": issues[:4], "contexts": list(by_stage.values())[:5], "combined": combined}
 
 
-def cloud_input(report):
+def cloud_input(report, *, legacy=False):
     """Allowlisted, locally synthesized cues. Never copy official rows or metrics."""
     groups = []
-    for row in [*report["strengths"], *report["pain_points"]]:
+    rows = [*report["strengths"], *report["pain_points"]] if legacy else sorted(
+        report["topics"], key=lambda row: (row["evidence_level"] != "observed", -(row["mentions"] or 0)))
+    for row in rows:
         if row["historical"] or not row["dimension"]:
             continue
-        groups.append((row["dimension"], "保留体验" if row["sentiment"] == "positive" else "验样观察", [row["id"]]))
+        cue = ("保留体验" if row["sentiment"] == "positive" else "验样观察") if legacy else {
+            ("positive", True): "有正向体验依据", ("negative", True): "有负向反馈依据",
+            ("positive", False): "初步正向线索", ("negative", False): "低样本负向线索",
+        }[(row["sentiment"], row["evidence_level"] == "observed")]
+        groups.append((row["dimension"], cue, [row["id"]]))
     for pair in report["disagreements"][:3]:
         dimension = pair["positive"]["dimension"]
         if dimension:
-            groups.insert(0, (dimension, "同类反馈有分歧", [pair["positive"]["id"], pair["negative"]["id"]]))
+            cue = "同类反馈有分歧"
+            if not legacy and pair["negative"]["evidence_level"] != "observed":
+                cue = "有正负反馈，负向依据有限"
+            groups.insert(0, (dimension, cue, [pair["positive"]["id"], pair["negative"]["id"]]))
     refs, signals, used = {}, [], set()
     for dimension, cue, ids in groups:
         if (dimension, cue) in used:
             continue
+        if not legacy and len(signals) == 15:
+            break
         used.add((dimension, cue))
         token = f"S{len(signals) + 1}"
         signals.append({"id": token, "dimension": DIMENSIONS[dimension][0], "cue": cue})
         refs[token] = ids
-    return {"signals": signals}, refs
+    payload = {"signals": signals}
+    if not legacy:
+        product = report.get("product") or {}
+        description = " ".join(product.get(key) or "" for key in ("title", "class_name"))
+        if re.search(r"\b(toothbrush holder|bathroom (counter )?organi[sz]er)", description, re.I):
+            payload["context"] = "浴室台面收纳"
+    return payload, refs
 
 
 class CloudFinding(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    kind: Literal["验样方法", "可能原因", "综合建议"]
-    title: str = Field(min_length=1, max_length=60)
-    hypothesis: str = Field(default="", max_length=160)
-    action: str = Field(min_length=1, max_length=220)
+    kind: Literal["设计取舍", "原因假设", "使用情境"]
+    title: str = Field(min_length=5, max_length=60)
+    observation: str = Field(min_length=14, max_length=160)
+    hypothesis: str = Field(min_length=14, max_length=220)
+    action: str = Field(min_length=14, max_length=260)
+    decision: str = Field(min_length=14, max_length=220)
     support: list[str] = Field(min_length=1, max_length=5)
 
 
@@ -128,36 +204,58 @@ class CloudOutput(BaseModel):
     findings: list[CloudFinding] = Field(min_length=1, max_length=8)
 
 
-def cloud_identity(report, config):
-    payload, _ = cloud_input(report)
-    return digest([VERSION, report["report_id"], config.model, config.api_base, payload])
+def cloud_identity(report, config, *, legacy=False):
+    payload, _ = cloud_input(report, legacy=legacy)
+    return digest([1 if legacy else VERSION, report["report_id"], config.model, config.api_base, payload])
 
 
-def read_cloud(db, report, config):
+def read_cloud(db, report, config, *, include_legacy=True):
     with db.read() as tx:
         row = tx.get(NAMESPACE, cloud_identity(report, config))
-        return row.payload if row else None
+        if row:
+            return row.payload
+        if include_legacy:
+            old = tx.get(NAMESPACE, cloud_identity(report, config, legacy=True))
+            return {**old.payload, "version": 1} if old else None
+        return None
 
 
 async def _call_cloud(config, payload, refs):
-    provider = DeepSeekProvider(replace(config, max_tokens=1800, temperature=0.2))
+    provider = DeepSeekProvider(replace(config, max_tokens=3400, temperature=0.2))
     text = await provider.chat(
         [{"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
-        "你收到的是本地筛选出的通用商品体验线索。按线索给中文样品核验方案。"
-        "原因必须写成可核验的假设，优先解释如何实际测试。不要推断人群、商品事实、频率、评分、数值、退货率或编造引语。"
-        "每项引用一个或多个输入 id。仅返回 JSON "
-        '{"findings":[{"kind":"验样方法","title":"标题","hypothesis":"待验证假设","action":"操作方法","support":["S1"]}]}。',
+        "你是选品研究员。输入是本机归纳的体验线索，可能附通用使用场景。生成简体中文决策报告。"
+        "至少两个不同维度时，首条必须是设计取舍并引用不同维度。解释同一设计如何改善一种体验却可能损害另一种。"
+        "同一维度有正负反馈时解释在什么条件下可能分化。低样本线索只提出验证方向。"
+        "其余有依据时给原因假设、使用情境。描述用户任务、物理或操作机理、在哪个使用环节发生，避免编造用户群、结构、评论原文和统计。"
+        "每项的 observation 解释关联的线索，hypothesis 解释条件和机制，action 写明用什么、怎么对照、观察什么，"
+        "decision 写出测试出现不同结果时应保留或改规格、改说明、继续观察的条件。"
+        "只使用输入编号做引用，正文不写数字、百分比、引语或证据编号。禁止重复项目或用换词复述输入。"
+        '仅返回 JSON：{"findings":[{"kind":"设计取舍","title":"选品判断","observation":"线索和局限",'
+        '"hypothesis":"条件和机制","action":"测试操作","decision":"结果如何改变决策","support":["S1","S2"]}]}。',
         json_output=True,
     )
     result = CloudOutput.model_validate_json(text)
     findings = []
+    dimensions = {entry["id"]: entry["dimension"] for entry in payload["signals"]}
+    cross_dimension = len(set(dimensions.values())) >= 2
+    seen_titles = set()
     for item in result.findings:
-        if not set(item.support) <= refs.keys() or re.search(r"\d|[%％“”]", item.title + item.hypothesis + item.action):
+        body = [item.title, item.observation, item.hypothesis, item.action, item.decision]
+        if not set(item.support) <= refs.keys() or any(re.search(r"\d|[%％“”]", value) for value in body):
             raise ValueError("Invalid cloud insight")
-        if not item.title.strip() or not item.action.strip():
-            raise ValueError("Missing cloud insight")
+        normalized = [re.sub(r"\W", "", value) for value in body]
+        if any(len(value) < (5 if index == 0 else 12) for index, value in enumerate(normalized)):
+            raise ValueError("Missing cloud reasoning")
+        if len(set(normalized)) != len(normalized) or normalized[0] in seen_titles:
+            raise ValueError("Repeated cloud reasoning")
+        seen_titles.add(normalized[0])
+        if item.kind == "设计取舍" and len({dimensions[key] for key in item.support}) < 2:
+            raise ValueError("Trade-off needs evidence from different dimensions")
         findings.append({**item.model_dump(exclude={"support"}),
                          "refs": list(dict.fromkeys(row for key in item.support for row in refs[key]))})
+    if cross_dimension and (len(findings) < 2 or findings[0]["kind"] != "设计取舍"):
+        raise ValueError("Missing cross-dimension decision")
     return findings
 
 
@@ -165,7 +263,7 @@ _inflight = {}
 
 
 async def generate_cloud(db, report, config, still_current):
-    old = read_cloud(db, report, config)
+    old = read_cloud(db, report, config, include_legacy=False)
     if old:
         return old
     identity = cloud_identity(report, config)
@@ -174,7 +272,7 @@ async def generate_cloud(db, report, config, still_current):
         findings = await _call_cloud(config, payload, refs)
         still_current()
         stamp = datetime.now(timezone.utc).isoformat()
-        value = {"model": config.model, "generated_at": stamp, "findings": findings}
+        value = {"version": VERSION, "model": config.model, "generated_at": stamp, "findings": findings}
         with db.write() as tx:
             row = tx.get(NAMESPACE, identity)
             if row:

@@ -2,53 +2,62 @@ import { evidenceLabels, metricText, quoteLabel, trendPeriods, type OfficialRepo
 
 const clean = (value: string) => value.replace(/[\r\n]+/g, " ").replace(/[<>]/g, character => character === "<" ? "&lt;" : "&gt;").replace(/[|]/g, "\\|");
 
+export const officialReviewTitle = (cloud?: CloudInsights | null) =>
+  cloud?.version === 2 ? "官方评论报告 · DeepSeek 深度分析" : "官方评论报告 · 本机证据与判断";
+
 export function officialReviewMarkdown(report: OfficialReport, returns: OfficialTopic[], cloud?: CloudInsights | null) {
   const product = report.product;
-  const lines = ["# 官方评论深度报告", "", `ASIN ${report.asin} · Amazon 美国站`,
-    `快照 ${report.snapshot_id}`, "", "## 商品概况", "",
-    `- 商品　${clean(product?.title || report.asin)}`,
-    `- 父 ASIN　${product?.parents?.join("、") || "待核对"}`,
-    `- 目录已确认子体　${product?.children?.length || "待核对"}`,
-    `- 美国站新品观察报价　${quoteLabel(product)}${product?.price?.state === "historical" ? "（历史）" : ""}${product?.price?.observed_at ? " · " + product.price.observed_at.slice(0, 10) + " · 不含运费" : ""}`,
-    ...(product?.evidence_id ? [`- 目录证据　${product.evidence_id} · ${product.observed_at || ""}`] : []),
-    ...(product?.price?.source_evidence_id ? [`- 报价证据　${product.price.source_evidence_id}`] : []),
-    "", "## 综合判断", "", clean(report.summary), "", "## 正向与负向主题", "",
-    "| 方向 | 主题 | 官方指标 |", "| --- | --- | --- |"];
+  const analyzed = cloud?.version === 2;
+  const lines = [`# ${officialReviewTitle(cloud)}`, "",
+    `${clean(product?.title || report.asin)} · ASIN ${report.asin} · Amazon 美国站`,
+    analyzed ? `DeepSeek / ${clean(cloud.model)} · ${cloud.generated_at.slice(0, 10)}` :
+      "深度分析状态：未生成新版 DeepSeek 分析。本文件含本机证据与判断。",
+    "", "## 选品结论", "", clean(report.summary)];
   const rows = report.topics || [];
-  for (const row of rows) lines.push(`| ${row.sentiment === "negative" ? "负向" : "正向"} | ${clean(row.label)}${row.historical ? "（历史）" : ""} | ${metricText(row)} |`);
-  lines.push("", "## 正负分歧", "");
-  for (const { positive, negative } of report.disagreements || []) {
-    lines.push(`- ${clean(positive.label)}　正向 ${metricText(positive)} · 负向 ${metricText(negative)}`);
-  }
+  const byId = new Map(rows.map(row => [row.id, row]));
   const blocks = [
-    { title: "常见问题与验样推论", items: report.insights?.issues },
-    { title: "使用情境与阶段线索", items: report.insights?.contexts },
-    { title: "跨主题综合洞察", items: report.insights?.combined },
-    ...(cloud ? [{ title: `云端验样建议 · ${cloud.model}`, items: cloud.findings }] : []),
+    ...(analyzed ? [{ title: "DeepSeek 深度分析", items: cloud.findings }] : []),
+    { title: "本机跨主题判断", items: report.insights?.combined },
+    { title: "待复现的问题", items: report.insights?.issues },
+    { title: "待验证的使用情境", items: report.insights?.contexts },
+    ...(cloud && !analyzed ? [{ title: `历史云端验样建议 · ${cloud.model}`, items: cloud.findings }] : []),
   ];
   for (const block of blocks) {
+    if (!block.items?.length) continue;
     lines.push("", `## ${clean(block.title)}`, "");
-    if (!block.items?.length) lines.push("当前证据不足。");
     for (const item of block.items || []) {
       lines.push(`### ${clean(item.title)}`, "");
       if (item.observation) lines.push(clean(item.observation));
       if (item.hypothesis) lines.push(`- 待验证解释　${clean(item.hypothesis)}`);
       lines.push(`- 怎么验　${clean(item.action)}`);
+      if (item.decision) lines.push(`- 验完怎么决定　${clean(item.decision)}`);
       lines.push(`- 来源　${item.refs.map(id => {
-        const row = rows.find(topic => topic.id === id);
-        return row ? `${clean(row.label)}（${row.sentiment === "negative" ? "负向" : "正向"}，${row.sources.map(source => `${source.evidence_id}#${source.index + 1}`).join("、")}）` : id;
+        const row = byId.get(id);
+        return row ? `${clean(row.label)}（${row.sentiment === "negative" ? "负向" : "正向"}，${row.sources.map(source => `${source.evidence_id}#${source.index + 1}`).join("、")}）` : "待核对";
       }).join("、")}`, "");
     }
   }
-  lines.push("", "## 趋势与类目", "");
+  lines.push("", "## 证据附录", "", `快照 ${report.snapshot_id}`, "", "### 商品概况", "",
+    `- 父 ASIN　${product?.parents?.join("、") || "待核对"}`,
+    `- 目录已确认子体　${product?.children?.length || "待核对"}`,
+    `- 美国站新品观察报价　${quoteLabel(product)}${product?.price?.state === "historical" ? "（历史）" : ""}${product?.price?.observed_at ? " · " + product.price.observed_at.slice(0, 10) + " · 不含运费" : ""}`,
+    ...(product?.evidence_id ? [`- 目录证据　${product.evidence_id} · ${product.observed_at || ""}`] : []),
+    ...(product?.price?.source_evidence_id ? [`- 报价证据　${product.price.source_evidence_id}`] : []),
+    "", "### 正向与负向主题", "", "| 方向 | 主题 | 官方指标 |", "| --- | --- | --- |");
+  for (const row of rows) lines.push(`| ${row.sentiment === "negative" ? "负向" : "正向"} | ${clean(row.label)}${row.historical ? "（历史）" : ""} | ${metricText(row)} |`);
+  if (report.disagreements?.length) lines.push("", "### 正负分歧", "");
+  for (const { positive, negative } of report.disagreements || []) {
+    lines.push(`- ${clean(positive.label)}　正向 ${metricText(positive)} · 负向 ${metricText(negative)}`);
+  }
+  lines.push("", "### 趋势与类目", "");
   for (const trend of report.trends || []) {
     lines.push(`- ${clean(trend.label || trend.topic || "")} · ${trend.sentiment === "negative" ? "负向" : "正向"} · ${trend.evidence_id}`);
-    for (const point of trendPeriods(trend)) {
-      lines.push(`  - ${point.value != null ? `${point.start} 至 ${point.end}　${point.value}%` : `${point.month}　本期未返回`}`);
-    }
+    const periods = trendPeriods(trend).map(point => point.value != null ?
+      `${point.start} 至 ${point.end}　${point.value}%` : `${point.month}　本期未返回`);
+    if (periods.length) lines.push(`  ${periods.join("；")}`);
   }
   for (const topic of returns) lines.push(`- 类目退货 · ${clean(topic.topic)} · 节点 ${topic.entity_id} · ${topic.evidence_id}`);
-  lines.push("", "## 官方证据", "");
+  lines.push("", "### 官方证据索引", "");
   for (const [key, label] of Object.entries(evidenceLabels)) lines.push(`- ${label}　${({ observed: "已取得", historical: "历史", empty: "官方未返回" } as Record<string,string>)[report.statuses[key]] || "待核对"}`);
   for (const row of rows) for (const source of row.sources) {
     const date = source.observed_at || "";

@@ -17,8 +17,8 @@ export type TopicRow = {
   mentions?: number | null; percentage?: number | null; impact?: number | null; historical: boolean;
   orders: string[]; evidence_level?: string; subtopics?: string[]; sources: OfficialTopic[]; trend?: Trend | null;
 };
-export type Finding = { title: string; observation?: string; hypothesis?: string; action: string; refs: string[]; status?: string; kind?: string };
-export type CloudInsights = { model: string; generated_at: string; findings: Finding[] };
+export type Finding = { title: string; observation?: string; hypothesis?: string; action: string; decision?: string; refs: string[]; status?: string; kind?: string };
+export type CloudInsights = { model: string; generated_at: string; findings: Finding[]; version?: number };
 export type ReviewProduct = { asin: string; title?: string; brand?: string; class_name?: string; image?: string;
   parents?: string[]; children?: string[]; observed_at?: string; evidence_id?: string;
   price?: { state: string; price_min_usd?: number; price_max_usd?: number; observed_at?: string; source_evidence_id?: string } };
@@ -127,12 +127,29 @@ export function RiskCards({ report, evidence, concise = false }: { report: Offic
 
 export function DeepFindings({ report, cloud, evidence }: { report: OfficialReport; cloud?: CloudInsights | null; evidence?: (ids: string[]) => void }) {
   const blocks: [string, Finding[]][] = [
+    ...(cloud?.version === 2 ? [[`DeepSeek 深度分析 · ${cloud.model}`, cloud.findings] as [string, Finding[]]] : []),
+    ["跨主题选品判断", report.insights?.combined || []],
     ["常见问题与验样推论", report.insights?.issues || []],
     ["使用情境与阶段线索", report.insights?.contexts || []],
-    ["跨主题综合洞察", report.insights?.combined || []],
   ];
-  if (cloud) blocks.push([`云端验样建议 · ${cloud.model}`, cloud.findings]);
+  if (cloud && cloud.version !== 2) blocks.push([`历史云端验样建议 · ${cloud.model}`, cloud.findings]);
   return <section className="space-y-4">
+    {blocks.map(([title, list]) => <section key={title} className={card}>
+      <h3 className="font-semibold">{title}</h3>
+      {!list.length && <p className="mt-1 text-sm text-slate-500">当前证据不足以生成这部分判断。</p>}
+      <ul className="mt-2 divide-y divide-slate-100">{list.map((item, index) => <li key={index} className="space-y-1 break-words py-2 text-sm">
+        <p className="font-medium">{item.title}{(item.status || item.kind) && <span className="ml-2 text-xs font-normal text-amber-800">{item.status || item.kind}</span>}</p>
+        {item.observation && <p>{item.observation}</p>}
+        {item.hypothesis && <p className="text-slate-600">待验证解释　{item.hypothesis}</p>}
+        <p className="text-teal-900">怎么验　{item.action}</p>
+        {item.decision && <p className="font-medium">验完怎么决定　{item.decision}</p>}
+        {evidence ? <button type="button" className="text-xs text-teal-800 underline" onClick={() => evidence(item.refs)}>查看依据</button> :
+          <p className="text-xs text-slate-600">依据　{item.refs.flatMap(id => {
+            const row = report.topics?.find(topic => topic.id === id);
+            return row ? row.sources.map(source => `${row.label}（${sign(row.sentiment)}） ${source.evidence_id}#${source.index + 1}`) : [];
+          }).join("；") || "待核对"}</p>}
+      </li>)}</ul>
+    </section>)}
     <section className={card}><h3 className="font-semibold">正负分歧</h3>
       {report.disagreements?.length ? <ul className="mt-2 divide-y divide-slate-100">{report.disagreements.map(({ positive, negative }) =>
         <li className="py-2 text-sm" key={positive.id}>
@@ -142,21 +159,6 @@ export function DeepFindings({ report, cloud, evidence }: { report: OfficialRepo
           {evidence && <button type="button" className="mt-2 text-xs text-teal-800 underline" onClick={() => evidence([positive.id, negative.id])}>核对正反依据</button>}
         </li>)}</ul> : <p className="mt-1 text-sm text-slate-500">当前未观察到同名主题的正负记录。</p>}
     </section>
-    {blocks.map(([title, list]) => <section key={title} className={card}>
-      <h3 className="font-semibold">{title}</h3>
-      {!list.length && <p className="mt-1 text-sm text-slate-500">当前证据不足以生成这部分判断。</p>}
-      <ul className="mt-2 divide-y divide-slate-100">{list.map((item, index) => <li key={index} className="space-y-1 break-words py-2 text-sm">
-        <p className="font-medium">{item.title}{(item.status || item.kind) && <span className="ml-2 text-xs font-normal text-amber-800">{item.status || item.kind}</span>}</p>
-        {item.observation && <p>{item.observation}</p>}
-        {item.hypothesis && <p className="text-slate-600">待验证解释　{item.hypothesis}</p>}
-        <p className="text-teal-900">怎么验　{item.action}</p>
-        {evidence ? <button type="button" className="text-xs text-teal-800 underline" onClick={() => evidence(item.refs)}>查看依据</button> :
-          <p className="text-xs text-slate-600">依据　{item.refs.flatMap(id => {
-            const row = report.topics?.find(topic => topic.id === id);
-            return row ? row.sources.map(source => `${row.label}（${sign(row.sentiment)}） ${source.evidence_id}#${source.index + 1}`) : [];
-          }).join("；") || "待核对"}</p>}
-      </li>)}</ul>
-    </section>)}
   </section>;
 }
 

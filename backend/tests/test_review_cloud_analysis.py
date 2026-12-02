@@ -101,12 +101,18 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
     from types import SimpleNamespace
     from app.core.selection_db import SelectionDB
     from app.services import official_review_insights as deep
+    from app.services.official_review_reports import read_report
     from test_official_review_report import feedback
 
     db = SelectionDB(tmp_path / "official.sqlite")
     config = ModelConfig("test-cloud", api_key="fixture")
     calls = []
     observation = feedback("e9fa8343-adcc-4fd5-a5ce-71fc1c8ba455")
+    observation["product"] = {"title": "Bathroom Counter Organizers with 3 PCS Qtip Holder (White)"}
+    report = read_report(db, "owner", ["cred", {}], observation)
+    with db.write() as tx:
+        tx.insert(deep.NAMESPACE, deep.cloud_identity(report, config, legacy=True),
+                  {"model": config.model, "generated_at": "2026-12-01", "findings": []}, created_at="2026-12-01")
 
     class Provider:
         def __init__(self, _):
@@ -119,8 +125,23 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
             assert "B0FYLYCM5X" not in str(sent)
             assert "Organizing Capabilities" not in str(sent)
             assert "numberOfMentions" not in str(sent)
-            return json.dumps({"findings": [{"kind": "验样方法", "title": "核对收纳", "action": "取样试装常用物品",
-                                            "hypothesis": "", "support": [sent["signals"][0]["id"]]}]})
+            support = list({signal["dimension"]: signal["id"] for signal in sent["signals"]}.values())
+            finding = {"kind": "设计取舍", "title": "核对取用和稳定性的取舍",
+                       "observation": "收纳和稳定性是独立线索，可能在满载取用时相互影响。",
+                       "hypothesis": "若常用较重物品集中在一侧，取出时的侧向作用可能带动底座。",
+                       "action": "在同一台面上对照均匀与偏侧装载，逐件取出并记录底座位移。",
+                       "decision": "若偏侧装载可稳定取出则保留格位设计，否则先调整底座或重物格布局。",
+                       "support": support}
+            if len(calls) == 1:
+                return json.dumps({"findings": [finding]})  # A single card is insufficient for a multi-dimension run.
+            return json.dumps({"findings": [finding, {
+                "kind": "使用情境", "title": "高频取用的模拟使用",
+                "observation": "收纳主题提示有必要单独检验常用小件的取放体验。",
+                "hypothesis": "取用路径被相邻物品占据时，分类收纳的优势可能会减弱。",
+                "action": "装入常用物与备用物并模拟单手取放，记录是否必须腾挪邻格。",
+                "decision": "若取放反复碰到邻格，调整开口方向；否则保留现有布置。",
+                "support": [support[0]],
+            }]})
 
     monkeypatch.setattr(deep, "DeepSeekProvider", Provider)
     monkeypatch.setattr(cloud, "deepseek_config", lambda: config)
@@ -138,7 +159,14 @@ def test_official_insights_confirm_current_snapshot_and_never_send_raw_product_d
     assert client.post("/official/insights", json=dict(run, confirmed=False)).status_code == 422
     assert client.post("/official/insights", json=dict(run, confirmed=True, preview_id="f"*64)).status_code == 409
     assert not calls
+    assert preview["context"] == "浴室台面收纳"
+    assert client.post("/official/insights", json=dict(run, confirmed=True)).status_code == 502
+    assert client.get("/official", params={"asin": request["asin"]}).json()["data"]["insights"]["version"] == 1
     response = client.post("/official/insights", json=dict(run, confirmed=True))
-    assert response.status_code == 200 and response.json()["data"]["findings"][0]["refs"]
+    assert response.status_code == 200
+    result = response.json()["data"]
+    assert result["version"] == 2 and len(result["findings"][0]["refs"]) == 2
+    assert "偏侧装载" in result["findings"][0]["decision"]
+    assert client.get("/official", params={"asin": request["asin"]}).json()["data"]["insights"] == result
     assert client.post("/official/insights", json=dict(run, confirmed=True)).status_code == 200
-    assert calls == [{"signals": preview["signals"]}]
+    assert calls == [{"signals": preview["signals"], "context": preview["context"]}] * 2

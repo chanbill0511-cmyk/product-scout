@@ -104,7 +104,7 @@ def official_insights_preview(req: OfficialSummaryRequest, owner=Depends(require
     report = _current_insight_report(req, owner)
     model = cloud_analysis.deepseek_config()
     payload, _ = deep_insights.cloud_input(report)
-    return APIResponse(data={"preview_id": _insight_preview_id(report, model), "signals": payload["signals"],
+    return APIResponse(data={"preview_id": _insight_preview_id(report, model), **payload,
                             "model": model.model, "configured": bool(model.api_key),
                             "enabled": not cloud_analysis.external_calls_disabled()}, source="derived")
 

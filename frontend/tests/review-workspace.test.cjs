@@ -48,3 +48,27 @@ test("historical, excluded and absent targets keep the list available without op
     assert.doesNotMatch(html, /review body for/);
   }
 });
+
+test("review exports identify the edition and put referenced decisions before evidence tables", () => {
+  const details = load("components/candidate/OfficialReviewDetails.tsx", {
+    "@/components/product/ProductImage": { __esModule: true, default: () => null },
+    "@/lib/officialTopicMetrics": load("lib/officialTopicMetrics.ts"),
+  });
+  const { officialReviewMarkdown } = load("components/candidate/officialReviewExport.ts", { "./OfficialReviewDetails": details });
+  const decision = { title: "先核对尺寸适配", hypothesis: "格内净宽可能限制取放", action: "试装常用物件", decision: "拿取受阻时调整格位", refs: ["fit"] };
+  const report = { asin: "B000000001", snapshot_id: "fixture", summary: "保留分类收纳", statuses: {},
+    topics: [{ id: "fit", label: "整体尺寸", sentiment: "negative", mentions: 1, sources: [{ evidence_id: "archive-source", index: 2 }] }],
+    insights: { combined: [decision] } };
+  const local = officialReviewMarkdown(report, []);
+  const historic = officialReviewMarkdown(report, [], { version: 1, model: "old", findings: [decision] });
+  const enhanced = officialReviewMarkdown(report, [], {
+    version: 2, model: "fixture-model", generated_at: "2026-12-02", findings: [{ ...decision, title: "先核对格位和取用空间" }],
+  });
+  assert.match(local, /^# 官方评论报告 · 本机证据与判断/);
+  assert.match(local, /未生成新版 DeepSeek 分析/);
+  assert.match(historic, /历史云端验样建议/);
+  assert.match(enhanced, /^# 官方评论报告 · DeepSeek 深度分析/);
+  assert.match(enhanced, /验完怎么决定　拿取受阻时调整格位/);
+  assert.match(enhanced, /整体尺寸（负向，archive-source#3）/);
+  assert.ok(enhanced.indexOf("先核对格位和取用空间") < enhanced.indexOf("## 证据附录"));
+});

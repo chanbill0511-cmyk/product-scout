@@ -8,7 +8,7 @@ import type { FindingSelection } from "@/components/candidate/CloudReviewReportV
 import OfficialReviewCloud from "./OfficialReviewCloud";
 import { DeepFindings, OfficialSources, ProductOverview, RiskCards, TopicBoards, TrendsAndReturns, evidenceLabels,
   type CloudInsights, type OfficialReport, type OfficialTopic } from "./OfficialReviewDetails";
-import { officialReviewMarkdown } from "./officialReviewExport";
+import { officialReviewMarkdown, officialReviewTitle } from "./officialReviewExport";
 import { apiRequest } from "@/lib/api";
 import { formatOfficialTopicMetrics } from "@/lib/officialTopicMetrics";
 import { jobPath, opportunityError, useDiscoveryJob } from "@/lib/useDiscoveryJob";
@@ -221,6 +221,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
   const strengths = report?.strengths || [];
   const issues = report?.pain_points || [];
   const quick = report?.quick_read;
+  const leadDecision = report?.insights?.combined?.find(item => item.decision);
   const adoption = review?.archived ? onAdopt : undefined;
   const changeSection = (next: Section) => {
     setSection(next);
@@ -234,7 +235,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
     if (!report) return;
     const url = URL.createObjectURL(new Blob([officialReviewMarkdown(report, returnTopics, cloud)], { type: "text/markdown;charset=utf-8" }));
     const anchor = document.createElement("a");
-    anchor.href = url; anchor.download = `ProductScout-official-review-${asin}.md`; anchor.click();
+    anchor.href = url; anchor.download = `ProductScout-${cloud?.version === 2 ? "deepseek-review" : "official-review"}-${asin}.md`; anchor.click();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   return <section id="opportunity-feedback" tabIndex={-1} className="review-reader min-w-0" aria-label={`官方评论分析 ${asin}`}>
@@ -276,8 +277,9 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
             {generating ? "正在生成 AI 报告…" : report?.model_state === "unavailable" ? "重试 AI 分析" : "生成评论分析"}
           </button>}
           {report && <button type="button" className="review-recheck" disabled={busy} onClick={() => void begin(true)}>重新核对官方证据</button>}
-          {report && <><button type="button" className="btn-light" onClick={download}>导出 Markdown</button>
-            <button type="button" className="btn-light" onClick={() => setPrinting(true)}>打印／保存 PDF</button></>}
+          {report && <><button type="button" className="btn-light" disabled={reading} onClick={download}>
+            {cloud?.version === 2 ? "导出 DeepSeek 报告" : "导出本机报告"} · Markdown</button>
+            <button type="button" className="btn-light" disabled={reading} onClick={() => setPrinting(true)}>打印／保存 PDF</button></>}
           {actions}
         </div>
       </div>
@@ -300,6 +302,11 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
               quick?.strength && quick.weak_issues ? "当前主要负向主题仅有少量提及或缺少提及量，先列入样品观察。" : report.summary}</p>
           </div>
         </div>
+        {leadDecision && <div className="mt-4 rounded-xl border border-teal-200 bg-white p-4">
+          <h4 className="font-semibold">{leadDecision.title}</h4>
+          <p className="mt-1 text-sm text-slate-600">{leadDecision.decision}</p>
+          <button type="button" className="mt-2 text-xs text-teal-800 underline" onClick={() => changeSection("insights")}>查看判断依据和验样方法</button>
+        </div>}
         <div className="mt-4 grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <ReportGroup title="值得保留的卖点" rows={strengths.slice(0, 2)} adopt={adoption} selected={selectedTopics} compact />
           <ReportGroup title="优先核对的痛点" rows={issues.slice(0, 2)} adopt={adoption} selected={selectedTopics} compact />
@@ -335,13 +342,13 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
         </div>}
       </div>
       {printing && createPortal(<article className="official-review-print space-y-4">
-        <header><h1 className="text-2xl font-semibold">官方评论深度报告</h1>
+        <header><h1 className="text-2xl font-semibold">{officialReviewTitle(cloud)}</h1>
           <p className="text-xs">ProductScout · Amazon 美国站 · 快照 {report.snapshot_id}</p></header>
         <ProductOverview product={report.product} asin={asin} />
         <p className="font-semibold">{report.summary}</p>
+        <DeepFindings report={report} cloud={cloud} />
         <RiskCards report={report} concise />
         <TopicBoards report={report} printing />
-        <DeepFindings report={report} cloud={cloud} />
         <TrendsAndReturns report={report} returns={returnTopics} printing />
         <OfficialSources report={report} filter={[]} />
       </article>, document.body)}

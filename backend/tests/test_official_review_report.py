@@ -150,15 +150,20 @@ def test_deep_report_keeps_full_topic_banks_disagreement_and_only_local_dimensio
          "metrics": {"asin": {"numberOfMentions": 11, "occurrencePercentage": 13.1, "starRatingImpact": 1.2}}},
         {**strong, "topic": "Size-Overall", "index": 6, "sentiment": "negative",
          "metrics": {"asin": {"numberOfMentions": 1, "occurrencePercentage": 25, "starRatingImpact": -0.04}}},
+        {**strong, "topic": "Ease Of Cleaning", "index": 7,
+         "metrics": {"asin": {"numberOfMentions": 11}}},
     ]
     report = reports.read_report(SelectionDB(tmp_path / "deep.sqlite"), "owner", ["cred", {}], data)
-    assert len(report["topics"]) == 5
+    assert len(report["topics"]) == 6
     pair, = report["disagreements"]
     assert pair["positive"]["mentions"] == 11 and pair["negative"]["mentions"] == 1
-    assert report["insights"]["combined"][0]["refs"]
+    fit, maintenance = report["insights"]["combined"]
+    assert len(fit["refs"]) == 3 and "正向 11 次提及，负向 1 次提及" in fit["observation"]
+    assert "放行条件" in fit["title"] and "收窄适配承诺" in fit["decision"]
+    assert len(maintenance["refs"]) == 2 and "复装" in maintenance["action"]
     assert any("线索有限" == entry["status"] and "总尺寸" in entry["hypothesis"] for entry in report["insights"]["issues"])
     outgoing, refs = cloud_input(report)
     assert all(set(row) == {"id", "dimension", "cue"} for row in outgoing["signals"])
-    assert {"id": "S1", "dimension": "尺寸与适配", "cue": "同类反馈有分歧"} in outgoing["signals"]
+    assert {"id": "S1", "dimension": "尺寸与适配", "cue": "有正负反馈，负向依据有限"} in outgoing["signals"]
     assert len(refs["S1"]) == 2
     assert not any(value in str(outgoing) for value in (ASIN, "Size-Overall", "13.1", strong["evidence_id"], pair["positive"]["id"]))
