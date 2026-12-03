@@ -470,7 +470,7 @@ def test_stale_scope_primary_reference_and_quote_mismatch_block(work):
         converter.convert(op["opportunity_id"], {**selection(op), "primary_reference_id": "not-in-concept"}, request_id="bad-ref", expected_revision=op["revision"])
     with pytest.raises(OpportunityError, match="报价"):
         converter.convert(op["opportunity_id"], {**selection(op), "quote_id": "not-selected"}, request_id="bad-quote", expected_revision=op["revision"])
-    changed = store.update(op["opportunity_id"], {"user_scenario": "Changed use case"}, expected_revision=op["revision"])["opportunity"]
+    changed = store.update(op["opportunity_id"], {"keyword": "New market keyword"}, expected_revision=op["revision"])["opportunity"]
     with pytest.raises(OpportunityError, match="最新方案"):
         converter.convert(op["opportunity_id"], selection(op), request_id="stale", expected_revision=changed["revision"])
 

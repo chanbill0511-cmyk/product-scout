@@ -1,5 +1,5 @@
 "use client";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { MessageSquare } from "lucide-react";
@@ -52,11 +52,12 @@ export default function Opportunities() {
     setDiscoveryKeyword((q.get("keyword") || "").slice(0, 200));
     if (out.size || q.get("view") === "saved") setPanel("saved");
   }, []);
-  useEffect(() => {
+  const loadItems = useCallback(() => {
     apiRequest<{ opportunities: Opportunity[] }>("/api/v1/opportunities")
       .then((x) => setItems(x.opportunities))
       .catch(() => setError("机会列表暂时不可用"));
   }, []);
+  useEffect(loadItems, [loadItems]);
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting.current) return;
@@ -135,7 +136,7 @@ export default function Opportunities() {
         <button type="button" className="work-tab" aria-current={panel === "discover" ? "page" : undefined} onClick={() => setPanel("discover")}>发现商品</button>
         <button type="button" className="work-tab" aria-current={panel === "saved" ? "page" : undefined} onClick={() => setPanel("saved")}>我的机会</button>
       </nav>
-      <div hidden={panel !== "discover"}><OpportunityDiscovery key={discoveryKeyword} initialKeyword={discoveryKeyword} /></div>
+      <div hidden={panel !== "discover"}><OpportunityDiscovery key={discoveryKeyword} initialKeyword={discoveryKeyword} onSaved={loadItems} /></div>
       <div hidden={panel !== "saved"}>
       <form onSubmit={create} className="mt-5 flex flex-wrap gap-3">
         <label className="min-w-64 flex-1">

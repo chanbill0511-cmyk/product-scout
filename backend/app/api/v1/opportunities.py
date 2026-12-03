@@ -8,7 +8,7 @@ from app.core.selection_db import RevisionConflict, SelectionDatabaseError
 from app.schemas.common import APIResponse
 from app.schemas.opportunity import (
     ASIN, DiscoveryId, CatalogSelectionBinding, OpportunityCreate, OpportunityModel, OpportunityUpdate, ReferenceCreate, ReferenceUpdate, ConceptCreate, DiscoverCatalog, CoverBatch,
-    SourcingMatchCreate, SourcingMatchUpdate, OpportunityQuoteCreate, OpportunityDemandCreate,
+    SourcingMatchCreate, SourcingMatchUpdate, OpportunityQuoteCreate, OpportunityDemandCreate, HistoricalReferenceReuse,
 )
 from app.services.market_opportunity_service import market_opportunity_store, OpportunityError
 from app.services.opportunity_discovery import opportunity_discovery, preview_price, preview_prices
@@ -16,7 +16,7 @@ from app.services.catalog_market_metrics import catalog_market_metrics
 from app.services.amazon_catalog_tracking import amazon_catalog_tracking, authorization
 from app.services.market_import_service import market_import_store
 from app.services.integration_runtime_service import AMAZON_SP, RuntimeDenied
-from app.services.opportunity_profit_screen import ProfitScreenWrite
+from app.services.opportunity_profit_screen import ProfitScreenInputs, ProfitScreenWrite, preview_cost_threshold
 from app.services.opportunity_demand_series import DemandSeriesWrite
 from app.services.amazon_research_jobs import ResearchJobError
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
@@ -249,6 +249,14 @@ async def profit_screen(opportunity_id: str, payload: ProfitScreenWrite, if_matc
         opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id), source="derived")
 
 
+@router.post("/{opportunity_id}/profit-screen/threshold")
+async def estimate_cost_threshold(opportunity_id: str, payload: ProfitScreenInputs):
+    value = market_opportunity_store.get(opportunity_id)
+    if value is None:
+        raise OpportunityError("OPPORTUNITY_NOT_FOUND", "机会不存在", 404)
+    return APIResponse(data=preview_cost_threshold(value, payload.model_dump(mode="json")), source="derived")
+
+
 @router.patch("/{opportunity_id}")
 async def update_opportunity(opportunity_id: str, payload: OpportunityUpdate, if_match: IfMatch = None):
     result = market_opportunity_store.update(opportunity_id, payload.model_dump(mode="json", exclude_unset=True), expected_revision=_revision(if_match))
@@ -270,6 +278,13 @@ async def bind_catalog_selection(
 @router.post("/{opportunity_id}/references")
 async def add_reference(opportunity_id: str, payload: ReferenceCreate, if_match: IfMatch = None):
     result = market_opportunity_store.add_reference(opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id)
+    return APIResponse(data=result, source="manual")
+
+
+@router.post("/{opportunity_id}/references/reuse")
+async def reuse_historical_reference(opportunity_id: str, payload: HistoricalReferenceReuse, if_match: IfMatch = None):
+    result = market_opportunity_store.reuse_historical_reference(
+        opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id)
     return APIResponse(data=result, source="manual")
 
 

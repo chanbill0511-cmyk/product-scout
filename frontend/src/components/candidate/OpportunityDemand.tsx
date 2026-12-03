@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import MarketImport, { type MarketMetric, type MarketRecord } from "@/components/market/MarketImport";
 import { dataModeLabel, marketMetricLabel } from "@/lib/marketLabels";
 import { sameOpportunityScope } from "@/lib/opportunityScope";
@@ -14,10 +14,14 @@ export default function OpportunityDemand({
   records,
   scope,
   series = [],
+  references = [],
+  busy = false,
   write,
 }: {
   keyword: string;
   records: any[];
+  references?: { asin: string; title?: string }[];
+  busy?: boolean;
   scope?: any;
   series?: { metric: string; import_id: string; unit?: string; scope: unknown; coverage: number;
     source_reference?: string; source_type: string; report_date: string;
@@ -97,6 +101,10 @@ export default function OpportunityDemand({
   const saveManual = async () => {
     setError("");
     setMessage("");
+    if (mode === "observed" && (!summary.trim() || !date || !period.trim() || !reference.trim() || Boolean(metric) !== (value !== ""))) {
+      setError("请填写观察摘要、日期、周期和来源。填写指标时也需填写数值，两项均可留空以记录定性观察。");
+      return;
+    }
     const requestKeyword = keyword;
     const result = await write("/demand-evidence", {
       source: "manual",
@@ -112,6 +120,18 @@ export default function OpportunityDemand({
     if (result) setMessage("手工需求资料已保存。");
   };
 
+  async function savePurchaseBadge(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const optionalPrice = (name: string) => form.get(name) ? Number(form.get(name)) : null;
+    const result = await write("/demand-evidence", {
+      source: "amazon_badge", captured_at: new Date(`${form.get("date")}T00:00:00`).toISOString(),
+      amazon_badge: { asin: form.get("asin"), label: String(form.get("badge")).trim(),
+        regular_price_usd: optionalPrice("regular"), member_price_usd: optionalPrice("member") },
+    });
+    if (result) setMessage("Amazon 页面观测已保存。");
+  }
+
   return (
     <section id="opportunity-demand" tabIndex={-1} className="mt-7 space-y-4">
       <div>
@@ -126,7 +146,13 @@ export default function OpportunityDemand({
           <h3 className="py-2 text-sm font-medium">已绑定到当前机会</h3>
           {currentRecords.map((record: any) => (
             <p key={record.evidence_id || record.demand_id} className="py-3 text-sm text-slate-700">
-              {record.summary || marketMetricLabel(record.metric)} · {record.value ?? "未知"} · {dataModeLabel(record.data_mode)}
+              {record.amazon_badge ? <>
+                <a className="text-primary-700 underline" href={record.source_reference} target="_blank" rel="noreferrer">{record.amazon_badge.asin}</a>
+                {` · 近月购买 ${record.amazon_badge.label}`}
+                {record.amazon_badge.regular_price_usd != null && ` · 普通价 $${record.amazon_badge.regular_price_usd.toFixed(2)}`}
+                {record.amazon_badge.member_price_usd != null && ` · 会员价 $${record.amazon_badge.member_price_usd.toFixed(2)}`}
+                {` · ${new Date(record.captured_at).toLocaleDateString("zh-CN")} · 页面观测`}
+              </> : <>{record.summary || marketMetricLabel(record.metric)} · {record.value ?? "定性"} · {dataModeLabel(record.data_mode)}</>}
               {record.period ? ` · 周期 ${record.period}` : " · 周期未知"}
             </p>
           ))}
@@ -152,8 +178,9 @@ export default function OpportunityDemand({
       ))}
       <label className="block text-sm">
         资料来源
-        <select className="field mt-1" value={source} onChange={(event) => setSource(event.target.value)}>
+        <select className="field mt-1" value={source} onChange={(event) => { setSource(event.target.value); setMessage(""); setError(""); }}>
           <option value="manual">手工资料</option>
+          <option value="amazon_badge">Amazon 近月购买徽标</option>
           <option value="market_import">已导入文件</option>
         </select>
       </label>
@@ -167,7 +194,21 @@ export default function OpportunityDemand({
           selectionActionLabel={bindSeries ? "绑定需求序列" : "绑定到当前机会"}
           onSelect={(record, selectedMetric) => saveImported(record, selectedMetric)}
         /></>
-      ) : (
+      ) : source === "amazon_badge" ? <form onSubmit={savePurchaseBadge} className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
+        <p className="text-sm text-slate-600">填写商品页显示的购买区间下限（如 500+ 或 1K+）。此资料可用于核对当前热度。</p>
+        {references.length === 0 ? <p className="text-sm text-amber-800">请先在「市场与竞品」添加参考商品。</p> : <>
+          <label className="block text-sm">参考商品<select className="field mt-1" name="asin" required>
+            {references.map(item => <option key={item.asin} value={item.asin}>{item.asin}{item.title ? ` · ${item.title}` : ""}</option>)}
+          </select></label>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="text-sm">近月购买徽标<input className="field mt-1" name="badge" placeholder="例如 500+" maxLength={14} pattern="[1-9][0-9]{0,8}(\.[0-9]{1,2})?[KkMm]?\+" required /></label>
+            <label className="text-sm">观测日期<input className="field mt-1" name="date" type="date" required /></label>
+            <label className="text-sm">普通价 USD（选填）<input className="field mt-1" name="regular" type="number" min="0.01" step="0.01" /></label>
+            <label className="text-sm">会员价 USD（选填）<input className="field mt-1" name="member" type="number" min="0.01" step="0.01" /></label>
+          </div>
+          <button className="btn-dark" type="submit" disabled={busy}>保存页面观测</button>
+        </>}
+      </form> : (
         <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
           <p className="text-sm font-medium">手工记录需求依据</p>
           <label className="block text-sm">来源方法
@@ -189,7 +230,7 @@ export default function OpportunityDemand({
             <label className="text-sm">采集日期<input type="date" className="field mt-1" value={date} onChange={(event) => setDate(event.target.value)} /></label>
           </div>
           <label className="block text-sm">来源依据<input className="field mt-1" value={reference} onChange={(event) => setReference(event.target.value)} /></label>
-          <button className="btn-dark" type="button" onClick={() => void saveManual()}>保存手工资料</button>
+          <button className="btn-dark" type="button" disabled={busy} onClick={() => void saveManual()}>保存手工资料</button>
         </div>
       )}
       {repeatBinding && source === "market_import" && <div className="rounded-xl border border-amber-200 bg-amber-50 p-4"><p className="text-sm font-medium text-amber-950">该文件指标已存在于当前机会</p><p className="mt-1 text-xs text-amber-900">{repeatBinding.record.display_name} · {marketMetricLabel(repeatBinding.metric.metric)} · {repeatBinding.metric.value ?? "未知"} · 当前已绑定记录保留不变。</p><button type="button" disabled={appendPending} className="btn-light mt-3 disabled:opacity-50" onClick={() => void appendImported()}>{appendPending ? "追加中…" : "仍然追加另一条记录"}</button><button type="button" disabled={appendPending} className="ml-3 mt-3 text-sm text-slate-600 underline disabled:opacity-50" onClick={() => { setRepeatBinding(null); setMessage(""); }}>取消</button></div>}

@@ -5,18 +5,16 @@ from datetime import datetime, timedelta, timezone
 from pydantic import Field, model_validator
 from typing import Literal, Optional
 
-from app.schemas.opportunity import RequestIdentity
+from app.schemas.opportunity import OpportunityModel, RequestIdentity
 from app.schemas.profit import ProfitCalcRequest
 from app.services.fee_version_service import fee_version_store
 from app.services.opportunity_concept_analysis import build_concept_benchmark, comparable_concept_asins
 from app.services.profit_scenarios import calculate_scenarios
 
 
-class ProfitScreenWrite(RequestIdentity):
+class ProfitScreenInputs(OpportunityModel):
     concept_version_id: Optional[str] = None
     selling_price: float = Field(gt=0, le=100000)
-    purchase: float = Field(ge=0, le=100000)
-    shipping: float = Field(ge=0, le=100000)
     weight_lb: float = Field(gt=0, le=1000)
     size_tier: Literal["standard_small", "standard_large", "oversize"]
     package: str = Field(min_length=1, max_length=200)
@@ -24,11 +22,25 @@ class ProfitScreenWrite(RequestIdentity):
     advertising_rate: float = Field(ge=0, le=1)
     fba_estimate: Optional[float] = Field(default=None, ge=0, le=100000)
     fba_reference: Optional[str] = Field(default=None, max_length=300)
+    supplier_moq: Optional[int] = Field(default=None, ge=1, le=100000)
+    quote_basis: Optional[str] = Field(default=None, max_length=500)
+    duty_rate: Optional[float] = Field(default=None, ge=0, le=1)
 
     @model_validator(mode="after")
     def require_basis(self):
         if self.fba_estimate is not None and not self.fba_reference:
             raise ValueError("填写包装配送费估算时须提供依据")
+        return self
+
+
+class ProfitScreenWrite(ProfitScreenInputs, RequestIdentity):
+    purchase: float = Field(ge=0, le=100000)
+    shipping: float = Field(ge=0, le=100000)
+
+    @model_validator(mode="after")
+    def require_order_quantity(self):
+        if self.supplier_moq is not None and self.units < self.supplier_moq:
+            raise ValueError("首单套数不能低于供应商 MOQ")
         return self
 
 
@@ -63,8 +75,9 @@ def calculate_profit_screen(value, data, context, version):
         raise OpportunityError("FBA_SCREEN_ONLY", "此试算按 FBA 计算，请先确认履约方式。")
     request = ProfitCalcRequest(category=value["category"], selling_price=data["selling_price"],
         product_cost=data["purchase"], shipping_cost=data["shipping"], weight_lb=data["weight_lb"],
-        size_tier=data["size_tier"], moq=data["units"], order_units=data["units"],
-        monthly_units=data["units"], ad_spend_ratio=data["advertising_rate"])
+        size_tier=data["size_tier"], moq=data.get("supplier_moq") or data["units"], order_units=data["units"],
+        monthly_units=data["units"], ad_spend_ratio=data["advertising_rate"],
+        **({"duty_tax_ratio": data["duty_rate"]} if data.get("duty_rate") is not None else {}))
     comparable = None
     if version:
         scoped = {**value, "research_scope": context["scope"]}
@@ -77,7 +90,20 @@ def calculate_profit_screen(value, data, context, version):
     except ValueError as exc:
         raise OpportunityError("PROFIT_SCREEN_UNAVAILABLE", str(exc)) from exc
     return {"at": result["calculated_at"], "context": context, "package": data["package"],
-            "result": result, "benchmark": comparable, "fba_estimate": research_fee}
+            "result": result, "benchmark": comparable, "fba_estimate": research_fee,
+            **{key: data[key] for key in ("supplier_moq", "quote_basis", "duty_rate") if data.get(key) is not None}}
+
+
+def preview_cost_threshold(value, data):
+    from app.services.market_opportunity_service import OpportunityError
+    context, version = screen_context(value, data.get("concept_version_id"))
+    if context is None:
+        raise OpportunityError("CONCEPT_SCOPE_STALE", "请选择当前范围的最新方案")
+    screen = calculate_profit_screen(value, {**data, "purchase": 0, "shipping": 0}, context, version)
+    result = screen["result"]
+    return {"selling_price": result["revenue"]["selling_price"], "fba_fee": result["fees"]["fba_fee"],
+            "limit": result["stress_test"]["max_landed_cost_at_10pct_margin"],
+            "fee_verification": result["fee_version"]["verification"], "fee_estimate": screen["fba_estimate"]}
 
 
 def profit_screen_summary(record):
@@ -93,7 +119,7 @@ def inherited_cost(record, scope):
     if not record or record["stale"]:
         return None
     result = record["result"]
-    return {key: result[key] for key in ("scenarios", "stress_test", "first_order", "inputs_snapshot",
+    return {key: result[key] for key in ("scenarios", "stress_test", "first_order", "inputs_snapshot", "fees",
             "calculation_version", "calculated_at")} | {
         "scope": scope, "fee_version_meta": result["fee_version"],
         "profit_margin_pct": result["scenarios"]["base"]["profit_margin_pct"],

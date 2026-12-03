@@ -53,6 +53,8 @@ const { groupOfficialTopics, resolveOfficialTopicObservedAt } = loadSource('lib/
 const ResearchRefs = loadSource('components/candidate/OpportunityResearchRefs.tsx').default;
 const { buildOfficialResearchDigest, researchEvidenceAsinExcerpt } = loadSource('lib/officialResearchDigest.ts');
 const CatalogPreview = loadSource('components/candidate/CatalogPreview.tsx').default;
+const { keywordList, packageTier, priceScreen } = loadSource('lib/multiKeywordScreen.ts');
+const { priceBounds } = loadSource('lib/opportunityPool.ts');
 
 const US = 'ATVPDKIKX0DER';
 const digestAsins = ['B012345678', 'B012345679', 'B012345670', 'B012345671'];
@@ -60,6 +62,19 @@ const amount = (value, currencyCode = 'USD') => ({ amount: value, currencyCode }
 const observedAt = '2026-12-03T06:40:00+00:00';
 const digestStudy = (operation, components, fields = {}) => ({ operation, scope: { marketplace: 'US' }, observed_at: observedAt, components, ...fields });
 const success = (payload, extra = {}) => ({ status: 'available', last_success: { payload, observed_at: observedAt, ...extra } });
+
+test('cross-keyword screening keeps rounded limits, stale prices, and missing packages distinct', () => {
+  assert.deepEqual(keywordList('Cable bag\n cable  BAG，Cup holder'), ['Cable bag', 'Cup holder']);
+  assert.equal(packageTier({length: 20.32, width: 45.72, height: 35.56, weight_g: 9071.85}), 'standard_large');
+  assert.equal(packageTier({length: 45.73, width: 8, height: 2, weight_g: 300}), 'oversize');
+  assert.equal(packageTier({length: 10, width: 8, height: 2}), 'unknown');
+  const bounds = priceBounds({min: '19.90', max: '30.00', repeat: false});
+  const now = Date.parse('2026-12-03T09:00:00Z');
+  const observed = (price, expires_at = '2026-12-03T10:00:00Z') => ({price: {state: 'observed', offer_points_usd: [price], expires_at}});
+  assert.equal(priceScreen(observed(19.90), bounds, now), 'included');
+  assert.equal(priceScreen(observed(19.89), bounds, now), 'excluded');
+  assert.equal(priceScreen(observed(26, '2026-12-03T09:00:00Z'), bounds, now), 'pending');
+});
 
 test('the catalog shows the exact Amazon link, distinct review counts, and observed-only category trends', () => {
   const [asin] = digestAsins;

@@ -531,6 +531,8 @@ export default function CandidateDetailPage() {
       {["profit-risk","execution","review","evidence"].includes(tab) && <nav aria-label="执行工作区" className="flex gap-4 overflow-x-auto border-b border-slate-200">{[["profit-risk","利润与风险"],["execution","任务与执行"],["review","复盘"],["evidence","证据账本"]].map(([key,label])=><button key={key} onClick={()=>navigateWorkspace(key)} aria-current={tab===key?"page":undefined} className={`whitespace-nowrap border-b-2 px-1 py-3 text-sm ${tab===key?"border-blue-600 text-blue-700":"border-transparent text-slate-500"}`}>{label}</button>)}</nav>}
 
       {tab === "cockpit" && project.concept_economics && <ConceptEconomics data={project.concept_economics} onProfit={() => navigateWorkspace("profit-risk", "profit-scenarios")} />}
+      {tab === "cockpit" && project.target_market === "US" && <SamplingCosts project={project}
+        onProfit={() => navigateWorkspace("profit-risk", "profit-scenarios")} onSupply={() => navigateWorkspace("supply")} />}
       {tab === "cockpit" && <CandidateScopeEditor project={project} write={candidateWrite} onProject={next => { setCurrentProject(next); setSupplierForm(current => ({...current, match_confirmed:false, quote_unit_confirmed:false})); }} />}
       {tab === "cockpit" && <Cockpit project={project} gate={gate} setTab={setTab} navigateWorkspace={navigateWorkspace} busy={busy} onAnalyze={() => postProject("analyze", "/analyze", { include_ai: false }, "市场、风险和辅助证据已重新归档。")} onEvaluate={() => postProject("evaluate", "/evaluate", {}, "已保存新的决策快照。")} />}
       {tab === "cockpit" && <details className="rounded-xl border border-slate-200 bg-white p-4"><summary className="cursor-pointer font-medium">变化与证据摘要</summary><div className="mt-4"><EvidenceChanges projectId={project.project_id} revision={project.revision} write={candidateWrite} onProject={setCurrentProject} candidateConflict={Boolean(conflict)} /></div></details>}
@@ -826,6 +828,35 @@ function EvidenceLedger({ project }: { project: Project }) {
 
 function HeroMetric({ label, value }: { label: string; value: string }) { return <div className="min-w-24 bg-[#1e2b24] px-4 py-4"><p className="text-[10px] uppercase tracking-wider text-white/45">{label}</p><p className="mt-1 font-serif text-lg font-semibold">{value}</p></div>; }
 function Eyebrow({ children, light = false }: { children: React.ReactNode; light?: boolean }) { return <p className={`text-[10px] font-semibold uppercase tracking-[.18em] ${light ? "text-amber-200" : "text-amber-800"}`}>{children}</p>; }
+function SamplingCosts({ project, onProfit, onSupply }: { project: Project; onProfit: () => void; onSupply: () => void }) {
+  const stored = project.sections.cost as {calculated_at?: string; scenarios?: {base?: {selling_price?: number}};
+    fees?: {fba_fee?: number}; estimated_platform_breakdown?: {fba_fee?: number};
+    stress_test?: {max_landed_cost_at_10pct_margin?: number | null; landed_cost_per_unit?: number}} | undefined;
+  const costAge = Date.now() - Date.parse(stored?.calculated_at || "");
+  const planPrice = project.target_price && project.target_price > 0 ? project.target_price : undefined;
+  const basis = stored?.scenarios?.base;
+  const current = costAge >= 0 && costAge <= 30 * 86_400_000 && !!basis && (!planPrice || basis.selling_price === planPrice) &&
+    (!project.concept_economics || project.concept_economics.state === "current" && project.concept_economics.scenario?.state === "current");
+  const estimate = current ? stored : null;
+  const ceiling = estimate?.stress_test?.max_landed_cost_at_10pct_margin;
+  const landed = estimate?.stress_test?.landed_cost_per_unit;
+  const quoteMissing = !project.reference_options?.quote_ids.length;
+  const usd = (number?: number | null) => number == null ? "待核对" : `$${number.toFixed(2)}`;
+  const status = ceiling === null || (ceiling != null && landed != null && landed > ceiling) ? "当前成本假设下先暂停打样"
+    : quoteMissing ? "先补有效供应商报价和 MOQ" : !estimate ? "先复算配送、头程与到岸成本" : "对照实际包装和头程，再决定是否拿样";
+  return <section className="rounded-xl border border-slate-200 bg-white p-4" aria-label="测品成本门槛">
+    <div className="flex flex-wrap justify-between gap-2"><h2 className="font-semibold">测品成本门槛</h2>
+      <div className="flex gap-3 text-sm text-primary-700"><button type="button" className="underline" onClick={onSupply}>核对供货</button><button type="button" className="underline" onClick={onProfit}>复算费用</button></div>
+    </div>
+    <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-3">
+      <div><dt className="text-xs text-slate-600">计划售价</dt><dd className="font-medium">{usd(planPrice ?? (estimate ? basis?.selling_price : undefined))}</dd></div>
+      <div><dt className="text-xs text-slate-600">FBA 配送估算</dt><dd className="font-medium">{usd(estimate?.fees?.fba_fee ?? estimate?.estimated_platform_breakdown?.fba_fee)}</dd></div>
+      <div><dt className="text-xs text-slate-600">10% 净利到岸上限</dt><dd className="font-medium">{ceiling === null ? "当前假设下不可达" : usd(ceiling)}</dd></div>
+    </dl>
+    <p className="mt-2 text-sm text-slate-600">{status}</p>
+  </section>;
+}
+
 function Field({ label, children }: { label: string; children: React.ReactNode }) { return <label className="block"><span className="mb-1.5 block text-xs font-medium text-slate-500">{label}</span>{children}</label>; }
 function StatusIcon({ status }: { status: string }) { return status === "passed" ? <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-emerald-100 text-emerald-700"><Check size={13} /></span> : status === "failed" ? <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-red-100 text-red-700"><AlertTriangle size={13} /></span> : <span className="grid h-6 w-6 shrink-0 place-items-center rounded-full bg-slate-100 text-slate-400"><Circle size={11} /></span>; }
 function Empty({ text }: { text: string }) { return <div className="rounded-xl border border-dashed border-slate-300 p-5 text-center text-xs text-slate-400">{text}</div>; }

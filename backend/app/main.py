@@ -107,7 +107,8 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
                 "code": "VALIDATION_ERROR",
                 "message": "请求参数校验失败",
                 "request_id": request_id,
-                "details": exc.errors(),
+                "details": [{key: issue[key] for key in ("loc", "msg", "type") if key in issue}
+                            for issue in exc.errors()],
             },
         },
     )

@@ -92,7 +92,7 @@ def test_scope_change_preserves_old_research_but_blocks_current_binding(opportun
     value = store.attach_research_result(value["opportunity_id"], record, expected_revision=1)
     replay = store.attach_research_result(value["opportunity_id"], record, expected_revision=1)
     assert replay["revision"] == value["revision"]
-    value = store.update(value["opportunity_id"], {"user_scenario": "A different intended user"}, expected_revision=value["revision"])["opportunity"]
+    value = store.update(value["opportunity_id"], {"keyword": "A different search"}, expected_revision=value["revision"])["opportunity"]
     assert value["scope_version"] == 2 and len(value["research_results"]) == 1
     with pytest.raises(OpportunityError, match="研究范围"):
         store.attach_research_result(value["opportunity_id"], {**record, "snapshot_id": "late"}, expected_revision=value["revision"])
@@ -271,7 +271,7 @@ def test_scope_change_requires_explicit_topic_disposition(opportunity):
     value = store.add_concept(value["opportunity_id"], {**fields, "topic_selections": [selected]},
                               expected_revision=value["revision"], request_id="concept-topic")["opportunity"]
     concept_id = value["concepts"][0]["concept_id"]
-    value = store.update(value["opportunity_id"], {"user_scenario": "New scenario"}, expected_revision=value["revision"])["opportunity"]
+    value = store.update(value["opportunity_id"], {"category": "Office Products"}, expected_revision=value["revision"])["opportunity"]
     with pytest.raises(OpportunityError) as stale:
         store.add_concept(value["opportunity_id"], {**fields, "reference_ids": []}, expected_revision=value["revision"],
                           request_id="scope-implicit", concept_id=concept_id)

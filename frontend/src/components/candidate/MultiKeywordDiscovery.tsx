@@ -1,0 +1,267 @@
+"use client";
+
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import Link from "next/link";
+import ProductImage from "@/components/product/ProductImage";
+import { ApiError, apiRequest } from "@/lib/api";
+import { jobPath, opportunityError, type DiscoveryJob } from "@/lib/useDiscoveryJob";
+import { currentPrice, priceBounds } from "@/lib/opportunityPool";
+import type { PoolReference, PoolResult } from "@/lib/opportunityPoolTypes";
+import { keywordList, packageTier, priceScreen } from "@/lib/multiKeywordScreen";
+
+type Batch = {
+  keyword: string; catalogId?: string; catalogRequest?: string; result?: PoolResult;
+  pricingIds?: string[]; pendingPricing?: string; priceRequest?: string; done?: boolean; error?: string;
+};
+const sessionKey = "productscout.multi-discovery.v1";
+const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const errors: Record<string, string> = {
+  HTTP_429: "报价限流，可重试",
+  HTTP_403: "暂无报价权限",
+  TIMEOUT: "报价超时，可重试",
+  INTEGRATION_BUDGET_EXHAUSTED: "今日额度已用完",
+  DISCOVERY_EXPIRED: "目录已过期",
+};
+const sourceLabels: Record<string, string> = {
+  unqueried: "待查报价", historical: "历史报价", no_price: "无可用新品报价", unavailable: "报价暂不可用",
+};
+const tiers = { unknown: "规格待补", standard_small: "小号标准", standard_large: "大号标准", oversize: "超标准尺寸" };
+
+function pause(signal: AbortSignal) {
+  return new Promise<void>(resolve => {
+    const finish = () => { clearTimeout(timer); signal.removeEventListener("abort", finish); resolve(); };
+    const timer = setTimeout(finish, 1000);
+    signal.addEventListener("abort", finish, { once: true });
+  });
+}
+
+async function waitForJob(id: string, signal: AbortSignal) {
+  while (!signal.aborted) {
+    const task = await apiRequest<DiscoveryJob>(`${jobPath}/${id}`, { signal });
+    if (task.status !== "queued" && task.status !== "running") return task;
+    await pause(signal);
+  }
+  throw new DOMException("查询已取消", "AbortError");
+}
+
+const references = (result: PoolResult) => [...new Map(
+  result.groups.flatMap(group => group.references.filter(row => !row.is_parent).map(row => [row.asin, row] as const)),
+).values()];
+
+export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { initialKeyword: string; onSaved?: () => void }) {
+  const [input, setInput] = useState(initialKeyword);
+  const [batches, setBatches] = useState<Batch[]>([]);
+  const [min, setMin] = useState("19.90");
+  const [max, setMax] = useState("30");
+  const [standard, setStandard] = useState(true);
+  const [pending, setPending] = useState(false);
+  const [running, setRunning] = useState("");
+  const [saving, setSaving] = useState("");
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState<Record<string, string>>({});
+  const controller = useRef<AbortController | null>(null);
+  const saveLock = useRef(false);
+  const saveBodies = useRef<Record<string, string>>({});
+
+  useEffect(() => {
+    try {
+      const previous = JSON.parse(sessionStorage.getItem(sessionKey) || "null");
+      if (previous && typeof previous.input === "string" && Array.isArray(previous.batches)) {
+        setInput(previous.input); setBatches(previous.batches); setSaved(previous.saved || {});
+        saveBodies.current = previous.saveBodies || {};
+      }
+    } catch { /* The workspace can run without session storage. */ }
+    return () => controller.current?.abort();
+  }, []);
+
+  function remember(value: Batch[], termInput = input, results = saved) {
+    try { sessionStorage.setItem(sessionKey, JSON.stringify({ input: termInput, batches: value, saved: results, saveBodies: saveBodies.current })); }
+    catch { /* State remains available in this tab. */ }
+  }
+
+  async function run(event: FormEvent, retry = false) {
+    event.preventDefault();
+    if (controller.current || saveLock.current) return;
+    const keywords = retry ? batches.map(batch => batch.keyword) : keywordList(input);
+    if (!keywords.length || keywords.length > 6 || keywords.some(word => word.length > 200)) {
+      setError("输入 1–6 个关键词，每个最多 200 字。"); return;
+    }
+    if (!priceBounds({min, max, repeat: false}).valid) {
+      setError("检查售价上下限。"); return;
+    }
+    setError("");
+    const abort = new AbortController();
+    controller.current = abort;
+    const signal = abort.signal;
+    let current: Batch[] = retry ? [...batches] : keywords.map(keyword => ({ keyword }));
+    function update(index: number, patch: Partial<Batch>) {
+      current = current.map((batch, position) => position === index ? { ...batch, ...patch } : batch);
+      if (!signal.aborted) setBatches(current);
+      remember(current);
+    }
+    setBatches(current);
+    remember(current);
+    try {
+      for (const [index, batch] of current.entries()) {
+        if (signal.aborted) return;
+        if (retry && batch.done) continue;
+        setRunning(batch.keyword);
+        update(index, { error: undefined });
+        try {
+          let catalogId = batch.catalogId;
+          if (!catalogId) {
+            const request_id = batch.catalogRequest || crypto.randomUUID();
+            update(index, {catalogRequest: request_id});
+            const task = await apiRequest<DiscoveryJob>(jobPath, {
+              method: "POST", signal, body: JSON.stringify({keyword: batch.keyword, asins: [], request_id}),
+            });
+            catalogId = task.job_id;
+            update(index, {catalogId});
+          }
+          if (!batch.result) {
+            const catalog = await waitForJob(catalogId, signal);
+            if (catalog.status !== "succeeded" || !catalog.catalog) {
+              update(index, {catalogId: undefined, catalogRequest: undefined,
+                error: errors[catalog.error_code || ""] || "目录查询未完成，可重试"});
+              continue;
+            }
+          }
+          const root = `${jobPath}/${catalogId}`;
+          const ids = batch.pricingIds || [];
+          const pool = (jobs: string[]) => apiRequest<PoolResult>(
+            `${root}/pool?${new URLSearchParams(jobs.map(job => ["pricing_jobs", job]))}`, {signal});
+          let result = await pool(ids);
+          update(index, {result});
+          const products = references(result).filter(row => ["unqueried", "unavailable", "historical"].includes(currentPrice(row.price, Date.now()).state));
+          if (!products.length) { update(index, {done: true}); continue; }
+          let pricingId = batch.pendingPricing;
+          if (!pricingId) {
+            const request_id = batch.priceRequest || crypto.randomUUID();
+            update(index, {priceRequest: request_id});
+            const pricing = await apiRequest<DiscoveryJob>(`${root}/pricing`, {
+              method: "POST", signal, body: JSON.stringify({asins: products.map(row => row.asin), request_id}),
+            });
+            pricingId = pricing.job_id;
+            update(index, {pendingPricing: pricingId});
+          }
+          const priced = await waitForJob(pricingId, signal);
+          const usable = ["partial", "succeeded", "failed"].includes(priced.status);
+          const pricingIds = usable ? [...new Set([...ids, pricingId])].slice(-6) : ids;
+          result = await pool(pricingIds);
+          const incomplete = references(result).some(row => ["unavailable", "unqueried"].includes(row.price.state));
+          update(index, {result, done: usable && !incomplete, pricingIds, pendingPricing: undefined, priceRequest: undefined,
+            error: usable && !incomplete ? undefined : errors[priced.error_code || ""] || "部分或全部报价未取得，可重试"});
+        } catch (failure) {
+          if (signal.aborted) return;
+          const code = failure instanceof ApiError ? (failure.detail as {detail?: {code?: string}})?.detail?.code : undefined;
+          const reset = code && ["DISCOVERY_EXPIRED", "CREDENTIAL_SCOPE_CHANGED", "RESEARCH_JOB_NOT_FOUND"].includes(code);
+          update(index, {...(reset ? {catalogId: undefined, catalogRequest: undefined, result: undefined,
+            pricingIds: undefined, pendingPricing: undefined, priceRequest: undefined} : {}),
+            error: opportunityError(failure, "本次查询未完成，可重试")});
+        }
+      }
+    } finally {
+      controller.current = null;
+      setRunning("");
+    }
+  }
+
+  async function save(row: PoolReference, batch: Batch) {
+    if (!batch.result?.catalog_snapshot.result_id || saveLock.current || controller.current) return;
+    const key = `${batch.catalogId}:${row.asin}`;
+    saveLock.current = true;
+    setSaving(key);
+    setError("");
+    const body = saveBodies.current[key] ?? JSON.stringify({
+      keyword: batch.result.query.keyword, request_id: `multi:${key}`,
+      selection: {kind: "catalog", result_id: batch.result.catalog_snapshot.result_id, discovery_job_id: batch.catalogId,
+        asins: [row.asin], ...(row.price.pricing_job_id ? {pricing_job_id: row.price.pricing_job_id} : {})},
+    });
+    saveBodies.current[key] = body;
+    remember(batches);
+    try {
+      const result = await apiRequest<{opportunity: {opportunity_id: string}}>("/api/v1/opportunities", {
+        method: "POST", body,
+      });
+      const next = { ...saved, [row.asin]: result.opportunity.opportunity_id };
+      delete saveBodies.current[key];
+      setSaved(next);
+      remember(batches, input, next);
+      onSaved?.();
+    } catch (failure) {
+      setError(opportunityError(failure, "保存未确认，可对同一商品重试。"));
+    } finally { saveLock.current = false; setSaving(""); }
+  }
+
+  const bounds = priceBounds({min, max, repeat: false});
+  const now = Date.now();
+  const unique = new Map<string, {row: PoolReference; batch: Batch}>();
+  for (const batch of batches) {
+    if (!batch.result) continue;
+    for (const row of references(batch.result)) {
+      const previous = unique.get(row.asin);
+      if (!previous || (currentPrice(previous.row.price, now).state !== "observed" && currentPrice(row.price, now).state === "observed")) {
+        unique.set(row.asin, {row, batch});
+      }
+    }
+  }
+  const screened = [...unique.values()].map(entry => ({...entry, tier: packageTier(entry.row.spec.package_dimensions_cm),
+    outcome: priceScreen(entry.row, bounds, now)}));
+  const visible = bounds.valid ? screened.filter(({tier, outcome}) => (!standard || tier !== "oversize") &&
+    (outcome === "included" && (!standard || tier !== "unknown") || pending && outcome !== "excluded")) : [];
+  const retryable = batches.some(batch => !batch.done);
+  return <div className="space-y-4">
+    <form className="space-y-3 border-b border-slate-200 pb-4" onSubmit={run}>
+      <label className="block text-sm font-medium">美国市场关键词（每行一个）
+        <textarea className="field mt-1" rows={3} value={input} onChange={event => setInput(event.target.value)}
+          disabled={!!running} placeholder={"vertical laptop stand\nexpandable tech organizer"} />
+      </label>
+      <div className="flex flex-wrap items-end gap-3">
+        <label className="text-sm">最低套装价 USD<input className="field mt-1 w-32" type="number" min="0" step=".01" value={min} onChange={event => setMin(event.target.value)} /></label>
+        <label className="text-sm">最高套装价 USD<input className="field mt-1 w-32" type="number" min="0" step=".01" value={max} onChange={event => setMax(event.target.value)} /></label>
+        <button className="btn-dark" type="submit" disabled={!!running || !!saving}>查询并核价</button>
+        {running && <button type="button" className="btn-light" onClick={() => controller.current?.abort()}>停止继续查询</button>}
+        {!running && retryable && <button type="button" className="btn-light" onClick={event => void run(event, true)} disabled={!!saving}>重试未完成关键词</button>}
+      </div>
+      <div className="flex flex-wrap gap-4 text-sm text-slate-700">
+        <label className="inline-flex gap-2"><input type="checkbox" checked={standard} onChange={event => setStandard(event.target.checked)} />仅保留 FBA 标准尺寸</label>
+        <label className="inline-flex gap-2"><input type="checkbox" checked={pending} onChange={event => setPending(event.target.checked)} />显示待补报价或包装的商品</label>
+      </div>
+    </form>
+    {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+    {batches.length > 0 && <>
+      <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600" role="status">
+        {batches.map(batch => <span key={batch.keyword}>{batch.keyword} · {batch.keyword === running ? "查询中" :
+          batch.error || (batch.done ? `已查 ${batch.result?.catalog_snapshot.sample_count ?? 0} 件` : "等待查询")}</span>)}
+      </div>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="text-lg font-semibold">跨词筛选结果</h2>
+        <p className="text-xs text-slate-600">{visible.length}/{unique.size} 件 · 按 ASIN 去重 · Amazon 新品套装报价未含运费</p>
+      </div>
+      {visible.length === 0 && <p className="text-sm text-slate-600">当前没有满足筛选的商品。可显示待补项，查看还缺哪些依据。</p>}
+      <ul className="divide-y divide-slate-200 border-y border-slate-200">
+        {visible.map(({row, batch, tier}) => {
+          const price = currentPrice(row.price, now);
+          const values = price.offer_points_usd || [];
+          const priceText = values.length ? money.format(Math.min(...values)) + (Math.min(...values) === Math.max(...values) ? "" : `–${money.format(Math.max(...values))}`) : "";
+          const pack = row.spec.package_dimensions_cm;
+          const size = pack?.length && pack.width && pack.height ? `${[pack.length, pack.width, pack.height].map(n => (n / 2.54).toFixed(1)).join(" × ")} in` : "尺寸未记录";
+          return <li key={row.asin} className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3">
+            <ProductImage source="amazon" url={row.main_image_url} title={row.title || row.asin} className="h-14 w-14" />
+            <div className="min-w-0 flex-1 basis-48">
+              <a className="block break-words text-sm font-medium text-primary-700 hover:underline" href={`https://www.amazon.com/dp/${row.asin}`} target="_blank" rel="noreferrer">{row.title || row.asin} ↗</a>
+              <p className="mt-1 break-words text-xs text-slate-600">{row.asin} · {batch.keyword}</p>
+            </div>
+            <div className="min-w-28 text-xs">
+              <p className="font-semibold tabular-nums">{price.state === "observed" ? priceText : errors[price.error_code || ""] || sourceLabels[price.state]}{price.state === "historical" && priceText ? ` · ${priceText}` : ""}</p>
+              <p className="mt-1 text-slate-600">{size}{pack?.weight_g ? ` · ${(pack.weight_g / 453.59237).toFixed(2)} lb` : ""} · {tiers[tier]}</p>
+            </div>
+            {saved[row.asin] ? <Link className="btn-light" href={`/opportunities/${saved[row.asin]}`}>查看已保存</Link>
+              : <button type="button" className="btn-light" aria-label={`保存到我的机会 · ${row.asin}`} disabled={!!running || !!saving || !batch.result?.catalog_snapshot.result_id} onClick={() => void save(row, batch)}>
+                {saving === `${batch.catalogId}:${row.asin}` ? "保存中…" : "保存到我的机会"}</button>}
+          </li>;
+        })}
+      </ul>
+    </>}
+  </div>;
+}

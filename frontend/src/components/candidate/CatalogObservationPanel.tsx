@@ -116,6 +116,30 @@ function SeriesPlot({ title, points, start, end, format, smallerIsBetter = false
   </div>;
 }
 
+function CompareWindows({ points, end }: { points: { day: string; quote?: { price_min_usd: number } | null; rank?: number }[]; end: string }) {
+  const days = (value: string) => Date.parse(value) / 86_400_000;
+  function change(window: number, metric: "price" | "rank") {
+    const series = points.flatMap(point => {
+      const value = metric === "price" ? point.quote?.price_min_usd : point.rank;
+      const age = days(end) - days(point.day);
+      return age >= 0 && age < window && value != null ? [{ day: point.day, value }] : [];
+    }).sort((a, b) => a.day.localeCompare(b.day));
+    const first = series[0], last = series.at(-1);
+    if (!first || !last || days(last.day) - days(first.day) < (window === 7 ? 4 : 20) || days(end) - days(last.day) > (window === 7 ? 2 : 7)) return null;
+    const delta = last.value - first.value;
+    const value = metric === "price" ? `${delta > 0 ? "+" : ""}${dollars.format(delta)}`
+      : delta === 0 ? "持平" : `${delta < 0 ? "上升" : "下降"} ${integer.format(Math.abs(delta))} 位`;
+    return `${value}（${first.day.slice(5)} 至 ${last.day.slice(5)}，${series.length} 次）`;
+  }
+  return <dl className="mt-2 grid gap-2 sm:grid-cols-2">
+    {[7, 30].map(window => <div className="rounded-md bg-slate-50 p-2" key={window}>
+      <dt className="font-medium">近 {window} 天变化</dt>
+      <dd className="mt-1 text-slate-600">报价 {change(window, "price") || "观测不足"}</dd>
+      <dd className="text-slate-600">BSR {change(window, "rank") || "观测不足"}</dd>
+    </div>)}
+  </dl>;
+}
+
 function TrendHistory({ data }: { data: CatalogObservations }) {
   const [chosen, setChosen] = useState("");
   const categories = new Map(data.days.flatMap(day => day.ranks.map(rank => [rank.category_id, rank.category] as const)));
@@ -123,7 +147,7 @@ function TrendHistory({ data }: { data: CatalogObservations }) {
   const category = categories.has(chosen) ? chosen : categories.keys().next().value;
   const points = data.days.map(day => ({ ...day, rank: day.ranks.find(rank => rank.category_id === category)?.rank }));
   const rankLabel = (value: number) => `#${integer.format(value)}`;
-  if (!data.days.length) return <p className="mt-2 text-slate-500">近 90 天暂无报价或 BSR 观测。</p>;
+  if (!data.days.length) return <p className="mt-2 text-slate-500">近 7 天及 30 天的报价和 BSR 观测不足。</p>;
 
   return <>
     {categories.size > 0 && <label className="mt-2 flex items-center gap-2">
@@ -133,6 +157,7 @@ function TrendHistory({ data }: { data: CatalogObservations }) {
           {labels.indexOf(name) !== labels.lastIndexOf(name) && ` · ${id.split(":").slice(1).join(":")}`}</option>)}
       </select>
     </label>}
+    <CompareWindows points={points} end={data.window_end} />
     <SeriesPlot title="新品最低报价" start={data.window_start} end={data.window_end} format={value => dollars.format(value)}
       points={points.flatMap(point => point.quote ? [{ day: point.day, value: point.quote.price_min_usd }] : [])} />
     <SeriesPlot title="类目 BSR" start={data.window_start} end={data.window_end} format={rankLabel} smallerIsBetter

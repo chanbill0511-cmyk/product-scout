@@ -72,6 +72,7 @@ class OpportunityCreate(RequestIdentity):
     keyword: str = Field(min_length=1, max_length=200)
     category: str = Field(default="general", min_length=1, max_length=100)
     user_scenario: str = Field(default="", max_length=2000)
+    recommendation_reason: Optional[str] = Field(default=None, max_length=3000)
     budget_usd: Optional[float] = Field(default=None, ge=0, le=1e9)
     target_price_min: Optional[float] = Field(default=None, ge=0, le=1e7)
     target_price_max: Optional[float] = Field(default=None, ge=0, le=1e7)
@@ -89,6 +90,7 @@ class OpportunityUpdate(OpportunityModel):
     keyword: Optional[str] = Field(default=None, min_length=1, max_length=200)
     category: Optional[str] = Field(default=None, min_length=1, max_length=100)
     user_scenario: Optional[str] = Field(default=None, max_length=2000)
+    recommendation_reason: Optional[str] = Field(default=None, max_length=3000)
     budget_usd: Optional[float] = Field(default=None, ge=0, le=1e9)
     target_price_min: Optional[float] = Field(default=None, ge=0, le=1e7)
     target_price_max: Optional[float] = Field(default=None, ge=0, le=1e7)
@@ -107,6 +109,10 @@ class ReferenceCreate(RequestIdentity):
 class ReferenceUpdate(OpportunityModel):
     role: Optional[Literal["direct", "substitute", "benchmark", "excluded"]] = None
     note: Optional[str] = Field(default=None, max_length=2000)
+
+
+class HistoricalReferenceReuse(RequestIdentity):
+    reference_id: str = Field(min_length=1, max_length=200)
 
 
 class OpportunityVariant(OpportunityModel):
@@ -209,8 +215,16 @@ class OpportunityQuoteCreate(RequestIdentity):
         return self
 
 
+class AmazonPurchaseBadge(OpportunityModel):
+    asin: ASIN
+    label: str = Field(pattern=r"^[1-9][0-9]{0,8}(?:\.[0-9]{1,2})?[KkMm]?\+$", max_length=14)
+    regular_price_usd: Optional[float] = Field(default=None, gt=0, le=1e7)
+    member_price_usd: Optional[float] = Field(default=None, gt=0, le=1e7)
+
+
 class OpportunityDemandCreate(RequestIdentity):
-    source: Literal["manual", "market_import"] = "manual"
+    source: Literal["manual", "market_import", "amazon_badge"] = "manual"
+    amazon_badge: Optional[AmazonPurchaseBadge] = None
     summary: str = Field(default="", max_length=3000)
     metric: Optional[Literal["SEARCH_VOLUME", "UNITS_SOLD", "CONVERSION_RATE", "SEARCH_FREQUENCY_RANK"]] = None
     value: Optional[float] = Field(default=None, ge=0, le=1e12)
@@ -231,8 +245,13 @@ class OpportunityDemandCreate(RequestIdentity):
             raise ValueError("转化率使用0到1的比例")
         if self.source == "market_import" and not (self.import_id and self.metric_id):
             raise ValueError("选择具名报告及其指标")
+        if self.source == "amazon_badge":
+            if not self.amazon_badge or not self.captured_at or self.metric is not None or self.value is not None:
+                raise ValueError("填写参考商品、近月购买徽标和观测日期")
+        elif self.amazon_badge is not None:
+            raise ValueError("购买徽标须使用 Amazon 页面观测类型")
         if self.source == "manual" and self.data_mode == "observed" and not (
-            self.metric and self.value is not None and self.period and self.captured_at
+            (self.metric is None and self.value is None or self.metric and self.value is not None) and self.period and self.captured_at
             and len(self.source_reference) >= 4 and len(self.summary) >= 4
         ):
             raise ValueError("实际观察须有指标、数值、周期、时间及来源说明")

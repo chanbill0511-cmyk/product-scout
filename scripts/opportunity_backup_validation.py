@@ -183,6 +183,12 @@ def validate_opportunity_ledger(payloads,revisions):
         for record in results.values():
             research_record(record,identity)
             validate_pool_pricing(record,payloads)
+            if record.get('reused_from'):
+                provenance = record['reused_from']
+                original = results.get(provenance.get('snapshot_id'))
+                require(original is not None and original['scope'] == provenance.get('scope')
+                        and original['scope'] != record['scope'] and record.get('operation') == 'catalog_search',
+                        'Reused reference original missing')
         references=keyed(value.get('references'),'reference_id')
         def reference(item):
             require(scope_ok(item.get('scope'),identity),'Reference scope mismatch')
@@ -244,6 +250,11 @@ def validate_opportunity_ledger(payloads,revisions):
         demand=keyed(value.get('demand_evidence'),'evidence_id')
         for item in demand.values():
             require(scope_ok(item.get('scope'),identity),'Demand source scope mismatch')
+            if item.get('source') == 'amazon_badge':
+                badge = item.get('amazon_badge') or {}
+                require(item.get('source_reference') == 'https://www.amazon.com/dp/' + str(badge.get('asin'))
+                        and item.get('metric') is None and item.get('value') is None
+                        and item.get('is_demand_evidence') is False, 'Amazon badge has invalid source or scoring eligibility')
             if item.get('source')=='market_import':
                 original=payloads.get(('market_imports',item.get('import_id')))
                 public={key:value for key,value in (original or {}).items() if key!='raw_archive_path'}
@@ -332,6 +343,10 @@ def validate_opportunity_ledger(payloads,revisions):
                             for item in [reference, *reference.get("evidence_history", [])]),
                         "Catalog selection reference missing from current evidence or history")
                 covered[owner]["references"].add(reference["reference_id"])
+            continue
+        if operation=='reuse_historical_reference':
+            require(entity in registry['references'] and entity == record['input'].get('reference_id'), 'Reused reference request target missing')
+            covered[owner]['references'].add(entity)
             continue
         if operation=='reference':collection=registry['references']
         elif isinstance(operation,str) and operation.startswith('concept:'):collection=registry['versions']

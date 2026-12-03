@@ -1,7 +1,16 @@
+from datetime import datetime, timezone
+
+import httpx
+from fastapi import FastAPI
+from fastapi.exceptions import RequestValidationError
+from app.api.v1.opportunities import router
+from app.main import validation_exception_handler
 from app.services.market_import_service import MarketImportStore
 from app.services.market_opportunity_service import MarketOpportunityStore
 from app.services.opportunity_candidate_service import OpportunityCandidateStore
+from app.services.opportunity_profit_screen import preview_cost_threshold
 from test_opportunity_backup_integration import backup_module
+from test_amazon_market_research import research
 
 
 def test_profit_screen_carries_only_as_research_and_ages_after_context_change(tmp_path):
@@ -47,3 +56,72 @@ def test_report_monthly_gaps_and_90_day_total_stay_distinct(tmp_path):
     assert share["value"] == 0.42 and not share["is_scoring_eligible"]
     assert not result["demand_evidence"]
     backup_module().inspect_database(store.db.path)
+
+
+async def test_scenario_edits_preserve_references_and_scope_change_can_reuse_catalog(research):
+    _, _, _, store, opportunity, _, jobs, _ = research
+    oid = opportunity["opportunity_id"]
+    job = jobs.submit(oid, opportunity["revision"], "catalog_search", {}, request_id="catalog")
+    await jobs.run_one(job["job_id"])
+    snapshot = jobs.result(oid, job["job_id"])
+    current = store.get(oid)
+    ref = store.add_reference(oid, {"asin": "B012345678", "research_result_id": snapshot["snapshot_id"]},
+                              expected_revision=current["revision"], request_id="reference")
+    updated = store.update(oid, {"user_scenario": "Home office", "recommendation_reason": "A compact layout"},
+                           expected_revision=ref["opportunity"]["revision"])["opportunity"]
+    assert updated["research_scope"] == current["research_scope"]
+    assert updated["summary"]["reference_count"] == 1
+    edited = store.update(oid, {"keyword": "Compact desk fan"}, expected_revision=updated["revision"])["opportunity"]
+    assert edited["summary"]["reference_count"] == 0
+    payload = {"reference_id": ref["entity_id"]}
+    resumed = store.reuse_historical_reference(oid, payload, expected_revision=edited["revision"], request_id="reuse")
+    assert resumed["opportunity"]["summary"]["reference_count"] == 1
+    assert resumed["opportunity"]["references"][0]["evidence_history"][0]["scope"] == current["research_scope"]
+    assert store.reuse_historical_reference(oid, payload, expected_revision=edited["revision"], request_id="reuse")["reused"]
+    backup_module().inspect_database(store.db.path)
+
+
+def test_purchase_badge_and_qualitative_observation_do_not_qualify_as_sales(tmp_path):
+    store = MarketOpportunityStore(tmp_path / "selection.sqlite3")
+    opportunity = store.create({"keyword": "cable bag"}, request_id="create")["opportunity"]
+    oid = opportunity["opportunity_id"]
+    store.add_reference(oid, {"asin": "B012345678"}, expected_revision=1, request_id="ref")
+    badge = store.add_demand_evidence(oid, {"source": "amazon_badge", "captured_at": datetime.now(timezone.utc),
+        "amazon_badge": {"asin": "b012345678", "label": "1k+", "regular_price_usd": 20.99, "member_price_usd": 18.99}},
+        expected_revision=2, request_id="badge")["opportunity"]
+    recorded = badge["demand_evidence"][0]
+    assert recorded["amazon_badge"]["label"] == "1K+" and recorded["source_type"] == "OBSERVED"
+    assert recorded["source_reference"] == "https://www.amazon.com/dp/B012345678"
+    assert recorded["value"] is None and not recorded["is_demand_evidence"]
+    manual = store.add_demand_evidence(oid, {"source": "manual", "data_mode": "observed", "summary": "Qualitative note",
+        "captured_at": datetime.now(timezone.utc), "period": "One month", "source_reference": "Observed detail page"},
+        expected_revision=3, request_id="qualitative")["opportunity"]
+    assert not manual["demand_evidence"][1]["is_demand_evidence"]
+    backup_module().inspect_database(store.db.path)
+
+
+def test_cost_threshold_can_be_checked_before_supplier_quotes(tmp_path):
+    store = MarketOpportunityStore(tmp_path / "selection.sqlite3")
+    value = store.create({"keyword": "desk fan", "fulfillment": "FBA"}, request_id="create")["opportunity"]
+    common = {"selling_price": 24, "weight_lb": 1, "size_tier": "standard_large", "package": "12 × 8 × 4 cm",
+              "units": 30, "advertising_rate": 0.18, "fba_estimate": 4.25, "fba_reference": "Packaging estimate", "duty_rate": 0.10}
+    preview = preview_cost_threshold(value, common)
+    assert preview["fba_fee"] == 4.25 and preview["limit"] > 0
+    assert store.get(value["opportunity_id"])["revision"] == 1
+    saved = store.save_profit_screen(value["opportunity_id"], {**common, "purchase": 4, "shipping": 2,
+        "supplier_moq": 20, "quote_basis": "Supplier trial quote"}, expected_revision=1, request_id="screen")["opportunity"]
+    screen = saved["profit_screens"]["draft"]
+    assert screen["result"]["stress_test"]["landed_cost_per_unit"] == 6.60
+    assert screen["result"]["stress_test"]["max_landed_cost_at_10pct_margin"] == preview["limit"]
+    assert screen["supplier_moq"] == 20 and screen["quote_basis"] == "Supplier trial quote"
+
+
+async def test_invalid_observation_returns_displayable_422():
+    app = FastAPI()
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)
+    app.include_router(router, prefix="/opportunities")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post("/opportunities/test/demand-evidence", headers={"If-Match": "1"},
+            json={"request_id": "bad-badge", "source": "amazon_badge", "amazon_badge": {"asin": "B012345678", "label": "500+"}})
+    assert response.status_code == 422
+    assert "观测日期" in response.json()["error"]["details"][0]["msg"]

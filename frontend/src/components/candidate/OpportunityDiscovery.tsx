@@ -7,6 +7,7 @@ import { apiRequest } from "@/lib/api";
 import ProductImage from "@/components/product/ProductImage";
 import CatalogPreview, { catalogQuantity, catalogRanks } from "@/components/candidate/CatalogPreview";
 import DiscoverySelection from "@/components/candidate/DiscoverySelection";
+import MultiKeywordDiscovery from "@/components/candidate/MultiKeywordDiscovery";
 import { CatalogOfficialReview } from "@/components/candidate/OfficialReviewPanel";
 
 import { Catalog, jobPath, opportunityError, ResultRow, useDiscoveryJob } from "@/lib/useDiscoveryJob";
@@ -29,9 +30,10 @@ function migrateDiscoverySession(input: unknown) {
 }
 const metricNames: Record<string, string> = { SEARCH_VOLUME: "搜索量", UNITS_SOLD: "销量", CONVERSION_RATE: "转化率", SEARCH_FREQUENCY_RANK: "搜索频率排名", TOP_ASIN_CLICK_SHARE: "头部 ASIN 点击占比" };
 
-export default function OpportunityDiscovery({ initialKeyword = "" }: { initialKeyword?: string }) {
+export default function OpportunityDiscovery({ initialKeyword = "", onSaved }: { initialKeyword?: string; onSaved?: () => void }) {
   const router = useRouter();
-  const [mode, setMode] = useState<"keyword" | "asin" | "report">("keyword");
+  const [mode, setMode] = useState<"keyword" | "multi" | "asin" | "report">("keyword");
+  const [multiOpened, setMultiOpened] = useState(false);
   const [keyword, setKeyword] = useState(initialKeyword);
   const [asins, setAsins] = useState("");
   const [results, setResults] = useState<CatalogBatch | ReportBatch | null>(null);
@@ -192,12 +194,14 @@ export default function OpportunityDiscovery({ initialKeyword = "" }: { initialK
   };
 
   return <section aria-label="发现商品" className="mt-5">
-    <form className="border-b border-slate-200 pb-5" onSubmit={search}>
       <div className="flex flex-wrap gap-2" aria-label="查询方式">
-        {([["keyword", "关键词"], ["asin", "按 ASIN"], ["report", "已导入报告"]] as const).map(([key, label]) =>
+        {([["keyword", "关键词"], ["multi", "多个关键词"], ["asin", "按 ASIN"], ["report", "已导入报告"]] as const).map(([key, label]) =>
           <button key={key} type="button" disabled={!!busy || lookup.busy} aria-pressed={mode === key} className={mode === key ? "btn-dark" : "btn-light"}
-            onClick={() => { setMode(key); setError(""); }}>{label}</button>)}
+            onClick={() => { setMode(key); setError(""); if (key === "multi") setMultiOpened(true); }}>{label}</button>)}
       </div>
+    {multiOpened && <div className="mt-4" hidden={mode !== "multi"}><MultiKeywordDiscovery initialKeyword={keyword} onSaved={onSaved} /></div>}
+    <div hidden={mode === "multi"}>
+    <form className="border-b border-slate-200 pb-5" onSubmit={search}>
       <div className="mt-4 flex flex-wrap items-end gap-3">
         {mode !== "asin" && <label className="min-w-48 flex-1 text-sm">美国市场关键词
           <input className="field mt-1" value={keyword} required maxLength={200} disabled={!!busy || lookup.busy}
@@ -298,5 +302,6 @@ export default function OpportunityDiscovery({ initialKeyword = "" }: { initialK
       source={draft.kind === "catalog" && draft.batch.identifierOnly ? "按 ASIN 查询" : draft.batch.keyword}
       hiddenCount={hiddenCount} fromOtherBatch={fromOtherBatch} busy={!!busy || lookup.busy}
       onRemove={removeFromDraft} onClear={() => { setDraft(null); setError(""); }} onSave={save} />}
+    </div>
   </section>;
 }

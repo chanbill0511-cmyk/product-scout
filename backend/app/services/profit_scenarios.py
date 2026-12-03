@@ -250,6 +250,12 @@ def calculate_scenarios(req: ProfitCalcRequest, store, *, research_fba=None) -> 
     cost_multiplier = _d(1) + _d(req.duty_tax_ratio) + _d(req.capital_cost_ratio)
     purchase_limit = target_purchase_limit(req.selling_price, req.product_cost, profit, req.duty_tax_ratio, req.capital_cost_ratio)
     shipping_limit = _d(req.shipping_cost) + slack / cost_multiplier
+    landed_extras = sum((_d(value) for value in (req.domestic_shipping_cost, req.packaging_cost,
+        req.labeling_qc_cost, req.inbound_cost)), Decimal(0)) + _d(req.customs_clearance_cost_total) / (req.order_units or req.moq)
+    duty_multiplier = Decimal(1) + _d(req.duty_tax_ratio)
+    sample_share = (Decimal(req.sample_units) / (req.order_units or req.moq)
+                    if req.sample_cost_total is None else Decimal(0))
+    transport_limit = _d(req.product_cost) + _d(req.shipping_cost) + slack / (cost_multiplier + sample_share)
     return {
         **base, "calculation_version": CALCULATION_VERSION, "calculated_at": now_iso(), "currency": "USD", "marketplace": "US",
         "fee_version": fee_meta, "inputs_snapshot": inputs, "fx_context": inputs.get("fx_context"),
@@ -260,6 +266,8 @@ def calculate_scenarios(req: ProfitCalcRequest, store, *, research_fba=None) -> 
                         "break_even_price": base["benchmark"]["break_even_price"], "break_even_acos": base["benchmark"]["break_even_acos"],
                         "max_purchase_cost_at_10pct_margin": usd(purchase_limit) if purchase_limit >= 0 else None,
                         "max_shipping_cost_at_10pct_margin": usd(shipping_limit) if shipping_limit >= 0 else None,
+                        "max_landed_cost_at_10pct_margin": usd(transport_limit * duty_multiplier + landed_extras) if transport_limit >= 0 else None,
+                        "landed_cost_per_unit": usd((_d(req.product_cost) + _d(req.shipping_cost)) * duty_multiplier + landed_extras),
                         "target_margin_unreachable": purchase_limit < 0 or shipping_limit < 0,
                         "worst_case_loss_per_unit": min(0, pessimistic["profit"]["net_profit_per_unit"]),
                         "sensitivity_ranking": sorted(sensitivity, key=lambda item: abs(item["profit_change"]), reverse=True)},

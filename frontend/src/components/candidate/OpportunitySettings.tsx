@@ -4,14 +4,17 @@ import AmazonCategorySelect from "@/components/ui/AmazonCategorySelect";
 export default function OpportunitySettings({
   opportunity: o,
   write,
+  busy = false,
 }: {
   opportunity: any;
+  busy?: boolean;
   write: (path: string, body: any, method?: string) => Promise<any>;
 }) {
   const [keyword, setKeyword] = useState(o.keyword || ""),
     [nameZh, setNameZh] = useState(o.name_zh || ""),
     [category, setCategory] = useState(o.category || "general"),
     [scenario, setScenario] = useState(o.user_scenario || ""),
+    [reason, setReason] = useState(o.recommendation_reason || ""),
     [budget, setBudget] = useState(
       o.budget_usd == null ? "" : String(o.budget_usd),
     ),
@@ -24,14 +27,16 @@ export default function OpportunitySettings({
     [fulfillment, setFulfillment] = useState(o.fulfillment || "UNKNOWN"),
     [status, setStatus] = useState(o.status || "active"),
     [message, setMessage] = useState("");
+  const normalize = (value: string) => value.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
+  const scopeChanged = normalize(keyword) !== normalize(o.keyword) || normalize(category) !== normalize(o.category || "general");
   return (
     <details id="opportunity-settings" tabIndex={-1} className="mt-2 py-1">
       <summary className="cursor-pointer text-sm text-blue-700">
         编辑机会资料
       </summary>
-      <p className="mt-2 text-xs text-slate-500">
-        更改关键词或品类后，旧范围的资料保留为历史，需重新核对。
-      </p>
+      {scopeChanged && <p role="status" className="mt-2 rounded-md bg-amber-50 p-2 text-xs text-amber-900">
+        保存后将切换研究范围。已有资料可从历史查看，可在「市场与竞品」沿用适用的参考商品。
+      </p>}
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
         <label className="text-sm">
           美国市场关键词
@@ -63,6 +68,10 @@ export default function OpportunitySettings({
             value={scenario}
             onChange={(e) => setScenario(e.target.value)}
           />
+        </label>
+        <label className="text-sm sm:col-span-2">
+          推荐理由
+          <textarea className="field mt-1" rows={3} maxLength={3000} value={reason} onChange={event => setReason(event.target.value)} />
         </label>
         <label className="text-sm">
           预算 USD
@@ -126,6 +135,7 @@ export default function OpportunitySettings({
       )}
       <button
         className="btn-dark mt-3"
+        disabled={busy}
         onClick={async () => {
           const x = await write(
             "",
@@ -134,6 +144,7 @@ export default function OpportunitySettings({
               name_zh: nameZh.trim() || null,
               category,
               user_scenario: scenario,
+              recommendation_reason: reason.trim() || null,
               budget_usd: budget === "" ? null : Number(budget),
               target_price_min: min === "" ? null : Number(min),
               target_price_max: max === "" ? null : Number(max),

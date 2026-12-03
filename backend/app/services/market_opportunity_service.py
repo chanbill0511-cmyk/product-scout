@@ -252,6 +252,8 @@ class MarketOpportunityStore:
 
     def save_profit_screen(self, opportunity_id, payload, *, expected_revision, request_id):
         from app.services.opportunity_profit_screen import calculate_profit_screen, screen_context
+        payload = {key: value for key, value in payload.items()
+                   if key not in {"supplier_moq", "quote_basis", "duty_rate"} or value is not None}
         def change(value, data, _tx):
             version_id = data.get("concept_version_id")
             context, version = screen_context(value, version_id)
@@ -281,6 +283,8 @@ class MarketOpportunityStore:
             raise OpportunityError("DISCOVERY_OWNER_REQUIRED", "请从当前账号重新打开目录结果", 403)
         if not payload.get("name_zh"):
             payload.pop("name_zh", None)
+        if not payload.get("recommendation_reason"):
+            payload.pop("recommendation_reason", None)
         if payload.get("marketplace", "US") != "US":
             raise OpportunityError("UNSUPPORTED_MARKETPLACE", "机会研究当前只支持美国站")
         payload = {"category": "general", "user_scenario": "", "budget_usd": None,
@@ -347,7 +351,7 @@ class MarketOpportunityStore:
                     and updated["target_price_min"] > updated["target_price_max"]):
                 raise OpportunityError("INVALID_PRICE_RANGE", "目标售价范围无效")
             changed = any(value.get(key) != item for key, item in patch.items())
-            if any(key in patch and value.get(key) != patch[key] for key in ("keyword", "category", "user_scenario")):
+            if any(key in patch and _key(value.get(key)) != _key(patch[key]) for key in ("keyword", "category")):
                 value["scope_version"] += 1
             value.update(patch)
             return opportunity_id, changed
@@ -521,6 +525,32 @@ class MarketOpportunityStore:
             return record["reference_id"], True
         return self._change(opportunity_id, expected_revision, "reference", payload, change, request_id=request_id)
 
+    def reuse_historical_reference(self, opportunity_id, payload, *, expected_revision, request_id):
+        def change(value, data, _tx):
+            reference = next((row for row in value["references"] if row["reference_id"] == data["reference_id"]), None)
+            scope = opportunity_research_scope(value)
+            if not reference or reference.get("role") == "excluded":
+                raise OpportunityError("REFERENCE_NOT_FOUND", "未找到可沿用的参考商品", 404)
+            if reference.get("scope") == scope:
+                return reference["reference_id"], False
+            original = next((row for row in value["research_results"]
+                             if row["snapshot_id"] == reference.get("research_result_id")), None)
+            if not original or original.get("operation") != "catalog_search" or reference.get("source_type") != "OBSERVED":
+                raise OpportunityError("REFERENCE_SOURCE_REQUIRED", "沿用参考须有原始 Amazon 目录证据")
+            snapshot = scoped_catalog(original, scope, only_asin=reference["asin"])
+            if not snapshot["references"]:
+                raise OpportunityError("REFERENCE_SOURCE_REQUIRED", "原目录未包含该 ASIN")
+            snapshot["reused_from"] = {"snapshot_id": original["snapshot_id"], "scope": original["scope"]}
+            # Reuse the item facts only. The original query, demand and prices remain historical.
+            snapshot.pop("discovery_job_id", None)
+            snapshot.pop("discovery_result_id", None)
+            value["research_results"].append(snapshot)
+            record = self._reference_record(value, {"research_result_id": snapshot["snapshot_id"],
+                "role": reference["role"], "note": reference.get("note", "")}, reference["asin"], scope, reference["reference_id"])
+            self._replace_reference_evidence(reference, record)
+            return record["reference_id"], True
+        return self._change(opportunity_id, expected_revision, "reuse_historical_reference", payload, change, request_id=request_id)
+
     def update_reference(self, opportunity_id, reference_id, payload, *, expected_revision):
         def change(value, data, _tx):
             item = next((r for r in value["references"] if r["reference_id"] == reference_id), None)
@@ -689,6 +719,15 @@ class MarketOpportunityStore:
                 data_mode=imported.get("data_mode", "unknown"), source_type=metric.get("source_type", "UNKNOWN"),
                 source_reference=imported.get("source_reference", ""), captured_at=imported.get("captured_at"),
                 import_snapshot=deepcopy(imported), metric_snapshot=deepcopy(metric))
+        elif data["source"] == "amazon_badge":
+            badge = record["amazon_badge"]
+            badge["asin"] = badge["asin"].upper()
+            badge["label"] = badge["label"].upper()
+            if not any(row["asin"] == badge["asin"] and row.get("scope") == scope and row["role"] != "excluded"
+                       for row in value["references"]):
+                raise OpportunityError("BADGE_REFERENCE_REQUIRED", "请选择当前范围内的参考商品")
+            record.update(source_type="OBSERVED", data_mode="observed", period="Amazon 商品页近一个月",
+                          source_reference=f"https://www.amazon.com/dp/{badge['asin']}", metric=None, value=None)
         else:
             record["source_type"] = {"observed": "OBSERVED", "estimated": "INFERRED", "unknown": "UNKNOWN"}[data.get("data_mode", "unknown")]
         record.update(evidence_id=str(uuid.uuid4()), scope=scope, recorded_at=_now(),
@@ -700,6 +739,8 @@ class MarketOpportunityStore:
     def add_demand_evidence(self, opportunity_id, payload, *, expected_revision, request_id):
         from app.schemas.opportunity import OpportunityDemandCreate
         payload = OpportunityDemandCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
+        if payload["amazon_badge"] is None:
+            payload.pop("amazon_badge")
         def change(value, data, _tx):
             record = self._demand_record(value, data)
             value["demand_evidence"].append(record)

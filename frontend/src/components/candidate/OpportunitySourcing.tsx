@@ -51,6 +51,7 @@ export default function OpportunitySourcing(props: any) {
   return (
     <section id="opportunity-sourcing" tabIndex={-1} className="mt-7 space-y-4">
       <h2 className="text-xl font-semibold">找货与报价</h2>
+      <p className="text-sm text-slate-600">可手填 1688 商品链接、供应商、MOQ 和报价。只有报价与包装资料时，可先在「市场与竞品」保存利润早筛。</p>
       <Link href="/supply-chain" className="text-sm text-blue-700">
         打开 1688 独立找货 ↗
       </Link>

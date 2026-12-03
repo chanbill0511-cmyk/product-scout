@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { journeyToolHref, opportunityLocationHref, opportunityNextHref, resolveOpportunityLocation, type OpportunityLocation } from "@/lib/journeyNavigation";
 import { sameOpportunityScope } from "@/lib/opportunityScope";
+import { referencePackage } from "@/lib/multiKeywordScreen";
 import { resolveOfficialTopicObservedAt } from "@/lib/officialTopicGroups";
 import OpportunityConcept from "@/components/candidate/OpportunityConcept";
 import { opportunitySupplierHref } from "@/lib/journeyNavigation";
@@ -262,7 +263,9 @@ export default function OpportunityDetail() {
               ? detail
               : e instanceof ApiError && e.status >= 500
                 ? "服务暂时不可用；输入已保留，可稍后用相同内容重试。"
-                : "保存未完成，请检查填写内容。",
+                : e instanceof ApiError && typeof (e.detail as any)?.error?.details?.[0]?.msg === "string"
+                  ? (e.detail as any).error.details[0].msg.replace(/^Value error, /, "")
+                  : "保存未完成，请检查填写内容。",
         );
       return null;
     } finally {
@@ -273,6 +276,9 @@ export default function OpportunityDetail() {
   const refs = o.references || [],
     concepts = o.concepts || [],
     matches = o.sourcing_matches || [];
+  const catalogSnapshotIds = new Set((o.research_results || []).filter((item: any) => item.operation === "catalog_search").map((item: any) => item.snapshot_id));
+  const historicalReferences = refs.filter((item: any) => item.source_type === "OBSERVED" && catalogSnapshotIds.has(item.research_result_id) &&
+    item.role !== "excluded" && !sameOpportunityScope(item.scope, o.research_scope));
   const versions = concepts.flatMap((c: any) =>
     c.versions.map((v: any) => ({
       ...v,
@@ -311,6 +317,11 @@ export default function OpportunityDetail() {
     const selectedRefs = refs.filter((item: any) => refIds.includes(item.reference_id) && item.role !== "excluded" && sameOpportunityScope(item.scope, o.research_scope));
     return selectedRefs.length === 1 ? selectedRefs[0] : null;
   })();
+  const screenReference = toolReference || refs.find((item: any) => item.role === "direct" && sameOpportunityScope(item.scope, o.research_scope));
+  const screenQuote = (o.demand_evidence || []).filter((item: any) => item.amazon_badge?.asin === screenReference?.asin &&
+    item.amazon_badge?.regular_price_usd != null && sameOpportunityScope(item.scope, o.research_scope) &&
+    Date.now() - Date.parse(item.captured_at) <= 30 * 86_400_000)
+    .sort((a: any, b: any) => Date.parse(b.captured_at) - Date.parse(a.captured_at))[0]?.amazon_badge.regular_price_usd;
   const currentOpportunityReturnTo = () => opportunityLocationHref(opId, {
     workspace: tab as OpportunityLocation["workspace"], version, match, quote, primary,
     concept: conceptMode === "version" ? concept : "",
@@ -651,13 +662,18 @@ export default function OpportunityDetail() {
         </button>}
       </div>
       {o.decision_analysis && <OpportunityDecision decision={o.decision_analysis} onNext={openOpportunityNextStep} />}
+      {o.recommendation_reason && <section aria-label="推荐理由" className="mt-3 rounded-lg border border-slate-200 px-4 py-3">
+        <h2 className="text-sm font-semibold">推荐理由</h2>
+        <p className="mt-1 whitespace-pre-wrap break-words text-sm text-slate-700">{o.recommendation_reason}</p>
+      </section>}
       {(tab === "references" || tab === "concepts") && <OpportunityProfitScreen
-        key={`${opId}:${screeningKey}`}
+        key={`${opId}:${o.research_scope?.scope_version}:${screeningKey}:${screenReference?.asin || ""}:${screenQuote ?? ""}`}
         screen={o.profit_screens?.[screeningKey]}
         summary={o.profit_screen_views?.[screeningKey] ?? null}
         versionId={screeningVersion?.version_id} target={screeningVersion?.target_price_usd ?? o.target_price_min}
-        fulfillment={o.fulfillment} busy={busy} onSave={data => write("/profit-screen", data)} />}
-        <OpportunitySettings opportunity={o} write={write} />
+        opportunityId={opId} referencePrice={screenQuote} referencePack={referencePackage(screenReference)}
+        fulfillment={o.fulfillment} busy={busy || conflict} onSave={data => write("/profit-screen", data)} />}
+        <OpportunitySettings opportunity={o} write={write} busy={busy || conflict} />
       </div>
       {error && (
         <p
@@ -746,6 +762,15 @@ export default function OpportunityDetail() {
             }}
           />
           <div hidden={readingReview} className="space-y-5">
+          {historicalReferences.length > 0 && <details className="rounded-lg border border-slate-200 p-3 text-sm">
+            <summary className="cursor-pointer font-medium">历史参考商品 · {historicalReferences.length} 件</summary>
+            {historicalReferences.map((item: any) => <div key={item.reference_id} className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t pt-2">
+              <span className="min-w-0 flex-1 break-words">{item.title || item.asin} · {item.asin} · {item.scope?.keyword}</span>
+              <button className="btn-light" type="button" disabled={busy || conflict} onClick={async () => {
+                if (await write("/references/reuse", { reference_id: item.reference_id })) setNotice("已沿用目录参考商品");
+              }}>沿用此参考</button>
+            </div>)}
+          </details>}
           <div className="grid gap-3 sm:grid-cols-[1fr_160px_auto]">
             <label>
               <span className="text-xs">ASIN</span>
@@ -813,6 +838,8 @@ export default function OpportunityDetail() {
         <OpportunityDemand
           keyword={o.keyword}
           records={o.demand_evidence || []}
+          references={refs.filter((item: any) => item.role !== "excluded" && sameOpportunityScope(item.scope, o.research_scope))}
+          busy={busy || conflict}
           series={o.demand_series || []}
           scope={o.research_scope}
           write={write}
