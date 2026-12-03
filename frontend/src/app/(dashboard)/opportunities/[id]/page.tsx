@@ -738,6 +738,9 @@ export default function OpportunityDetail() {
             onResearch={(snapshotId) => openOpportunityNextStep("COMPETITOR_PRICE_MISSING", snapshotId)}
             onFindImage={(objectAsin) => openOpportunityNextStep("COMPETITOR_PRICE_MISSING", `cover:${objectAsin}`)}
             reviewAsin={reviewAsin}
+            standaloneReviewHref={(objectAsin) => journeyToolHref("/review-analyzer", {
+              opportunityId: opId, keyword: o.keyword, asin: objectAsin, returnTo: currentOpportunityReturnTo(),
+            })}
             onShowReviews={showReviews}
             renderReviews={(objectAsin, productImage) => <OpportunityOfficialReview key={`${opId}:${objectAsin}`} asin={objectAsin}
               opportunityId={opId} kickoff={reviewKickoff} busy={busy || reuseBusy || conflict} write={write} onReload={load} productImage={productImage}
@@ -810,9 +813,6 @@ export default function OpportunityDetail() {
             </Link>
             <Link href={opportunityToolHref("/competitors")} className="text-blue-700">
               竞品资料
-            </Link>
-            <Link href={opportunityToolHref("/review-analyzer")} className="text-blue-700">
-              独立评论分析
             </Link>
           </div>
           </div>

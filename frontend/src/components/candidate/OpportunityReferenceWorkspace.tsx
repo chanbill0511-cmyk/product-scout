@@ -28,10 +28,11 @@ type Props = {
   sourcingPlans: { selectedId: string; options: { id: string; label: string }[]; onSelect: (id: string) => void };
   busy: boolean; onRole: (id: string, role: Role) => void; onUse: (id: string, selected: boolean) => void;
   onResearch: (snapshotId: string) => void; onFindImage: (asin: string) => void; onSourcing: () => void;
-  reviewAsin: string; onShowReviews: (asin: string, kickoff?: boolean) => void; renderReviews: (asin: string, productImage?: string | null) => React.ReactNode;
+  reviewAsin: string; standaloneReviewHref: (asin?: string) => string;
+  onShowReviews: (asin: string, kickoff?: boolean) => void; renderReviews: (asin: string, productImage?: string | null) => React.ReactNode;
 };
 
-export default function OpportunityReferenceWorkspace({ references, images, scope, competitors, selectedIds, comparableIds, salesUnit, matches, feedback, supplierHref, sourcingPlans, busy, onRole, onUse, onResearch, onFindImage, onSourcing, reviewAsin, onShowReviews, renderReviews }: Props) {
+export default function OpportunityReferenceWorkspace({ references, images, scope, competitors, selectedIds, comparableIds, salesUnit, matches, feedback, supplierHref, sourcingPlans, busy, onRole, onUse, onResearch, onFindImage, onSourcing, reviewAsin, standaloneReviewHref, onShowReviews, renderReviews }: Props) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("current");
   const [activeId, setActiveId] = useState("");
@@ -110,6 +111,7 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
         <h2 id="reference-table-title" className="text-xl font-semibold">参考商品 <span className="ml-1 align-middle text-sm font-normal text-slate-600">{rows.length}</span></h2>
         <div className="flex flex-wrap gap-2">
+          <Link href={standaloneReviewHref(canSource ? current.asin : undefined)} className="btn-light whitespace-nowrap">独立评论分析</Link>
           <label className="relative min-w-36 flex-1"><Search size={14} className="pointer-events-none absolute left-3 top-3 text-slate-500"/><input type="search" aria-label="筛选商品名称或 ASIN" placeholder="商品名称或 ASIN" value={search} onChange={(event) => setSearch(event.target.value)} className="field pl-8" /></label>
           <select aria-label="筛选参考类型" className="field w-auto" value={filter} onChange={(event) => setFilter(event.target.value)}>
             <option value="current">当前范围</option>{Object.entries(roles).map(([value, label]) => <option key={value} value={value}>{label}</option>)}<option value="history">历史范围</option>

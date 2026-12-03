@@ -32,6 +32,7 @@ const props = {
   ],
   images: {}, competitors: [], comparableIds: [], selectedIds: [], matches: [], feedback: [],
   sourcingPlans: { options: [], selectedId: "" }, supplierHref: () => "/supply-chain",
+  standaloneReviewHref: asin => `/review-analyzer${asin ? `?asin=${asin}` : ""}`,
   renderReviews: asin => React.createElement("article", null, "review body for " + asin),
 };
 test("a valid opportunity review deep link renders the selected product in a full-width reader", () => {
@@ -47,6 +48,15 @@ test("historical, excluded and absent targets keep the list available without op
     assert.match(html, /reference-table-scroll/);
     assert.doesNotMatch(html, /review body for/);
   }
+});
+
+test("standalone review link uses the visible eligible reference and works without a reference", () => {
+  const link = references => renderToStaticMarkup(React.createElement(Workspace, { ...props, references, reviewAsin: "" }))
+    .match(/<a[^>]+href="([^"]+)"[^>]*>独立评论分析<\/a>/)?.[1];
+  assert.equal(link(props.references), "/review-analyzer?asin=B000000001");
+  assert.equal(link([props.references[2]]), "/review-analyzer");
+  assert.equal(link([props.references[3]]), "/review-analyzer");
+  assert.equal(link([]), "/review-analyzer");
 });
 
 test("review exports identify the edition and put referenced decisions before evidence tables", () => {

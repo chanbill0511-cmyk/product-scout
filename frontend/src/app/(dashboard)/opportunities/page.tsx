@@ -2,6 +2,7 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { MessageSquare } from "lucide-react";
 import { apiRequest, ApiError } from "@/lib/api";
 import { opportunityNextHref } from "@/lib/journeyNavigation";
 import ProductImage from "@/components/product/ProductImage";
@@ -120,10 +121,15 @@ export default function Opportunities() {
 
   return (
     <main className="app-page mx-auto max-w-[1440px]">
-      <h1 className="text-3xl font-semibold tracking-tight">市场机会</h1>
-      <p className="mt-2 text-sm text-slate-500">
-        从美国站需求开始，逐步核对商品、方案和供货。
-      </p>
+      <header className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-3xl font-semibold tracking-tight">市场机会</h1>
+          <p className="mt-2 text-sm text-slate-500">
+            从美国站需求开始，逐步核对商品、方案和供货。
+          </p>
+        </div>
+        <Link href="/review-analyzer" className="btn-light"><MessageSquare size={16} aria-hidden="true" />评论分析</Link>
+      </header>
       <nav className="work-tabs mt-3" aria-label="市场机会工作区">
         <button type="button" className="work-tab" aria-current={panel === "discover" ? "page" : undefined} onClick={() => setPanel("discover")}>发现商品</button>
         <button type="button" className="work-tab" aria-current={panel === "saved" ? "page" : undefined} onClick={() => setPanel("saved")}>我的机会</button>

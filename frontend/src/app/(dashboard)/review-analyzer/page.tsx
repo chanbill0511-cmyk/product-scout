@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { Suspense, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import OpportunityToolContext from "@/components/research/OpportunityToolContext";
 import { StandaloneOfficialReview } from "@/components/candidate/OfficialReviewPanel";
 import { apiFetch as fetch } from "@/lib/api";
@@ -74,14 +75,21 @@ const DEFAULT_MOCK_REVIEWS = `{"rating": 5, "title": "Great product!", "content"
 {"rating": 1, "title": "Terrible quality", "content": "Leaked on first use, returned immediately.", "date": "2025-10-05"}`;
 
 export default function ReviewAnalyzerPage() {
+  return <Suspense fallback={<LoadingState text="正在打开评论分析..." />}><ReviewAnalyzerRoute /></Suspense>;
+}
+
+function ReviewAnalyzerRoute() {
+  const query = useSearchParams();
+  const source = query.get("opportunity_id") || query.get("return_to") || "";
+  const asin = (query.get("asin") || "").toUpperCase();
+  return <ReviewAnalyzerForm key={source} initialAsin={/^[A-Z0-9]{10}$/.test(asin) ? asin : ""} fromOpportunity={Boolean(source)} />;
+}
+
+function ReviewAnalyzerForm({ initialAsin, fromOpportunity }: { initialAsin: string; fromOpportunity: boolean }) {
   const [mode, setMode] = useState<"official" | "manual">("official");
-  const [submittedAsin, setSubmittedAsin] = useState("");
+  const [submittedAsin, setSubmittedAsin] = useState(initialAsin);
   const [attempt, setAttempt] = useState(0);
-  const [asin, setAsin] = useState("");
-  useEffect(() => {
-    const value = (new URLSearchParams(window.location.search).get("asin") || "").toUpperCase();
-    if (/^[A-Z0-9]{10}$/.test(value)) { setAsin(value); setSubmittedAsin(value); }
-  }, []);
+  const [asin, setAsin] = useState(initialAsin);
   const [reviewsText, setReviewsText] = useState("");
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<AnalysisResult | null>(null);
@@ -200,7 +208,7 @@ export default function ReviewAnalyzerPage() {
 
   return (
     <div className="max-w-5xl mx-auto">
-      <OpportunityToolContext />
+      {fromOpportunity && <OpportunityToolContext />}
       {/* Header */}
       <div className="mb-6">
         <h2 className="text-3xl font-bold text-slate-900">评论分析</h2>

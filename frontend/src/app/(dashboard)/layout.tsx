@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, usePathname } from "next/navigation";
 import { ChevronDown, LogOut, Settings, SlidersHorizontal } from "lucide-react";
@@ -13,6 +13,7 @@ const navItems = [
   { label: "待办", href: "/today" },
 ];
 const secondaryNavItems = [
+  { label: "评论分析", href: "/review-analyzer" },
   { label: "资料管理", href: "/data-import" },
   { label: "候选比较", href: "/compare" },
   { label: "利润计算", href: "/profit-calc" },
@@ -22,7 +23,9 @@ const secondaryNavItems = [
 ];
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
-  const toolMenu = useRef<HTMLDetailsElement>(null);
+  const toolMenu = useRef<HTMLDivElement>(null);
+  const toolButton = useRef<HTMLButtonElement>(null);
+  const [toolsOpen, setToolsOpen] = useState(false);
   const accountMenu = useRef<HTMLDetailsElement>(null);
   const { user, loading, logout, checkAuth, requirePasswordChange } = useAuthStore();
   const router = useRouter();
@@ -31,6 +34,17 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   useEffect(() => {
     checkAuth();
   }, []);
+
+  useEffect(() => {
+    if (!toolsOpen) return;
+    const closeOnOutsidePress = (event: PointerEvent) => {
+      if (event.target instanceof Node && !toolMenu.current?.contains(event.target)) {
+        setToolsOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", closeOnOutsidePress, true);
+    return () => document.removeEventListener("pointerdown", closeOnOutsidePress, true);
+  }, [toolsOpen]);
 
   useEffect(() => {
     window.addEventListener("productscout:password-change-required",requirePasswordChange);
@@ -69,12 +83,25 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             {navItems.map(({ href, label }) => <Link key={href} href={href} aria-current={at(href) ? "page" : undefined}>{label}</Link>)}
           </nav>
           <div className="app-header-actions">
-            <details className="app-menu" ref={toolMenu} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }} onKeyDown={(event) => { if (event.key === "Escape") { event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }}>
-              <summary aria-label="独立分析工具"><SlidersHorizontal size={17} aria-hidden="true"/><span className="hidden sm:inline">工具</span><ChevronDown className="hidden sm:block" size={13} aria-hidden="true"/></summary>
-              <div className="app-menu-panel">
-                {secondaryNavItems.map(({ href, label }) => <Link key={href} href={href} aria-current={at(href) ? "page" : undefined} onClick={() => { if (toolMenu.current) toolMenu.current.open = false; }}>{label}</Link>)}
-              </div>
-            </details>
+            <div className="app-menu" ref={toolMenu} onBlur={(event) => {
+              if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setToolsOpen(false);
+            }} onKeyDown={(event) => {
+              if (event.key !== "Escape" || !toolsOpen) return;
+              event.preventDefault();
+              setToolsOpen(false);
+              toolButton.current?.focus();
+            }}>
+              <button type="button" className="app-icon-button" ref={toolButton} aria-label="工具"
+                aria-expanded={toolsOpen} aria-controls="app-tool-links" onClick={() => setToolsOpen(open => !open)}>
+                <SlidersHorizontal size={17} aria-hidden="true"/><span className="hidden sm:inline">工具</span><ChevronDown className="hidden sm:block" size={13} aria-hidden="true"/>
+              </button>
+              <nav id="app-tool-links" aria-label="工具导航" className={toolsOpen ? "app-menu-panel" : "hidden"} hidden={!toolsOpen}>
+                {secondaryNavItems.map(({ href, label }) => <Link key={href} href={href} aria-current={at(href) ? "page" : undefined} onClick={(event) => {
+                  if (event.detail === 0) toolButton.current?.focus();
+                  setToolsOpen(false);
+                }}>{label}</Link>)}
+              </nav>
+            </div>
             <Link href="/settings" className="app-icon-button" aria-label="设置" aria-current={at("/settings") ? "page" : undefined}><Settings size={19} aria-hidden="true"/></Link>
             <details className="app-menu" ref={accountMenu} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }} onKeyDown={(event) => { if (event.key === "Escape") { event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }}>
               <summary aria-label="账号菜单" className="app-account">{user.display_name?.[0]?.toUpperCase() || "U"}</summary>
