@@ -6,6 +6,8 @@ import { groupOfficialTopics, officialEntityLabel, resolveOfficialTopicObservedA
 import { sameOpportunityScope } from "@/lib/opportunityScope";
 import { formatOfficialPricingSummary } from "@/lib/officialPricingSummary";
 import ProductImage from "@/components/product/ProductImage";
+import OfficialResearchDigest from "@/components/candidate/OfficialResearchDigest";
+import { researchEvidenceAsinExcerpt } from "@/lib/officialResearchDigest";
 const id = () => crypto.randomUUID();
 const input = "field";
 export default function Research({
@@ -42,18 +44,36 @@ export default function Research({
     [selectedAsins, setSelectedAsins] = useState<string[]>([]),
     [result, setResult] = useState<any>(null),
     [resultJob, setResultJob] = useState(""),
+    [requested, setRequested] = useState<Record<string, unknown>>(),
+    [autoJob, setAutoJob] = useState(""),
+    [evidenceFocus, setEvidenceFocus] = useState<{ snapshot: string; key: string; asin?: string }>(),
     [feePrice, setFeePrice] = useState(""),
     [feeShipping, setFeeShipping] = useState(""),
     [feeFulfillment, setFeeFulfillment] = useState("FBA"),
     [error, setError] = useState("");
   const feeQuoteId = useRef(id());
   const handledEntry = useRef<typeof entry>(null);
+  const resultRequest = useRef(0);
+  const resultPanel = useRef<HTMLDivElement>(null);
+  const rawPanel = useRef<HTMLDetailsElement>(null);
+  const [resultJump, setResultJump] = useState(0);
+
+  function showArchived(record: any, reveal = false) {
+    resultRequest.current++;
+    setAutoJob("");
+    setResultJob("");
+    setRequested(undefined);
+    setResult(record);
+    setError("");
+    if (reveal) setResultJump(previous => previous + 1);
+  }
   useEffect(() => {
     if (!entry || handledEntry.current === entry) return;
     handledEntry.current = entry;
     setOperation("pricing");
     setError("");
     setResultJob("");
+    setRequested(undefined);
     if (entry.value.startsWith("cover:")) {
       setOperation("catalog_search");
       setCatalogAsin(entry.value.slice(6));
@@ -62,11 +82,14 @@ export default function Research({
       setSelectedAsins(references.filter((item) => item.role === "direct" && sameOpportunityScope(item.scope, researchScope)).slice(0, 20).map((item) => item.asin));
       setResult(null);
     } else {
-      const record = archived.find((item) => item.snapshot_id === entry.value && ["catalog_search", "pricing", "fees", "reference_enrichment"].includes(item.operation));
+      const record = archived.find((item) => item.snapshot_id === entry.value && researchOperations.has(item.operation));
       if (record) setOperation(record.operation);
-      setResult(record || null);
+      showArchived(record || null);
     }
   }, [entry, references, archived, researchScope]);
+  useEffect(() => {
+    if (resultJump) resultPanel.current?.scrollIntoView({ block: "start" });
+  }, [resultJump]);
   const load = async () => {
     try {
       const [j, c] = await Promise.all([
@@ -110,17 +133,58 @@ export default function Research({
       window.clearInterval(timer);
     };
   }, [base, active]);
-  const read = async (job: any) => {
+  const read = async (job: any, reveal = true) => {
+    if (reveal) setAutoJob("");
+    const requestId = ++resultRequest.current;
+    setError("");
     try {
       const x = await apiRequest<{ result: any }>(
         `${base}/research-jobs/${job.job_id}/result`,
       );
+      if (requestId !== resultRequest.current) return;
+      if (!x.result) {
+        setError("尚无可读取结果");
+        return;
+      }
       setResult(x.result);
       setResultJob(job.job_id);
+      setRequested(job.parameters ?? job.request?.parameters);
+      if (reveal) setResultJump(previous => previous + 1);
     } catch {
-      setError("尚无可读取结果");
+      if (requestId === resultRequest.current) setError("尚无可读取结果");
     }
   };
+  useEffect(() => {
+    if (!autoJob) return;
+    const job = jobs.find(item => item.job_id === autoJob);
+    if (!job || ["queued", "running"].includes(job.status)) return;
+    setAutoJob("");
+    if (job.result_available || ["succeeded", "partial", "conflict"].includes(job.status)) void read(job, false);
+    else if (job.status === "failed") setError("本次未取得可读的研究结果，可查看任务状态后重试。");
+  }, [autoJob, jobs]);
+  async function submit(parameters: unknown, selectedOperation = operation) {
+    const x = await write("/research-jobs", { operation: selectedOperation, parameters });
+    if (!x?.job?.job_id) return;
+    resultRequest.current++;
+    setAutoJob(x.job.job_id);
+    setJobs(previous => [x.job, ...previous.filter(item => item.job_id !== x.job.job_id)]);
+    await load();
+  }
+  function showEvidence(key: string, asin?: string) {
+    const panel = rawPanel.current;
+    const component = panel?.querySelector<HTMLDetailsElement>(`details[data-research-key="${CSS.escape(key)}"]`);
+    if (!panel) return;
+    setEvidenceFocus({ snapshot: result.snapshot_id, key, asin });
+    panel.open = true;
+    if (component) component.open = true;
+    const target = (component || panel).querySelector("summary");
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: "start" });
+  }
+  const titles = new Map<string, string>(references
+    .filter(item => item.title && sameOpportunityScope(item.scope, result?.scope))
+    .map(item => [item.asin, item.title]));
+  const historical = archived.filter(item => researchOperations.has(item.operation)).slice().reverse();
   return (
     <details id="opportunity-research" tabIndex={-1} className="scroll-mt-5 border-t pt-4">
       <summary className="cursor-pointer text-sm font-medium">官方研究</summary>
@@ -255,8 +319,7 @@ export default function Research({
                       ],
                     }
                   : { asins: ids };
-            const x = await write("/research-jobs", { operation, parameters });
-            if (x) await load();
+            await submit(parameters);
           }}
         >
           {busy ? "处理中…" : "开始研究"}
@@ -265,6 +328,113 @@ export default function Research({
           刷新状态
         </button>
       </div>
+      {autoJob && <p role="status" className="mt-2 text-xs text-slate-600">正在研究，取得结果后会在这里显示速读。</p>}
+      {result && (
+        <div ref={resultPanel} className="mt-4 min-w-0 scroll-mt-24 rounded-lg bg-slate-50 p-3 sm:p-4">
+          <p className="text-sm">
+            研究结果 · {operationLabel(result.operation)} · {stateLabel(result.status)}
+            {!sameOpportunityScope(result.scope, researchScope) ? " · 历史研究范围" : ""}
+            {!result.observed_at
+              ? " · 本次未取得可归档结果，可明确重试"
+              : result.operation === "catalog_search" && !archived.some((x) => x.snapshot_id === result.snapshot_id)
+                ? " · 请先归档再选择参考商品"
+                : ""}
+          </p>
+          <OfficialResearchDigest result={result} requested={requested} titles={titles} onEvidence={showEvidence} />
+          {result.pagination?.nextToken && !result.components?.catalog_search?.inputs?.asins && (
+            <button
+              disabled={busy}
+              className="btn-light mt-2"
+              onClick={async () => {
+                await submit({
+                  keyword, page_size: 20, page_token: result.pagination.nextToken,
+                }, "catalog_search");
+              }}
+            >
+              查询下一页
+            </button>
+          )}
+          <details ref={rawPanel} key={result.snapshot_id} className="mt-3 min-w-0 rounded-md border border-slate-200 bg-white p-3">
+            <summary className="cursor-pointer text-sm font-medium text-primary-700">展开原始结果和操作</summary>
+            {(result.references || []).map((r: any) => (
+              <div
+                key={r.reference_id || r.asin}
+                className="flex justify-between gap-2 border-b py-2 text-sm"
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  <ProductImage source="amazon" url={r.source_type === "OBSERVED" ? r.main_image_url : undefined} title={r.title || r.asin} className="h-12 w-12" />
+                  <span className="min-w-0 break-words">{r.title || "名称未知"}<span className="block text-xs text-slate-600">{r.asin}</span></span>
+                </div>
+                <button
+                  disabled={
+                    busy ||
+                    !archived.some((x) => x.snapshot_id === result.snapshot_id)
+                  }
+                  className="text-blue-700 disabled:text-slate-400"
+                  onClick={async () => {
+                    await write("/references", {
+                      asin: r.asin,
+                      role: "direct",
+                      research_result_id: result.snapshot_id,
+                      note: "",
+                    });
+                  }}
+                >
+                  选择为参考
+                </button>
+              </div>
+            ))}
+            {Object.entries(result.components || {}).map(([key, value]) => {
+              const component = value as any;
+              const original = component.last_success?.payload ?? component.checkpoint ?? component.last_response?.payload;
+              const focusedAsin = evidenceFocus?.snapshot === result.snapshot_id && evidenceFocus?.key === key ? evidenceFocus.asin : undefined;
+              const excerpts = researchEvidenceAsinExcerpt(key, original, focusedAsin);
+              return (
+                <div key={`summary-${key}`} className="mt-3 border-t pt-3">
+                  <ResearchSummary
+                    name={key}
+                    component={component}
+                    snapshotId={result.snapshot_id}
+                    canSelectTopics={archived.some((item) => item.snapshot_id === result.snapshot_id && item.operation === "reference_enrichment" && sameOpportunityScope(item.scope, researchScope))}
+                    topicSelections={topicSelections}
+                    selectedReferenceIds={selectedReferenceIds}
+                    references={references}
+                    researchResults={archived}
+                    onTopicSelect={onTopicSelect}
+                  />
+                  <details key={key} data-research-key={key} className="mt-2 border-t pt-2 text-xs">
+                    <summary className="cursor-pointer scroll-mt-24">
+                      {key} · {stateLabel(component.status)}
+                    </summary>
+                    <p className="mt-1">
+                      观察时间：{component.last_success?.observed_at || "未知"} ·
+                      错误：{component.last_attempt?.error_code || "无"}
+                    </p>
+                    {excerpts.length > 0 && <div className="mt-2">
+                      <p className="font-medium">ASIN {focusedAsin} 的原始响应</p>
+                      <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap">{JSON.stringify(excerpts, null, 2)}</pre>
+                      <details className="mt-2">
+                        <summary className="cursor-pointer text-primary-700">查看完整批次响应</summary>
+                        <pre className="mt-1 max-h-64 overflow-auto whitespace-pre-wrap">{JSON.stringify(original, null, 2)}</pre>
+                      </details>
+                    </div>}
+                    {original && excerpts.length === 0 && (
+                      <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap">
+                        {JSON.stringify(original, null, 2)}
+                      </pre>
+                    )}
+                  </details>
+                </div>
+              );
+            })}
+            {(result.limitations || []).map((x: string) => (
+              <p key={x} className="mt-1 text-xs text-slate-500">
+                {x}
+              </p>
+            ))}
+          </details>
+        </div>
+      )}
       <div className="mt-3 divide-y">
         {jobs.map((j) => (
           <div key={j.job_id} className="py-2 text-sm">
@@ -311,106 +481,23 @@ export default function Research({
           </div>
         ))}
       </div>
-      {result && (
-        <div className="mt-4 rounded-lg bg-slate-50 p-4">
-          <p className="text-sm">
-            研究结果 · {stateLabel(result.status)}
-            {!sameOpportunityScope(result.scope, researchScope) ? " · 历史研究范围" : ""}
-            {!result.observed_at
-              ? " · 本次未取得可归档结果，可明确重试"
-              : !archived.some((x) => x.snapshot_id === result.snapshot_id)
-                ? " · 请先归档再选择参考商品"
-                : ""}
-          </p>
-          {result.pagination?.nextToken && !result.components?.catalog_search?.inputs?.asins && (
-            <button
-              disabled={busy}
-              className="btn-light mt-2"
-              onClick={async () => {
-                const x = await write("/research-jobs", {
-                  operation: "catalog_search",
-                  parameters: {
-                    keyword,
-                    page_size: 20,
-                    page_token: result.pagination.nextToken,
-                  },
-                });
-                if (x) await load();
-              }}
-            >
-              查询下一页
-            </button>
-          )}
-          {(result.references || []).map((r: any) => (
-            <div
-              key={r.reference_id || r.asin}
-              className="flex justify-between gap-2 border-b py-2 text-sm"
-            >
-              <div className="flex min-w-0 items-center gap-3">
-                <ProductImage source="amazon" url={r.source_type === "OBSERVED" ? r.main_image_url : undefined} title={r.title || r.asin} className="h-12 w-12" />
-                <span className="min-w-0 break-words">{r.title || "名称未知"}<span className="block text-xs text-slate-600">{r.asin}</span></span>
-              </div>
-              <button
-                disabled={
-                  busy ||
-                  !archived.some((x) => x.snapshot_id === result.snapshot_id)
-                }
-                className="text-blue-700 disabled:text-slate-400"
-                onClick={async () => {
-                  await write("/references", {
-                    asin: r.asin,
-                    role: "direct",
-                    research_result_id: result.snapshot_id,
-                    note: "",
-                  });
-                }}
-              >
-                选择为参考
-              </button>
-            </div>
-          ))}
-          {Object.entries(result.components || {}).map(([key, value]) => {
-            const component = value as any;
-            return (
-              <div key={`summary-${key}`} className="mt-3 border-t pt-3">
-                <ResearchSummary
-                  name={key}
-                  component={component}
-                  snapshotId={result.snapshot_id}
-                  canSelectTopics={archived.some((item) => item.snapshot_id === result.snapshot_id && item.operation === "reference_enrichment" && sameOpportunityScope(item.scope, researchScope))}
-                  topicSelections={topicSelections}
-                  selectedReferenceIds={selectedReferenceIds}
-                  references={references}
-                  researchResults={archived}
-                  onTopicSelect={onTopicSelect}
-                />
-                <details key={key} className="mt-2 border-t pt-2 text-xs">
-                  <summary className="cursor-pointer">
-                    {key} · {stateLabel(component.status)}
-                  </summary>
-                  <p className="mt-1">
-                    观察时间：{component.last_success?.observed_at || "未知"} ·
-                    错误：{component.last_attempt?.error_code || "无"}
-                  </p>
-                  {component.last_success?.payload && (
-                    <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap">
-                      {JSON.stringify(component.last_success.payload, null, 2)}
-                    </pre>
-                  )}
-                </details>
-              </div>
-            );
-          })}
-          {(result.limitations || []).map((x: string) => (
-            <p key={x} className="mt-1 text-xs text-slate-500">
-              {x}
-            </p>
-          ))}
-        </div>
-      )}
+      {historical.length > 0 && <details className="mt-3 border-t border-slate-200 pt-2 text-sm">
+        <summary className="cursor-pointer font-medium">已归档研究 · {historical.length} 项</summary>
+        <ul className="mt-1 divide-y divide-slate-100">
+          {historical.map(record => <li key={record.snapshot_id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
+            <span className="text-slate-600">{operationLabel(record.operation)} · {stateLabel(record.status)}
+              {record.observed_at && <> · <time dateTime={record.observed_at}>{record.observed_at.slice(0, 16).replace("T", " ")} UTC</time></>}
+              {!sameOpportunityScope(record.scope, researchScope) && " · 历史研究范围"}
+            </span>
+            <button type="button" className="text-primary-700 underline" onClick={() => showArchived(record, true)}>查看速读</button>
+          </li>)}
+        </ul>
+      </details>}
     </details>
   );
 }
+
+const researchOperations = new Set(["catalog_search", "reference_enrichment", "pricing", "fees", "restrictions"]);
 
 const operationLabel = (value: string) =>
   (

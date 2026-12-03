@@ -51,6 +51,113 @@ function loadSource(relativePath) {
 const Summary = loadSource('components/candidate/OpportunityResearch.tsx').ResearchSummary;
 const { groupOfficialTopics, resolveOfficialTopicObservedAt } = loadSource('lib/officialTopicGroups.ts');
 const ResearchRefs = loadSource('components/candidate/OpportunityResearchRefs.tsx').default;
+const { buildOfficialResearchDigest, researchEvidenceAsinExcerpt } = loadSource('lib/officialResearchDigest.ts');
+
+const US = 'ATVPDKIKX0DER';
+const digestAsins = ['B012345678', 'B012345679', 'B012345670', 'B012345671'];
+const amount = (value, currencyCode = 'USD') => ({ amount: value, currencyCode });
+const observedAt = '2026-12-03T06:40:00+00:00';
+const digestStudy = (operation, components, fields = {}) => ({ operation, scope: { marketplace: 'US' }, observed_at: observedAt, components, ...fields });
+const success = (payload, extra = {}) => ({ status: 'available', last_success: { payload, observed_at: observedAt, ...extra } });
+
+test('the pricing digest separates verified comparable offers, shipping, reference prices, and missed ASINs', () => {
+  const [first, second, third, fourth] = digestAsins;
+  const offers = (items, condition = 'New') => ({ lowestPricedOffersInput: { itemCondition: condition, offerType: 'Consumer' }, offers: items });
+  const response = (asin, body = {}, statusCode = 200, marketplaceId = US) =>
+    ({ request: { asin, marketplaceId }, status: { statusCode }, body: { asin, marketplaceId, ...body } });
+  const payload = { responses: [
+    response(first, { lowestPricedOffers: [
+      offers([{ listingPrice: amount(19.99), shippingOptions: [{ shippingOptionType: 'DEFAULT', price: amount(0) }] },
+        { listingPrice: amount(21.99) }, { listingPrice: amount(100, 'CAD') }]),
+      offers([{ listingPrice: amount(1) }], 'Used'),
+    ], referencePrices: [{ name: 'WasPrice', price: amount(400) }] }),
+    response(second, { lowestPricedOffers: [offers([{ listingPrice: amount(9.98) }])] }),
+    response(third, {}, 403),
+    response(fourth, { lowestPricedOffers: [offers([{ listingPrice: amount(3) }])] }, 200, 'CA'),
+  ] };
+  const result = digestStudy('pricing', {
+    competitive_summary: { ...success(payload, { valid_result_indices: [0, 1] }), status: 'partial', inputs: { asins: digestAsins } },
+  });
+  const digest = buildOfficialResearchDigest(result);
+  assert.match(digest.headline, /2\/4.*\$9\.98–\$21\.99/);
+  assert.equal(digest.rows[0].value, '$19.99–$21.99');
+  assert.ok(digest.rows[0].details.includes('标准运费 $0.00（部分报价未提供）'));
+  assert.ok(digest.rows[0].details.includes('参考价 WasPrice $400.00'));
+  assert.equal(digest.rows[2].value, '访问受限');
+  assert.equal(digest.rows[3].value, '本次未取得');
+  assert.deepEqual(researchEvidenceAsinExcerpt('competitive_summary', payload, first), [payload.responses[0]]);
+  assert.deepEqual(researchEvidenceAsinExcerpt('competitive_summary', payload, fourth), []);
+});
+
+test('the fee digest matches the ASIN, original scenario and quote identifier in wrapped Amazon results', () => {
+  const [asin] = digestAsins;
+  const quote = { asin, quote_id: 'quote-a', selling_price: 20, shipping_price: 0, currency: 'USD', fulfillment: 'FBA' };
+  const fee = value => ({ CurrencyCode: 'USD', Amount: value });
+  const identifier = { IdType: 'ASIN', IdValue: asin, MarketplaceId: US, SellerInputIdentifier: 'quote-a',
+    IsAmazonFulfilled: true, PriceToEstimateFees: { ListingPrice: fee(20), Shipping: fee(0) } };
+  const wrap = (identity, total, status = 'Success') => ({ FeesEstimateResult: {
+    Status: status, FeesEstimateIdentifier: identity,
+    FeesEstimate: { TotalFeesEstimate: fee(total), FeeDetailList: [{ FeeType: 'ReferralFee', FinalFee: fee(0) }] },
+  } });
+  const result = digestStudy('fees', { product_fees: { ...success([
+    wrap({ ...identifier, SellerInputIdentifier: 'different' }, 70),
+    wrap({ ...identifier, IsAmazonFulfilled: false }, 98),
+    wrap(identifier, 4.5),
+  ]), inputs: { quotes: [quote] } } });
+  const row = buildOfficialResearchDigest(result).rows[0];
+  assert.equal(row.value, '估算总费用 $4.50');
+  assert.deepEqual(row.details, ['输入售价 $20.00', '输入运费 $0.00', 'FBA', '销售佣金 $0.00']);
+});
+
+test('the restriction digest distinguishes approval, checked empty, and unsuccessful requests', () => {
+  const [first, second, third] = digestAsins;
+  const result = digestStudy('restrictions', {
+    ['restrictions_' + first]: { ...success({ restrictions: [{ marketplaceId: US, conditionType: 'new_new',
+      reasons: [{ reasonCode: 'APPROVAL_REQUIRED' }] }] }), inputs: { seller_id: 'ACCOUNT1234' } },
+    ['restrictions_' + second]: success({ restrictions: [] }),
+    ['restrictions_' + third]: { status: 'forbidden', last_attempt: { error_code: 'HTTP_403' } },
+  });
+  const digest = buildOfficialResearchDigest(result, { asins: [first, second, third] });
+  assert.match(digest.headline, /2\/3.*1 个需要审批/);
+  assert.deepEqual(digest.rows.map(row => row.value), ['需要审批', '本次响应未列出限制', '访问受限']);
+  assert.ok(digest.rows[0].details.includes('卖家 …1234'));
+});
+
+test('reference digests distinguish observed product facts and node feedback, including partial results', () => {
+  const [first, second] = digestAsins;
+  const topic = (content, endpoint, entity, isReturn = false) => ({ topic: content, endpoint, entity_type: entity,
+    entity_id: entity === 'asin' ? first : '42', source_evidence_id: endpoint, sentiment: isReturn ? undefined : 'negative' });
+  const item = topic('Cover slips', 'item_review_topics', 'asin');
+  const wrong = { ...item, topic: 'Wrong source', source_evidence_id: 'mismatched' };
+  const node = topic('Damaged on arrival', 'browse_node_return_topics', 'browse_node', true);
+  const source = item => ({ status: 'available', entity_type: item.entity_type,
+    entity_id: item.entity_id, last_success: { source_evidence_id: item.endpoint } });
+  const bundle = { asin: first, review_topics: [wrong, item], return_topics: [node],
+    components: { [item.endpoint]: source(item), [node.endpoint]: source(node) } };
+  const result = digestStudy('reference_enrichment', {
+    ['reference_' + first]: { status: 'partial', checkpoint: bundle },
+    ['reference_' + second]: { status: 'not_attempted' },
+  }, { references: [{ asin: first, title: 'Storage set', item_count: 6 }] });
+  const digest = buildOfficialResearchDigest(result);
+  assert.match(digest.headline, /1\/2.*1 个有可核对/);
+  assert.equal(digest.rows[0].title, 'Storage set');
+  assert.deepEqual(digest.rows[0].details, ['内含 6 件', '差评 · 参考 ASIN：Cover slips', '退货 · 类目节点：Damaged on arrival']);
+  assert.equal(digest.rows[1].value, '未查询');
+});
+
+test('the directory digest deduplicates multiple pages and respects a saved single-ASIN scope', () => {
+  const [first, second, third] = digestAsins;
+  const item = (asin, category) => ({ asin, summaries: [{ marketplaceId: US, itemName: asin, browseClassification: { displayName: category } }] });
+  const result = digestStudy('catalog_search', {
+    catalog_search: success({ items: [item(first, 'Storage Bins'), item(second, 'Storage Bins')] }),
+    catalog_search_page_2: success({ items: [item(first, 'Storage Bins'), item(third, 'Bags')] }),
+  }, { references: [{ asin: first, item_count: 6 }, { asin: second, item_count: 6 }] });
+  const digest = buildOfficialResearchDigest(result);
+  assert.match(digest.headline, /3 件目录商品/);
+  assert.equal(digest.rows[0].title, 'Storage Bins');
+  assert.match(digest.rows[0].details[0], /2 款.*内含 6 件/);
+  assert.match(buildOfficialResearchDigest({ ...result, reference_asins: [third] }).headline, /1 件目录商品/);
+});
 const renderRefs = (refs, extraProps = {}) => ReactDOMServer.renderToStaticMarkup(
   React.createElement(ResearchRefs, { status: 'ready', refs, missingSnapshotIds: [], hydratedLegacy: false,
     onRetry: () => {}, ...extraProps }),
