@@ -70,6 +70,8 @@ class OpportunityDiscovery:
     async def discover(self, keyword, asins):
         keyword = _key(keyword)
         asins = sorted({asin.upper() for asin in asins})
+        if not keyword and asins:
+            keyword = asins[0].lower()
         result = await self._catalog(keyword, asins)
         return archive_catalog(self.store, keyword, asins, result)
 
@@ -116,32 +118,39 @@ opportunity_discovery = OpportunityDiscovery()
 
 
 async def preview_price(queue, owner, job_id, asin):
-    job, row = queue.catalog_reference(owner, job_id, asin)
-    if row.get("variation_role") == "parent":
-        return {"state": "parent"}
+    return (await preview_prices(queue, owner, job_id, [asin]))[asin]
+
+
+async def preview_prices(queue, owner, job_id, asins):
+    job, rows = queue.catalog_references(owner, job_id, asins)
+    requested = sorted(asin for asin, row in rows.items() if row.get("variation_role") != "parent")
+    prices = {asin: {"state": "parent"} for asin in rows if asin not in requested}
+    if not requested:
+        return prices
     try:
         with operation_budget_scope(AMAZON_SP, 4):
             result = await asyncio.wait_for(
-                queue.service.research("pricing", {"asins": [asin]}, job["scope"]), timeout=12,
+                queue.service.research("pricing", {"asins": requested}, job["scope"]), timeout=12,
             )
     except asyncio.TimeoutError:
-        return {"state": "unavailable", "error_code": "PRICING_TIMEOUT"}
+        return {**prices, **{asin: {"state": "unavailable", "error_code": "PRICING_TIMEOUT"} for asin in requested}}
     except SPAPIError as exc:
         raise OpportunityError("CREDENTIAL_SCOPE_CHANGED", "查询期间 Amazon 配置发生变化，请重试", 409) from exc
-    queue.catalog_reference(owner, job_id, asin)
-    price = _price_observations([result], job["scope"], {asin}, datetime.now(timezone.utc))[asin]
-    if price["state"] in {"unqueried", "unavailable"}:
-        component = result["components"]["competitive_summary"]
-        error = (component.get("last_attempt") or {}).get("error_code")
-        responses = ((component.get("last_response") or {}).get("payload") or {}).get("responses") or []
-        for response in responses:
-            if not isinstance(response, dict):
-                continue
-            request = response.get("request") or {}
-            status = (response.get("status") or {}).get("statusCode")
-            if (isinstance(request, dict) and request.get("asin") == asin
-                    and request.get("marketplaceId") == US_MARKETPLACE_ID and type(status) is int and 400 <= status < 600):
-                error = f"HTTP_{status}"
-                break
-        return {"state": "unavailable", "error_code": error}
-    return price
+    queue.catalog_references(owner, job_id, asins)
+    prices.update(_price_observations([result], job["scope"], set(requested), datetime.now(timezone.utc)))
+    component = result["components"]["competitive_summary"]
+    default_error = (component.get("last_attempt") or {}).get("error_code")
+    responses = ((component.get("last_response") or {}).get("payload") or {}).get("responses") or []
+    errors = {}
+    for response in responses:
+        if not isinstance(response, dict):
+            continue
+        request = response.get("request") or {}
+        status = (response.get("status") or {}).get("statusCode")
+        if (isinstance(request, dict) and request.get("asin") in requested
+                and request.get("marketplaceId") == US_MARKETPLACE_ID and type(status) is int and 400 <= status < 600):
+            errors[request["asin"]] = f"HTTP_{status}"
+    for asin in requested:
+        if prices[asin]["state"] in {"unqueried", "unavailable"}:
+            prices[asin] = {"state": "unavailable", "error_code": errors.get(asin, default_error)}
+    return prices

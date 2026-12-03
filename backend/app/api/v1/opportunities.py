@@ -7,11 +7,11 @@ from pydantic import Field
 from app.core.selection_db import RevisionConflict, SelectionDatabaseError
 from app.schemas.common import APIResponse
 from app.schemas.opportunity import (
-    ASIN, DiscoveryId, CatalogSelectionBinding, OpportunityCreate, OpportunityUpdate, ReferenceCreate, ReferenceUpdate, ConceptCreate, DiscoverCatalog, CoverBatch,
+    ASIN, DiscoveryId, CatalogSelectionBinding, OpportunityCreate, OpportunityModel, OpportunityUpdate, ReferenceCreate, ReferenceUpdate, ConceptCreate, DiscoverCatalog, CoverBatch,
     SourcingMatchCreate, SourcingMatchUpdate, OpportunityQuoteCreate, OpportunityDemandCreate,
 )
 from app.services.market_opportunity_service import market_opportunity_store, OpportunityError
-from app.services.opportunity_discovery import opportunity_discovery, preview_price
+from app.services.opportunity_discovery import opportunity_discovery, preview_price, preview_prices
 from app.services.catalog_market_metrics import catalog_market_metrics
 from app.services.market_import_service import market_import_store
 from app.services.integration_runtime_service import RuntimeDenied
@@ -82,6 +82,18 @@ async def get_catalog_job(job_id: str, owner: User = Depends(require_owner)):
 @router.post("/discover/jobs/{job_id}/asins/{asin}/price")
 async def get_catalog_preview_price(job_id: DiscoveryId, asin: ASIN, owner: User = Depends(require_owner)):
     return APIResponse(data=await preview_price(opportunity_discovery_jobs, str(owner.id), job_id, asin.upper()), source="real")
+
+
+class PreviewPricesCreate(OpportunityModel):
+    asins: list[ASIN] = Field(min_length=2, max_length=4)
+
+
+@router.post("/discover/jobs/{job_id}/preview-prices")
+async def get_catalog_preview_prices(job_id: DiscoveryId, payload: PreviewPricesCreate, owner: User = Depends(require_owner)):
+    asins = list(dict.fromkeys(asin.upper() for asin in payload.asins))
+    if len(asins) < 2:
+        raise ResearchJobError("POOL_RESEARCH_SAMPLE_LIMIT", 422)
+    return APIResponse(data=await preview_prices(opportunity_discovery_jobs, str(owner.id), job_id, asins), source="real")
 
 
 @router.post("/discover/jobs/{job_id}/asins/{asin}/market-metrics")

@@ -1,3 +1,5 @@
+import { opportunityStepLabel } from "@/lib/journeyNavigation";
+
 type Price = {
   state: "observed" | "historical" | "no_price" | "unavailable" | "unqueried";
   price_min_usd?: number;
@@ -28,17 +30,6 @@ const statuses = {
   watch: "保留观察",
   continue: "继续小范围验证",
   archived: "已归档",
-};
-const steps: Record<string, string> = {
-  SCENARIO_UNKNOWN: "明确目标买家与使用场景",
-  DEMAND_UNVERIFIED: "补充当前美国站需求资料",
-  DEMAND_NOT_SUPPORTED: "核对需求记录的周期与范围",
-  REFERENCES_MISSING: "选出直接竞品",
-  COMPETITOR_PRICE_MISSING: "核对直接竞品报价",
-  CONCEPT_MISSING: "定义要验证的产品方案",
-  SOURCE_MISSING: "按当前方案寻找供货",
-  QUOTE_UNCONFIRMED: "核对供应商报价与销售单位",
-  REVIEW_CANDIDATE: "进入候选复核",
 };
 export const priceLabels: Record<Price["state"], string> = {
   observed: "近期观察",
@@ -89,6 +80,6 @@ export default function OpportunityDecision({ decision, onNext }: {
       </p>
       {demand.source_reference && <p className="mt-0.5 break-words text-xs text-slate-600">{demand.source_reference} · {displayDate(demand.captured_at)}</p>}
     </div>
-    {status !== "archived" && <button type="button" onClick={() => onNext(step)} className="btn-dark shrink-0">{steps[step] || "查看下一步"} →</button>}
+    {status !== "archived" && <button type="button" onClick={() => onNext(step)} className="btn-dark shrink-0">{opportunityStepLabel(step)} →</button>}
   </section>;
 }

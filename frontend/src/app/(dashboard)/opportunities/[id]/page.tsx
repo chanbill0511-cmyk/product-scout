@@ -326,20 +326,10 @@ export default function OpportunityDetail() {
     target.searchParams.set("workspace", next.searchParams.get("workspace") || "references");
     target.searchParams.delete("anchor");
     target.searchParams.delete("decision_research");
-    const gap = step || o.readiness?.gaps?.[0]?.code;
-    const anchors: Record<string, string> = {
-      REFERENCES_MISSING: "opportunity-references",
-      DEMAND_UNVERIFIED: "opportunity-demand",
-      DEMAND_NOT_SUPPORTED: "opportunity-demand",
-      CONCEPT_MISSING: "opportunity-concepts",
-      SOURCE_MISSING: "opportunity-sourcing",
-      QUOTE_UNCONFIRMED: "opportunity-sourcing",
-      SCENARIO_UNKNOWN: "opportunity-settings",
-      COMPETITOR_PRICE_MISSING: "opportunity-research",
-      REVIEW_CANDIDATE: "opportunity-candidate",
-    };
-    if (anchors[gap]) target.searchParams.set("anchor", anchors[gap]);
-    if (gap === "COMPETITOR_PRICE_MISSING") target.searchParams.set("decision_research", snapshotId || "pricing");
+    const anchor = next.searchParams.get("anchor");
+    const research = next.searchParams.get("decision_research");
+    if (anchor) target.searchParams.set("anchor", anchor);
+    if (research) target.searchParams.set("decision_research", snapshotId || research);
     window.history.pushState(window.history.state, "", target.pathname + target.search);
     restoreLocation(o);
   };
@@ -648,12 +638,13 @@ export default function OpportunityDetail() {
       <p className="flex flex-wrap items-center gap-2 text-sm text-slate-600">
         <Link href="/opportunities" className="text-primary-700">市场机会</Link><span aria-hidden="true">/</span><span>美国站</span>
         <span>· {o.status === "archived" ? "已归档" : o.status === "watch" ? "观察中" : "进行中"}</span>
-        {readingReview && <span>· {o.keyword}</span>}
+        {readingReview && <span>· {o.presentation?.name_zh || o.keyword}</span>}
       </p>
       <div hidden={readingReview}>
       <div className="mt-2 flex flex-wrap items-end justify-between gap-3">
         <div>
-          <h1 className="mt-1 text-3xl font-semibold">{o.keyword}</h1>
+          <h1 className="mt-1 break-words text-3xl font-semibold">{o.presentation?.name_zh || o.keyword}</h1>
+          {o.presentation?.name_zh && o.presentation.name_zh !== o.keyword && <p className="text-sm text-slate-600">{o.keyword}</p>}
         </div>
         {!o.decision_analysis && <button type="button" className="text-sm text-blue-700 underline underline-offset-4" onClick={() => openOpportunityNextStep()}>
           {o.readiness?.next_action || "继续研究"} →

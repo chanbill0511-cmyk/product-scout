@@ -15,7 +15,7 @@ function load(name) {
   }, module, module.exports);
   return module.exports;
 }
-const { resolveOpportunityLocation, opportunityLocationHref, opportunityNextHref, safeJourneyReturnPath, journeyToolHref, opportunitySupplierHref, sourcingReturnHref } = load('journeyNavigation');
+const { resolveOpportunityLocation, opportunityLocationHref, opportunityNextHref, opportunityStepLabel, safeJourneyReturnPath, journeyToolHref, opportunitySupplierHref, sourcingReturnHref } = load('journeyNavigation');
 const copy = value => JSON.parse(JSON.stringify(value));
 const scope = { opportunity_id: 'op-a', marketplace: 'US', keyword: 'fixture bags', category: 'general', scope_version: 1 };
 const opportunity = {
@@ -112,6 +112,10 @@ test('decision next step can target official pricing ahead of generic readiness'
   const withMissingConcept = { ...opportunity, readiness: { gaps: [{ code: 'CONCEPT_MISSING' }] } };
   const url = new URL(opportunityNextHref(withMissingConcept, '', 'COMPETITOR_PRICE_MISSING'), 'https://productscout.invalid');
   assert.equal(url.searchParams.get('workspace'), 'references');
+  assert.equal(url.searchParams.get('anchor'), 'opportunity-research');
+  assert.equal(url.searchParams.get('decision_research'), 'pricing');
+  assert.equal(opportunityNextHref({ ...withMissingConcept, decision_next_step: 'COMPETITOR_PRICE_MISSING' }), url.pathname + url.search);
+  assert.equal(opportunityStepLabel('COMPETITOR_PRICE_MISSING'), '核对直接竞品报价');
 });
 
 test('an invalid tab gets a notice and a source entry chooses the sourcing workspace', () => {

@@ -23,6 +23,7 @@ export type Catalog = { result_id: string | null; products: ResultRow[]; observe
 export type DiscoveryJob = {
   job_id: string; status: string; catalog?: Catalog; error_code?: string;
   scope: { marketplace: string; keyword: string };
+  parameters?: { keyword?: string; asins?: string[]; identifier_only?: boolean };
 };
 type StoredJob = { body: string; request_id: string; job?: string };
 

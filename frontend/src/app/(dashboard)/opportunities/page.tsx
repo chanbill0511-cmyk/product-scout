@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { MessageSquare } from "lucide-react";
 import { apiRequest, ApiError } from "@/lib/api";
-import { opportunityNextHref } from "@/lib/journeyNavigation";
+import { opportunityNextHref, opportunityStepLabel } from "@/lib/journeyNavigation";
 import ProductImage from "@/components/product/ProductImage";
 import type { ProductImageSource } from "@/lib/productImageUrl";
 import OpportunityDiscovery, { opportunityError } from "@/components/candidate/OpportunityDiscovery";
@@ -19,6 +19,7 @@ type Opportunity = {
   presentation?: { name_zh?: string | null; lookup_asin?: string | null; image?: { url: string; source: ProductImageSource } | null };
   summary?: { reference_count?: number; concept_count?: number };
   readiness?: { next_action?: string };
+  decision_next_step?: string;
   profit_screen_summary?: ScreenSummary;
 };
 
@@ -199,7 +200,8 @@ export default function Opportunities() {
                       {cover && `${cover.source === "amazon" ? "Amazon 参考图" : "1688 货源图"} · `}
                       {coverResults[o.opportunity_id] === "no_image" ? "目录未返回原图 · " : ""}
                       {coverResults[o.opportunity_id] === "changed" ? "资料已更新，请重新选择 · " : ""}
-                      {o.readiness?.next_action || "继续研究"} →
+                      {sourceQuery ? "继续关联货源" : o.status === "archived" ? "查看已归档机会"
+                        : o.decision_next_step ? opportunityStepLabel(o.decision_next_step) : o.readiness?.next_action || "继续研究"} →
                     </span>
                     <span className="mt-1 block text-xs"><ScreenLine summary={o.profit_screen_summary} /></span>
                   </span>

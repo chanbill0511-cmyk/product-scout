@@ -147,10 +147,10 @@ def scoped_catalog(record, scope, *, only_asin=None):
 
 def opportunity_storage_payload(opportunity):
     return {key: deepcopy(value) for key, value in opportunity.items()
-            if key not in {"revision", "created_at", "updated_at", "summary", "readiness", "research_scope", "decision_analysis", "presentation", "unavailable_candidate_ids", "profit_screen_summary", "profit_screen_views"}}
+            if key not in {"revision", "created_at", "updated_at", "summary", "readiness", "research_scope", "decision_analysis", "decision_next_step", "presentation", "unavailable_candidate_ids", "profit_screen_summary", "profit_screen_views"}}
 
 
-def opportunity_from_document(document, *, include_decision=True):
+def opportunity_from_document(document, *, include_decision=True, include_next_step=False):
     value = deepcopy(document.payload)
     if (value.get("schema") != SCHEMA or value.get("opportunity_id") != document.id or value.get("marketplace") != "US"
             or not isinstance(value.get("keyword"), str)
@@ -203,12 +203,15 @@ def opportunity_from_document(document, *, include_decision=True):
     value["readiness"] = {"gaps": gaps, "next_action": gaps[0]["label"] if gaps else "查看候选与下一步",
                           "can_create_research_candidate": bool(versions), "is_sampling_approved": False,
                           "note": "机会资料用于研究；正式打样资格由候选的需求、报价、现金和风险门槛决定。"}
+    if include_decision or include_next_step:
+        now = datetime.now(timezone.utc)
+        decision = build_opportunity_decision(value, now=now)
+        value["decision_next_step"] = decision["next_step"]
     if include_decision:
         value["profit_screen_views"] = {key: profit_screen_summary(active_profit_screen(value, None if key == "draft" else key))
                                        for key in value.get("profit_screens", {})}
         value["presentation"]["reference_images"] = images
-        now = datetime.now(timezone.utc)
-        value["decision_analysis"] = build_opportunity_decision(value, now=now)
+        value["decision_analysis"] = decision
         value["decision_analysis"]["feedback_hypotheses"] = build_feedback_hypotheses(value, now=now)
     return value
 
@@ -230,7 +233,7 @@ class MarketOpportunityStore:
 
     def list_opportunities(self, *, status=None):
         with self.db.read() as tx:
-            result = [opportunity_from_document(row, include_decision=False) for row in tx.list(OPPORTUNITIES)]
+            result = [opportunity_from_document(row, include_decision=False, include_next_step=True) for row in tx.list(OPPORTUNITIES)]
         return sorted([item for item in result if status is None or item.get("status") == status],
                       key=lambda item: (item["updated_at"], item["opportunity_id"]), reverse=True)
 
@@ -391,7 +394,9 @@ class MarketOpportunityStore:
 
     @staticmethod
     def _catalog_selection_snapshot(result, scope, asins, *, catalog=None):
-        if scope["marketplace"] != "US" or scope["keyword"] != result["scope"]["keyword"]:
+        inputs = (catalog or {}).get("parameters", {})
+        identifier_only = inputs.get("identifier_only") is True and bool(inputs.get("asins"))
+        if scope["marketplace"] != "US" or (not identifier_only and scope["keyword"] != result["scope"]["keyword"]):
             raise OpportunityError("DISCOVERY_SCOPE_MISMATCH", "保存的关键词须与本次美国站研究一致")
         if not set(asins).issubset({item["asin"] for item in result["references"]}):
             raise OpportunityError("ASIN_NOT_IN_RESEARCH", "所选 ASIN 不在该批发现结果中")
@@ -421,7 +426,7 @@ class MarketOpportunityStore:
         if discovery_owner:
             from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
             queue = queue or opportunity_discovery_jobs
-            catalog, result = queue.keyword_catalog(discovery_owner, selection["discovery_job_id"], tx=tx)
+            catalog, result = queue.keyword_catalog(discovery_owner, selection["discovery_job_id"], tx=tx, allow_asins=True)
             if catalog["catalog"]["result_id"] != selection["result_id"]:
                 raise OpportunityError("DISCOVERY_SCOPE_MISMATCH", "所选目录与任务结果不一致")
         else:

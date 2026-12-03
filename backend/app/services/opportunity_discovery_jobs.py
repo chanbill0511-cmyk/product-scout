@@ -22,9 +22,11 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
 
     def submit_discovery(self, owner, keyword, asins, request_id, *, expand_from=None):
         keyword = _key(keyword)
-        if not keyword:
-            raise ResearchJobError("INVALID_KEYWORD", 422)
         asins = sorted({asin.upper() for asin in asins})
+        if not keyword and not asins:
+            raise ResearchJobError("INVALID_KEYWORD", 422)
+        identifier_only = not keyword and bool(asins)
+        keyword = keyword or asins[0].lower()
         parameters = {"asins": asins} if asins else {"keyword": keyword, "page_size": 20}
         scope = {"marketplace": "US", "keyword": keyword}
         if expand_from:
@@ -43,8 +45,11 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
             return self._submit(owner, request_id, "catalog_search", {**parameters, "page_token": token, "include_attributes": True},
                                 scope, signature, catalog=catalog)
         # Keep the catalog signature used by requests made before pool pricing.
-        inputs = parameters if asins else {**parameters, "include_attributes": True}
-        return self._submit(owner, request_id, "catalog_search", inputs, scope, digest([keyword, parameters]))
+        inputs = {**parameters, "include_attributes": True}
+        if identifier_only:
+            inputs["identifier_only"] = True
+        identity = [keyword, parameters, "identifier_only"] if identifier_only else [keyword, parameters]
+        return self._submit(owner, request_id, "catalog_search", inputs, scope, digest(identity))
 
     @staticmethod
     def next_page_token(result):
@@ -196,11 +201,15 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
         return self.pool_research_result(catalog_job, pricing_job_id, "pricing", tx=tx)
 
     def catalog_reference(self, owner, job_id, asin):
+        job, rows = self.catalog_references(owner, job_id, [asin])
+        return job, rows[asin]
+
+    def catalog_references(self, owner, job_id, asins):
         job, result = self.keyword_catalog(owner, job_id, allow_asins=True)
-        for row in result["references"]:
-            if row["asin"] == asin:
-                return job, row
-        raise ResearchJobError("ASIN_NOT_IN_RESEARCH", 422)
+        rows = {row["asin"]: row for row in result["references"]}
+        if not set(asins).issubset(rows):
+            raise ResearchJobError("ASIN_NOT_IN_RESEARCH", 422)
+        return job, {asin: rows[asin] for asin in asins}
 
     def pool_research_result(self, catalog_job, job_id, operation, *, tx=None):
         if tx is None:

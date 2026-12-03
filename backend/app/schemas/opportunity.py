@@ -46,8 +46,14 @@ class ReportSelection(OpportunityModel):
 
 
 class DiscoverCatalog(OpportunityModel):
-    keyword: str = Field(min_length=1, max_length=200)
+    keyword: str = Field(default="", max_length=200)
     asins: list[ASIN] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def has_lookup_input(self):
+        if not self.keyword and not self.asins:
+            raise ValueError("请输入关键词或 ASIN")
+        return self
 
 
 class CoverTarget(OpportunityModel):

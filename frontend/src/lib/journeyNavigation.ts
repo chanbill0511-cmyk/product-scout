@@ -43,12 +43,30 @@ export function opportunityLocationHref(opportunityId:string, location:Opportuni
   }
   return `/opportunities/${encodeURIComponent(opportunityId)}?${query}`;
 }
+const opportunitySteps: Record<string, [OpportunityWorkspace, string, string]> = {
+  SCENARIO_UNKNOWN: ["references", "opportunity-settings", "明确目标买家与使用场景"],
+  DEMAND_UNVERIFIED: ["demand", "opportunity-demand", "补充当前美国站需求资料"],
+  DEMAND_NOT_SUPPORTED: ["demand", "opportunity-demand", "核对需求记录的周期与范围"],
+  REFERENCES_MISSING: ["references", "opportunity-references", "选出直接竞品"],
+  COMPETITOR_PRICE_MISSING: ["references", "opportunity-research", "核对直接竞品报价"],
+  CONCEPT_MISSING: ["concepts", "opportunity-concepts", "定义要验证的产品方案"],
+  SOURCE_MISSING: ["sourcing", "opportunity-sourcing", "按当前方案寻找供货"],
+  QUOTE_UNCONFIRMED: ["sourcing", "opportunity-sourcing", "核对供应商报价与销售单位"],
+  REVIEW_CANDIDATE: ["candidate", "opportunity-candidate", "进入候选复核"],
+};
+
+export function opportunityStepLabel(step?: string) {
+  return opportunitySteps[step || ""]?.[2] || "查看下一步";
+}
+
 export function opportunityNextHref(opportunity:any, sourceQuery="", step?:string):string {
   const query=new URLSearchParams(sourceQuery);
   const sourceEntry=Boolean(query.get("offer_url") || (query.get("capture_task_id") && query.get("offer_id")));
-  const gap=step || opportunity.readiness?.gaps?.[0]?.code;
-  const workspace:OpportunityWorkspace=sourceEntry ? "sourcing" : ({DEMAND_UNVERIFIED:"demand",DEMAND_NOT_SUPPORTED:"demand",CONCEPT_MISSING:"concepts",SOURCE_MISSING:"sourcing",QUOTE_UNCONFIRMED:"sourcing",REFERENCES_MISSING:"references",SCENARIO_UNKNOWN:"references",COMPETITOR_PRICE_MISSING:"references"} as Record<string,OpportunityWorkspace>)[gap] || "candidate";
-  if(gap==="SCENARIO_UNKNOWN" && !sourceEntry)query.set("anchor","opportunity-settings");
+  const gap=step || opportunity.decision_next_step || opportunity.readiness?.gaps?.[0]?.code;
+  const [workspace, anchor] = sourceEntry ? ["sourcing", "opportunity-sourcing"] as const
+    : opportunitySteps[gap] || opportunitySteps.REVIEW_CANDIDATE;
+  query.set("anchor", anchor);
+  if (!sourceEntry && gap === "COMPETITOR_PRICE_MISSING") query.set("decision_research", "pricing");
   return opportunityLocationHref(opportunity.opportunity_id,{workspace,version:"",match:"",quote:"",primary:""},query.toString());
 }
 /** Return navigation is internal and cannot become an external or API URL. */
