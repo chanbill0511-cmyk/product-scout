@@ -51,6 +51,7 @@ DEFAULT_KEYS = {
         ],
     },
     "keepa": {"key": "", "label": "Keepa", "models": []},
+    "sellersprite": {"key": "", "label": "卖家精灵 Open API", "models": []},
     "jungle_scout": {"key": "", "label": "Jungle Scout", "models": []},
     "patentsview": {"key": "", "label": "USPTO PatentsView", "models": []},
     "google_patents": {"key": "", "label": "Google Patents BigQuery Project", "models": []},
@@ -284,6 +285,8 @@ async def get_settings():
             }
         else:
             key = data.get("key", "")
+            if provider == "keepa":
+                key = read_credentials(SETTINGS_FILE).get(provider, {}).get("key", settings.KEEPA_API_KEY) or ""
             # 特殊：Google Patents BigQuery 可从环境变量配置
             if provider == "google_patents":
                 configured = google_patents_is_configured()

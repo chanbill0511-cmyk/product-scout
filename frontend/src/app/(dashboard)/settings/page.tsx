@@ -230,7 +230,7 @@ export default function SettingsPage() {
   const providerGroups = {
     "AI 模型": ["deepseek"],
     "供应链数据": ["1688", "alibaba"],
-    "市场数据": ["amazon_sp", "keepa", "jungle_scout", "google_trends"],
+    "市场数据": ["amazon_sp", "keepa", "sellersprite", "jungle_scout", "google_trends"],
     "专利数据": ["patentsview", "google_patents", "euipo", "wipo"],
   };
 

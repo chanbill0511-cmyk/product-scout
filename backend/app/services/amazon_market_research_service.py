@@ -34,6 +34,21 @@ def valid_catalog_items(payload):
     )
 
 
+def catalog_quantities(item, summary=None):
+    if summary is None:
+        summary = next((entry for entry in item.get("summaries") or []
+                        if isinstance(entry, dict) and entry.get("marketplaceId") in (None, US)), {})
+    package_quantity = summary.get("packageQuantity")
+    attributes = item.get("attributes")
+    entries = attributes.get("number_of_items") if isinstance(attributes, dict) else None
+    counts = {entry["value"] for entry in entries if isinstance(entry, dict) and entry.get("marketplace_id") == US
+              and type(entry.get("value")) is int and entry["value"] > 0} if isinstance(entries, list) else set()
+    return {
+        "package_quantity": package_quantity if type(package_quantity) is int and package_quantity > 0 else None,
+        "item_count": next(iter(counts)) if len(counts) == 1 else None,
+    }
+
+
 def normalize_references(payload,evidence,scope):
     references=[]
     for position,item in enumerate(payload.get('items') or [],1):
@@ -54,7 +69,7 @@ def normalize_references(payload,evidence,scope):
             browse_nodes=deepcopy(item.get('classifications') or []),catalog_classification=deepcopy(summary.get('browseClassification')),sales_ranks=deepcopy(item.get('salesRanks') or []),
             dimensions=deepcopy(item.get('dimensions') or []),retrieval_position=position,
             source_evidence_id=evidence['source_evidence_id'],evidence_version=evidence['evidence_version'],observed_at=evidence['observed_at'],
-            marketplace='US',source_type='OBSERVED',is_demand_evidence=False))
+            marketplace='US',source_type='OBSERVED',is_demand_evidence=False, **catalog_quantities(item, summary)))
     return references
 
 

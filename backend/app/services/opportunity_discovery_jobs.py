@@ -4,7 +4,9 @@ from copy import deepcopy
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from app.services.amazon_market_research_service import catalog_observations, digest, normalize_references, now, valid_catalog_items
+from app.services.amazon_market_research_service import (
+    catalog_observations, catalog_quantities, digest, normalize_references, now, valid_catalog_items,
+)
 from app.services.amazon_research_jobs import AmazonResearchJobs, ResearchJobError, TERMINAL
 from app.services.integration_runtime_service import AMAZON_SP, integration_runtime
 from app.services.market_opportunity_service import CATALOG_DISCOVERIES, _key
@@ -193,6 +195,13 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
     def pricing_result(self, catalog_job, pricing_job_id, *, tx=None):
         return self.pool_research_result(catalog_job, pricing_job_id, "pricing", tx=tx)
 
+    def catalog_reference(self, owner, job_id, asin):
+        job, result = self.keyword_catalog(owner, job_id, allow_asins=True)
+        for row in result["references"]:
+            if row["asin"] == asin:
+                return job, row
+        raise ResearchJobError("ASIN_NOT_IN_RESEARCH", 422)
+
     def pool_research_result(self, catalog_job, job_id, operation, *, tx=None):
         if tx is None:
             with self.db.read() as read:
@@ -256,6 +265,14 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
         if value.get("catalog") and value.get("finished_at"):
             if datetime.now(timezone.utc) - datetime.fromisoformat(value["finished_at"]) > timedelta(hours=2):
                 value.update(catalog=None, status="failed", error_code="DISCOVERY_EXPIRED")
+            else:
+                products = value["catalog"]["products"]
+                if any("item_count" not in product for product in products):
+                    quantities = {item["asin"]: catalog_quantities(item)
+                                  for item, _ in catalog_observations(row.get("result") or {})}
+                    for product in products:
+                        if "item_count" not in product:
+                            product.update(quantities.get(product["asin"], {}))
         if value["status"] == "failed" and not value.get("error_code"):
             components = ((row.get("result") or {}).get("components") or {}).values()
             codes = [(component.get("last_attempt") or {}).get("error_code") for component in components]

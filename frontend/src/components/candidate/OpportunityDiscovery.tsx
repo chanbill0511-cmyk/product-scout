@@ -9,6 +9,7 @@ import CatalogPreview from "@/components/candidate/CatalogPreview";
 import { CatalogOfficialReview } from "@/components/candidate/OfficialReviewPanel";
 
 import { Catalog, jobPath, opportunityError, ResultRow, useDiscoveryJob } from "@/lib/useDiscoveryJob";
+import { useCatalogPreviewMetrics } from "@/lib/catalogPreviewMetrics";
 export { opportunityError } from "@/lib/useDiscoveryJob";
 
 type Metric = { metric_id: string; metric: string; value: number; unit: string; period?: string; source_type: string };
@@ -134,8 +135,12 @@ export default function OpportunityDiscovery({ initialKeyword = "" }: { initialK
     (!onlyPhotos || !!row.main_image_url) && (!onlyDimensions || !!row.dimensions?.length)
     && (!brand.trim() || (row.brand || "").toLowerCase().includes(brand.trim().toLowerCase())));
   const activeRow = rows.find(row => row.asin === activeAsin);
+  const previewPath = activeRow && completed?.job_id && completed.catalog === catalog
+    ? `${jobPath}/${completed.job_id}/asins/${activeRow.asin}` : "";
+  const metrics = useCatalogPreviewMetrics(previewPath);
   const preview = activeRow && <CatalogPreview row={activeRow} observedAt={catalog?.observed_at || ""}
     selected={selection.includes(activeRow.asin)} onSelect={() => toggle(activeRow.asin)}
+    metrics={previewPath ? metrics : undefined}
     onReviews={completed?.job_id ? () => setReviewAsin(activeRow.asin) : undefined} />;
   const renderProduct = (row: ResultRow, grid = false) => <>
     <ProductImage source="amazon" url={row.main_image_url} title={row.title || row.asin} className={grid ? "mx-auto aspect-square h-40 w-full" : "h-14 w-14"} detail={grid} />
@@ -211,7 +216,7 @@ export default function OpportunityDiscovery({ initialKeyword = "" }: { initialK
             {activeAsin === row.asin && <div className="mt-3 lg:hidden">{preview}</div>}
           </li>)}
         </ul>
-        {preview && <aside className="sticky top-20 hidden min-w-0 lg:block">{preview}</aside>}
+        {preview && <aside className="sticky top-20 hidden max-h-[calc(100dvh-6rem)] min-w-0 overflow-y-auto lg:block">{preview}</aside>}
       </div>}
     </>}
     {reviewAsin && completed?.job_id && <dialog ref={reviewDialog} aria-label="商品评论研究"

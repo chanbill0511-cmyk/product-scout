@@ -11,7 +11,8 @@ from app.schemas.opportunity import (
     SourcingMatchCreate, SourcingMatchUpdate, OpportunityQuoteCreate, OpportunityDemandCreate,
 )
 from app.services.market_opportunity_service import market_opportunity_store, OpportunityError
-from app.services.opportunity_discovery import opportunity_discovery
+from app.services.opportunity_discovery import opportunity_discovery, preview_price
+from app.services.catalog_market_metrics import catalog_market_metrics
 from app.services.market_import_service import market_import_store
 from app.services.integration_runtime_service import RuntimeDenied
 from app.services.opportunity_profit_screen import ProfitScreenWrite
@@ -76,6 +77,19 @@ async def submit_catalog_job(payload: DiscoveryJobCreate, owner: User = Depends(
 @router.get("/discover/jobs/{job_id}")
 async def get_catalog_job(job_id: str, owner: User = Depends(require_owner)):
     return APIResponse(data=opportunity_discovery_jobs.get(str(owner.id), job_id), source="real")
+
+
+@router.post("/discover/jobs/{job_id}/asins/{asin}/price")
+async def get_catalog_preview_price(job_id: DiscoveryId, asin: ASIN, owner: User = Depends(require_owner)):
+    return APIResponse(data=await preview_price(opportunity_discovery_jobs, str(owner.id), job_id, asin.upper()), source="real")
+
+
+@router.post("/discover/jobs/{job_id}/asins/{asin}/market-metrics")
+async def get_catalog_market_metrics(job_id: DiscoveryId, asin: ASIN, owner: User = Depends(require_owner)):
+    _, row = opportunity_discovery_jobs.catalog_reference(str(owner.id), job_id, asin.upper())
+    data = await catalog_market_metrics.lookup(row)
+    opportunity_discovery_jobs.catalog_reference(str(owner.id), job_id, asin.upper())
+    return APIResponse(data=data, source="real")
 
 
 @router.get("/discover/jobs/{job_id}/pool")

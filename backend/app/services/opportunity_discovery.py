@@ -9,6 +9,7 @@ from app.services.market_opportunity_service import (
     CATALOG_DISCOVERIES, OPPORTUNITIES, OpportunityError, _key, market_opportunity_store,
     opportunity_from_document, scoped_catalog,
 )
+from app.services.opportunity_decision import US_MARKETPLACE_ID, _price_observations
 from app.services.product_presentation import image_url
 
 
@@ -112,3 +113,35 @@ class OpportunityDiscovery:
 
 
 opportunity_discovery = OpportunityDiscovery()
+
+
+async def preview_price(queue, owner, job_id, asin):
+    job, row = queue.catalog_reference(owner, job_id, asin)
+    if row.get("variation_role") == "parent":
+        return {"state": "parent"}
+    try:
+        with operation_budget_scope(AMAZON_SP, 4):
+            result = await asyncio.wait_for(
+                queue.service.research("pricing", {"asins": [asin]}, job["scope"]), timeout=12,
+            )
+    except asyncio.TimeoutError:
+        return {"state": "unavailable", "error_code": "PRICING_TIMEOUT"}
+    except SPAPIError as exc:
+        raise OpportunityError("CREDENTIAL_SCOPE_CHANGED", "查询期间 Amazon 配置发生变化，请重试", 409) from exc
+    queue.catalog_reference(owner, job_id, asin)
+    price = _price_observations([result], job["scope"], {asin}, datetime.now(timezone.utc))[asin]
+    if price["state"] in {"unqueried", "unavailable"}:
+        component = result["components"]["competitive_summary"]
+        error = (component.get("last_attempt") or {}).get("error_code")
+        responses = ((component.get("last_response") or {}).get("payload") or {}).get("responses") or []
+        for response in responses:
+            if not isinstance(response, dict):
+                continue
+            request = response.get("request") or {}
+            status = (response.get("status") or {}).get("statusCode")
+            if (isinstance(request, dict) and request.get("asin") == asin
+                    and request.get("marketplaceId") == US_MARKETPLACE_ID and type(status) is int and 400 <= status < 600):
+                error = f"HTTP_{status}"
+                break
+        return {"state": "unavailable", "error_code": error}
+    return price
