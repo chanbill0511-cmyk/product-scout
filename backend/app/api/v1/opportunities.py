@@ -3,7 +3,7 @@ from typing import Annotated, Literal, Optional
 import re
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from fastapi.routing import APIRoute
-from pydantic import Field
+from pydantic import Field, model_validator
 from app.core.selection_db import RevisionConflict, SelectionDatabaseError
 from app.schemas.common import APIResponse
 from app.schemas.opportunity import (
@@ -13,8 +13,9 @@ from app.schemas.opportunity import (
 from app.services.market_opportunity_service import market_opportunity_store, OpportunityError
 from app.services.opportunity_discovery import opportunity_discovery, preview_price, preview_prices
 from app.services.catalog_market_metrics import catalog_market_metrics
+from app.services.amazon_catalog_tracking import amazon_catalog_tracking, authorization
 from app.services.market_import_service import market_import_store
-from app.services.integration_runtime_service import RuntimeDenied
+from app.services.integration_runtime_service import AMAZON_SP, RuntimeDenied
 from app.services.opportunity_profit_screen import ProfitScreenWrite
 from app.services.opportunity_demand_series import DemandSeriesWrite
 from app.services.amazon_research_jobs import ResearchJobError
@@ -81,7 +82,8 @@ async def get_catalog_job(job_id: str, owner: User = Depends(require_owner)):
 
 @router.post("/discover/jobs/{job_id}/asins/{asin}/price")
 async def get_catalog_preview_price(job_id: DiscoveryId, asin: ASIN, owner: User = Depends(require_owner)):
-    return APIResponse(data=await preview_price(opportunity_discovery_jobs, str(owner.id), job_id, asin.upper()), source="real")
+    return APIResponse(data=await preview_price(opportunity_discovery_jobs, str(owner.id), job_id, asin.upper(),
+                                                tracker=amazon_catalog_tracking), source="real")
 
 
 class PreviewPricesCreate(OpportunityModel):
@@ -93,7 +95,8 @@ async def get_catalog_preview_prices(job_id: DiscoveryId, payload: PreviewPrices
     asins = list(dict.fromkeys(asin.upper() for asin in payload.asins))
     if len(asins) < 2:
         raise ResearchJobError("POOL_RESEARCH_SAMPLE_LIMIT", 422)
-    return APIResponse(data=await preview_prices(opportunity_discovery_jobs, str(owner.id), job_id, asins), source="real")
+    return APIResponse(data=await preview_prices(opportunity_discovery_jobs, str(owner.id), job_id, asins,
+                                                 tracker=amazon_catalog_tracking), source="real")
 
 
 @router.post("/discover/jobs/{job_id}/asins/{asin}/market-metrics")
@@ -102,6 +105,53 @@ async def get_catalog_market_metrics(job_id: DiscoveryId, asin: ASIN, owner: Use
     data = await catalog_market_metrics.lookup(row)
     opportunity_discovery_jobs.catalog_reference(str(owner.id), job_id, asin.upper())
     return APIResponse(data=data, source="real")
+
+
+class CatalogPageReview(OpportunityModel):
+    rating: Optional[float] = Field(default=None, ge=1, le=5, strict=True)
+    rating_count: Optional[int] = Field(default=None, ge=0, le=1_000_000_000, strict=True)
+    review_count: Optional[int] = Field(default=None, ge=0, le=1_000_000_000, strict=True)
+    scope: Literal["page", "variation", "child"] = "page"
+
+    @model_validator(mode="after")
+    def require_observation(self):
+        if all(value is None for value in (self.rating, self.rating_count, self.review_count)):
+            raise ValueError("至少填写一项 Amazon 页面数据")
+        return self
+
+
+class CatalogTrackingWrite(OpportunityModel):
+    enabled: bool = Field(strict=True)
+
+
+@router.get("/discover/jobs/{job_id}/asins/{asin}/observations")
+async def get_catalog_observations(job_id: DiscoveryId, asin: ASIN, owner: User = Depends(require_owner)):
+    _, row = opportunity_discovery_jobs.catalog_reference(str(owner.id), job_id, asin.upper())
+    return APIResponse(data=amazon_catalog_tracking.get(str(owner.id), row["asin"]), source="real")
+
+
+@router.put("/discover/jobs/{job_id}/asins/{asin}/observations/review")
+async def save_catalog_review(job_id: DiscoveryId, asin: ASIN, payload: CatalogPageReview,
+                              owner: User = Depends(require_owner)):
+    _, row = opportunity_discovery_jobs.catalog_reference(str(owner.id), job_id, asin.upper())
+    if payload.scope == "child" and row.get("variation_role") != "child":
+        raise OpportunityError("CATALOG_CHILD_REQUIRED", "请选择目录已确认的子 ASIN", 422)
+    return APIResponse(data=amazon_catalog_tracking.record_review(str(owner.id), row, _body(payload)), source="manual")
+
+
+@router.put("/discover/jobs/{job_id}/asins/{asin}/observations/tracking")
+async def change_catalog_tracking(job_id: DiscoveryId, asin: ASIN, payload: CatalogTrackingWrite,
+                                  owner: User = Depends(require_owner)):
+    _, row = opportunity_discovery_jobs.catalog_reference(str(owner.id), job_id, asin.upper())
+    service = opportunity_discovery_jobs.service
+    if payload.enabled:
+        if row.get("variation_role") == "parent":
+            raise OpportunityError("CATALOG_PARENT_TRACKING", "请选择具体子 ASIN 开始跟踪", 422)
+        if not service.client.is_configured:
+            raise OpportunityError("SP_API_UNCONFIGURED", "请先配置 Amazon SP-API", 503)
+        amazon_catalog_tracking.runtime.check_enabled(AMAZON_SP)
+    value = amazon_catalog_tracking.set_tracking(str(owner.id), row, payload.enabled, authorization(service))
+    return APIResponse(data=value, source="real")
 
 
 @router.get("/discover/jobs/{job_id}/pool")

@@ -23,10 +23,12 @@ PROVIDERS = (AMAZON_SP, SCRAPER_1688, CANDIDATE_SUMMARY_AI)
 BUDGETED_PROVIDERS = {AMAZON_SP, CANDIDATE_SUMMARY_AI}
 POLICIES = "integration_policies"
 ATTEMPTS = "integration_attempts"
+CATALOG_TRACKS = "amazon_catalog_tracks"
 LEASE_SECONDS = 90
 REQUEST_TIMEOUT_SECONDS = 40
 _TRIGGER = ContextVar("integration_trigger", default=("manual", None))
 _OPERATION_BUDGET = ContextVar("integration_operation_budget", default=None)
+_CATALOG_TRACK = ContextVar("amazon_catalog_track", default=None)
 
 
 def external_calls_disabled() -> bool:
@@ -69,6 +71,17 @@ def scheduled_runtime_scope(project_id: str):
         yield
     finally:
         _TRIGGER.reset(token)
+
+
+@contextmanager
+def catalog_tracking_runtime_scope(track_id: str, run_id: str):
+    trigger = _TRIGGER.set(("catalog_tracking", None))
+    track = _CATALOG_TRACK.set((track_id, run_id))
+    try:
+        yield
+    finally:
+        _CATALOG_TRACK.reset(track)
+        _TRIGGER.reset(trigger)
 
 
 @contextmanager
@@ -243,7 +256,7 @@ class IntegrationRuntime:
             return {**item.payload, "created_at": item.created_at} if item else None
 
     @staticmethod
-    def _allow(policy: dict, *, provider: str) -> None:
+    def _allow(policy: dict, *, provider: str, tx: DocumentTransaction) -> None:
         if external_calls_disabled():
             raise RuntimeDenied("INTEGRATION_SESSION_DISABLED", "恢复会话已禁止外部调用，原许可和额度保持不变", 423)
         if not policy["enabled"]:
@@ -253,16 +266,22 @@ class IntegrationRuntime:
             provider != AMAZON_SP or not policy["scheduled_enabled"] or project_id not in policy["scheduled_project_ids"]
         ):
             raise RuntimeDenied("INTEGRATION_SCHEDULE_SCOPE", "候选不在已启用的定时刷新范围", 423)
+        if trigger == "catalog_tracking":
+            track_id, run_id = _CATALOG_TRACK.get() or ("", "")
+            track = _row(tx, CATALOG_TRACKS, track_id)
+            if provider != AMAZON_SP or not track.get("enabled") or not run_id or track.get("run_id") != run_id:
+                raise RuntimeDenied("CATALOG_TRACKING_PAUSED", "此 ASIN 的定时跟踪已暂停", 423)
 
     def check_enabled(self, provider: str) -> None:
-        self._allow(self.policy(provider), provider=provider)
+        with self.db.read() as tx:
+            self._allow(_policy(tx, provider), provider=provider, tx=tx)
 
     def _begin(self, provider: str, operation: str, marketplace: Optional[str]) -> Attempt:
         with self.db.write() as tx:
             now = self.clock().astimezone(timezone.utc)
             timestamp = now.isoformat()
             policy = _policy(tx, provider)
-            self._allow(policy, provider=provider)
+            self._allow(policy, provider=provider, tx=tx)
             day = now.date().isoformat()
             if provider in BUDGETED_PROVIDERS:
                 counter = _counter_id(provider, day)

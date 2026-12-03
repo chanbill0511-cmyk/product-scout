@@ -1,13 +1,14 @@
-"""Opt-in, project-scoped Amazon feedback refresh."""
+"""Opt-in Amazon feedback and catalog refresh."""
 import asyncio
 import logging
 from contextlib import suppress
 from datetime import datetime, timedelta, timezone
 
-from app.services.integration_runtime_service import AMAZON_SP, integration_runtime, scheduled_runtime_scope
+from app.services.integration_runtime_service import AMAZON_SP, RuntimeDenied, integration_runtime, scheduled_runtime_scope
 
 logger = logging.getLogger("productscout.scheduler")
 _amazon_feedback_task = None
+_amazon_catalog_task = None
 
 
 def _feedback_is_due(snapshot: dict, now: datetime) -> bool:
@@ -90,8 +91,31 @@ def start_amazon_feedback_monitor(interval_hours: int = 6):
     return False
 
 
+async def run_amazon_catalog_monitor():
+    from app.services.amazon_catalog_tracking import amazon_catalog_tracking
+    from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
+
+    await asyncio.sleep(10)
+    while True:
+        try:
+            await amazon_catalog_tracking.refresh_due(opportunity_discovery_jobs.service)
+        except RuntimeDenied:
+            pass
+        except Exception:
+            logger.exception("Amazon catalog schedule failed")
+        await asyncio.sleep(60)
+
+
+def start_amazon_catalog_monitor():
+    global _amazon_catalog_task
+    if _amazon_catalog_task is None or _amazon_catalog_task.done():
+        _amazon_catalog_task = asyncio.create_task(run_amazon_catalog_monitor())
+
+
 async def stop_monitor():
-    if _amazon_feedback_task is not None and not _amazon_feedback_task.done():
-        _amazon_feedback_task.cancel()
+    tasks = [task for task in (_amazon_feedback_task, _amazon_catalog_task) if task and not task.done()]
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
         with suppress(asyncio.CancelledError):
-            await _amazon_feedback_task
+            await task

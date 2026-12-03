@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import ProductImage from "@/components/product/ProductImage";
+import CatalogObservationPanel from "@/components/candidate/CatalogObservationPanel";
 import { bilingualCatalogValue } from "@/lib/catalogLabels";
 import type { useCatalogPreviewMetrics } from "@/lib/catalogPreviewMetrics";
 import type { ResultRow } from "@/lib/useDiscoveryJob";
@@ -66,70 +67,6 @@ function Quote({ metrics, quantity }: { metrics?: Metrics; quantity?: number | n
   </Field>;
 }
 
-function MarketDetails({ metrics }: { metrics: Metrics }) {
-  const { market, loadMarket } = metrics;
-  const data = market?.data;
-  const keepa = data?.keepa;
-  const sprite = data?.sellersprite;
-  const loading = !!market && !market.data && !market.error;
-  const configurable = data?.keepa_status === "unconfigured" || data?.sellersprite_status === "unconfigured";
-  const unavailable = data?.keepa_status === "unavailable" || data?.sellersprite_status === "unavailable";
-  const empty = (provider?: string) => loading ? "查询中…" : !market ? "待查询" : market.error || provider === "unavailable"
-    ? "查询失败，可重试" : provider === "unconfigured" ? "未配置数据源" : "已查询，暂无记录";
-  const dateStatus = data?.keepa_status === "unconfigured" ? data.sellersprite_status
-    : data?.keepa_status === "unavailable" && data.sellersprite_status === "available" ? "available" : data?.keepa_status;
-  const date = keepa?.listed_on || sprite?.listed_on || keepa?.tracked_on;
-  const dateLabel = keepa?.listed_on ? "首次上架日期" : sprite?.listed_on ? "上架日期参考"
-    : keepa?.tracked_on ? "最早跟踪记录" : "首次上架日期";
-
-  return <div className="mt-3 text-xs">
-    <dl className="divide-y divide-slate-100">
-      <Field label={dateLabel}>{date ? <><time dateTime={date}>{date}</time>
-        <span className="text-slate-500"> · {keepa?.listed_on || !sprite?.listed_on ? "Keepa" : "卖家精灵"}</span></> : empty(dateStatus)}</Field>
-      <Field label="星级／评分数">{sprite && (sprite.rating != null || sprite.rating_count != null)
-        ? <>{[sprite.rating != null && `${sprite.rating.toFixed(1)} 星`,
-          sprite.rating_count != null && `${integer.format(sprite.rating_count)} 个评分`].filter(Boolean).join(" · ")}
-          <span className="text-slate-500"> · 商品页汇总 · 卖家精灵</span></> : empty(data?.sellersprite_status)}</Field>
-      <Field label="预估月销售额">{sprite?.revenue_usd != null ? <>
-        <span className="font-semibold tabular-nums">{dollars.format(sprite.revenue_usd)}</span>
-        <span className="text-slate-500"> · {sprite.revenue_month} · {sprite.revenue_scope === "parent" ? "父体" : "所选 ASIN"} · 卖家精灵估算</span>
-      </> : data?.sellersprite_status === "partial" ? "销量趋势暂不可用"
-        : sprite?.revenue_month ? `${sprite.revenue_month} 暂无估算` : empty(data?.sellersprite_status)}</Field>
-    </dl>
-    {keepa?.weeks.length ? <details className="mt-2 rounded-md border border-slate-200 px-2.5 py-2">
-      <summary className="cursor-pointer font-medium text-primary-700">近 90 天价格与 BSR</summary>
-      <p className="my-2 text-slate-600">Keepa · 每周最后一条记录{keepa.rank_category && ` · BSR 类目 ${keepa.rank_category}`}</p>
-      <table className="w-full text-left tabular-nums">
-        <thead><tr><th scope="col">周起始</th><th scope="col">新品最低价</th><th scope="col">BSR</th></tr></thead>
-        <tbody className="divide-y divide-slate-100">
-          {keepa.weeks.map(point => <tr key={point.week}>
-            <th className="py-1.5 font-normal" scope="row">{point.week}</th>
-            <td>{point.price_usd == null ? "—" : dollars.format(point.price_usd)}</td>
-            <td>{point.rank == null ? "—" : `#${integer.format(point.rank)}`}</td>
-          </tr>)}
-        </tbody>
-      </table>
-    </details> : keepa && <p className="my-2 text-slate-500">Keepa 暂无近 90 天价格与 BSR 记录</p>}
-    <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1">
-      <button type="button" onClick={loadMarket} disabled={loading}
-        className="text-primary-700 underline disabled:text-slate-500">
-        {loading ? "正在查询补充数据…" : market ? "重新查询补充数据" : "查询上架、销售与趋势"}
-      </button>
-      {configurable && <a href="/settings" className="text-primary-700 underline">
-        配置 {[data.keepa_status === "unconfigured" && "Keepa",
-          data.sellersprite_status === "unconfigured" && "卖家精灵"].filter(Boolean).join("／")}
-      </a>}
-    </div>
-    {(market?.error || unavailable || data?.sellersprite_status === "partial") && <p role="status" className="mt-1 text-slate-600">
-      {market?.error || [
-        data?.keepa_status === "unavailable" && "Keepa 暂不可用",
-        data?.sellersprite_status === "unavailable" && "卖家精灵暂不可用",
-        data?.sellersprite_status === "partial" && "卖家精灵已返回商品资料，销量趋势暂不可用",
-      ].filter(Boolean).join(" · ")}
-    </p>}
-  </div>;
-}
-
 export default function CatalogPreview({ row, observedAt, selected, onSelect, onReviews, metrics }: {
   row: ResultRow; observedAt: string; selected: boolean; onSelect: () => void; onReviews?: () => void;
   metrics?: Metrics;
@@ -171,7 +108,13 @@ export default function CatalogPreview({ row, observedAt, selected, onSelect, on
         {catalogQuantity(row) || "目录未提供"}{row.package_quantity && !row.item_count ? " · 内含件数未提供" : ""}
       </Field>
     </dl>
-    {metrics && <MarketDetails metrics={metrics} />}
+    <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 border-b border-slate-100 py-2 text-xs">
+      <a className="font-medium text-primary-700 underline" href={`https://www.amazon.com/dp/${row.asin}`} target="_blank" rel="noreferrer">
+        查看 Amazon 价格历史 ↗
+      </a>
+      <span className="text-slate-600">支持的商品可在价格旁选择 Price History</span>
+    </div>
+    {metrics && <CatalogObservationPanel key={row.asin} row={row} metrics={metrics} />}
     <dl className="mt-3 divide-y divide-slate-100 border-y border-slate-100 text-xs">
       {[["品牌", row.brand && bilingualCatalogValue(row.brand, true)], ["类目", classification && bilingualCatalogValue(classification)],
         ["商品类型", row.product_type && bilingualCatalogValue(row.product_type)], ["商品规格", format("item")], ["包装规格", format("package")],

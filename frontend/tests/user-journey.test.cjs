@@ -52,6 +52,7 @@ const Summary = loadSource('components/candidate/OpportunityResearch.tsx').Resea
 const { groupOfficialTopics, resolveOfficialTopicObservedAt } = loadSource('lib/officialTopicGroups.ts');
 const ResearchRefs = loadSource('components/candidate/OpportunityResearchRefs.tsx').default;
 const { buildOfficialResearchDigest, researchEvidenceAsinExcerpt } = loadSource('lib/officialResearchDigest.ts');
+const CatalogPreview = loadSource('components/candidate/CatalogPreview.tsx').default;
 
 const US = 'ATVPDKIKX0DER';
 const digestAsins = ['B012345678', 'B012345679', 'B012345670', 'B012345671'];
@@ -59,6 +60,31 @@ const amount = (value, currencyCode = 'USD') => ({ amount: value, currencyCode }
 const observedAt = '2026-12-03T06:40:00+00:00';
 const digestStudy = (operation, components, fields = {}) => ({ operation, scope: { marketplace: 'US' }, observed_at: observedAt, components, ...fields });
 const success = (payload, extra = {}) => ({ status: 'available', last_success: { payload, observed_at: observedAt, ...extra } });
+
+test('the catalog shows the exact Amazon link, distinct review counts, and observed-only category trends', () => {
+  const [asin] = digestAsins;
+  const url = `https://www.amazon.com/dp/${asin}`;
+  const metrics = { observations: { data: {
+    review: { rating: 4.7, rating_count: null, review_count: 0, scope: 'variation', observed_at: observedAt, source_url: url },
+    tracking: { enabled: true, status: 'partial', last_checked_at: observedAt },
+    window_start: '2026-09-05', window_end: '2026-12-03',
+    days: [{ day: '2026-11-30', quote: null, ranks: [
+      { category_id: 'category:2', category: 'Storage', rank: 128 },
+      { category_id: 'department:home', category: 'Storage', rank: 4000 },
+    ] }, { day: '2026-12-03', quote: { price_min_usd: 19.99, price_max_usd: 24.99 }, ranks: [] }],
+  } } };
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(CatalogPreview, {
+    row: { asin, title: 'Desk drawer organizer', variation_role: 'child' }, metrics, observedAt,
+  }));
+  assert.ok(html.includes('查看 Amazon 价格历史') && html.includes(`href="${url}"`));
+  assert.match(html, /评分数<\/dt><dd[^>]+>未记录/);
+  assert.match(html, /文字评论数<\/dt><dd[^>]+>0/);
+  assert.match(html, /变体共享/);
+  assert.match(html, /近 90 天本机报价与 BSR · 2 个观测日/);
+  assert.ok(html.includes('value="category:2"') && html.includes('value="department:home"'));
+  assert.ok(html.includes('$19.99') && html.includes('#128'));
+  assert.doesNotMatch(html, /#4,000|2026-12-01|Keepa|卖家精灵/);
+});
 
 test('the pricing digest separates verified comparable offers, shipping, reference prices, and missed ASINs', () => {
   const [first, second, third, fourth] = digestAsins;

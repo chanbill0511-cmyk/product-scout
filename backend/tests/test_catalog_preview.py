@@ -9,6 +9,7 @@ from fastapi import FastAPI
 from app.api.v1 import opportunities
 from app.services import catalog_market_metrics as market
 from app.services.amazon_market_research_service import normalize_references
+from app.services.amazon_catalog_tracking import AmazonCatalogTracking
 from app.services.amazon_research_jobs import ResearchJobError
 from app.services.market_opportunity_service import OpportunityError
 from test_amazon_market_research import research
@@ -16,7 +17,7 @@ from test_opportunity_pool import ASINS, MARKET, pool, run_lookup
 
 
 async def test_preview_routes_use_only_the_selected_catalog_asin(pool, monkeypatch):
-    queue, _, calls, _ = pool
+    queue, store, calls, _ = pool
     completed = await run_lookup(queue)
     old_record = queue._owned_result("owner", completed["job_id"])
     old_record["catalog"]["products"][0].pop("item_count")
@@ -34,6 +35,7 @@ async def test_preview_routes_use_only_the_selected_catalog_asin(pool, monkeypat
     app.include_router(opportunities.router, prefix="/api/v1/opportunities")
     app.dependency_overrides[opportunities.require_owner] = lambda: owner
     monkeypatch.setattr(opportunities, "opportunity_discovery_jobs", queue)
+    monkeypatch.setattr(opportunities, "amazon_catalog_tracking", AmazonCatalogTracking(store.db.path))
     monkeypatch.setattr(opportunities.catalog_market_metrics, "lookup", fake_metrics)
     root = f'/api/v1/opportunities/discover/jobs/{completed["job_id"]}/asins'
     batch_url = root.removesuffix("/asins") + "/preview-prices"

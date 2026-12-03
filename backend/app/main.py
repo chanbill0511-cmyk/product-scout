@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from app.config import settings
 from app.core.exceptions import ProductScoutException
 from app.core.database import init_db
-from app.core.scheduler import start_amazon_feedback_monitor, stop_monitor
+from app.core.scheduler import start_amazon_catalog_monitor, start_amazon_feedback_monitor, stop_monitor
 from app.services.cloud_review_reports import cloud_review_reports
 from app.services.amazon_refresh_jobs import amazon_refresh_jobs
 from app.services.amazon_research_jobs import amazon_research_jobs
@@ -33,6 +33,7 @@ async def lifespan(app: FastAPI):
     # 本地调度循环仅处理已明确启用且在范围内的项目。
     if not external_calls_disabled():
         start_amazon_feedback_monitor(interval_hours=6)
+        start_amazon_catalog_monitor()
     try:
         yield
     finally:

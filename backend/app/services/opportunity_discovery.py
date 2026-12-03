@@ -3,6 +3,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 
 from app.integrations.sp_api import SPAPIError
+from app.services.amazon_market_research_service import digest
 from app.services.amazon_research_jobs import amazon_research_jobs
 from app.services.integration_runtime_service import AMAZON_SP, operation_budget_scope
 from app.services.market_opportunity_service import (
@@ -117,11 +118,11 @@ class OpportunityDiscovery:
 opportunity_discovery = OpportunityDiscovery()
 
 
-async def preview_price(queue, owner, job_id, asin):
-    return (await preview_prices(queue, owner, job_id, [asin]))[asin]
+async def preview_price(queue, owner, job_id, asin, *, tracker=None):
+    return (await preview_prices(queue, owner, job_id, [asin], tracker=tracker))[asin]
 
 
-async def preview_prices(queue, owner, job_id, asins):
+async def preview_prices(queue, owner, job_id, asins, *, tracker=None):
     job, rows = queue.catalog_references(owner, job_id, asins)
     requested = sorted(asin for asin, row in rows.items() if row.get("variation_role") != "parent")
     prices = {asin: {"state": "parent"} for asin in rows if asin not in requested}
@@ -153,4 +154,7 @@ async def preview_prices(queue, owner, job_id, asins):
     for asin in requested:
         if prices[asin]["state"] in {"unqueried", "unavailable"}:
             prices[asin] = {"state": "unavailable", "error_code": errors.get(asin, default_error)}
+        if tracker is not None and prices[asin].get("source_evidence_id"):
+            auth = digest([job["credential_generation"], job["account_scope"]])
+            tracker.observe_preview(owner, rows[asin], prices[asin], auth)
     return prices
