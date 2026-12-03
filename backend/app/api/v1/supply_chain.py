@@ -214,7 +214,8 @@ async def _ensure_scraper_service(scraper_1688) -> dict:
             return {"ready": False, "started": False, "message": f"本机端口 {port} 已占用，未识别为 1688 数据服务"}
 
         venv_python = SCRAPER_DIR / "venv" / "bin" / "python"
-        scraper_log = SCRAPER_DIR.parent / "product-scout" / "scraper.log"
+        checkout = SCRAPER_DIR.resolve().parent / "product-scout"
+        scraper_log = (checkout if checkout.is_dir() else Path(__file__).resolve().parents[4]) / "scraper.log"
         env = {**os.environ, "S1688_PORT": str(port), "S1688_HEADLESS": "true",
                "S1688_REDIS_URL": "redis://localhost:6379/2", "S1688_CDP_URL": CDP_URL}
         try:

@@ -147,7 +147,7 @@ def scoped_catalog(record, scope, *, only_asin=None):
 
 def opportunity_storage_payload(opportunity):
     return {key: deepcopy(value) for key, value in opportunity.items()
-            if key not in {"revision", "created_at", "updated_at", "summary", "readiness", "research_scope", "decision_analysis", "decision_next_step", "presentation", "unavailable_candidate_ids", "profit_screen_summary", "profit_screen_views"}}
+            if key not in {"revision", "created_at", "updated_at", "summary", "readiness", "research_scope", "decision_analysis", "decision_next_step", "presentation", "unavailable_candidate_ids", "profit_screen_summary", "profit_screen_views", "profit_threshold_views", "profit_threshold_summary"}}
 
 
 def opportunity_from_document(document, *, include_decision=True, include_next_step=False):
@@ -188,8 +188,14 @@ def opportunity_from_document(document, *, include_decision=True, include_next_s
         "known_family_count": len(families), "unresolved_relationship_count": unknown,
         "concept_count": len(versions), "match_count": len(matches), "confirmed_quote_count": len(confirmed_quotes),
         "demand_record_count": len(evidence), "conversion_count": len(value.get("conversions", []))}
-    from app.services.opportunity_profit_screen import active_profit_screen, profit_screen_summary
+    from app.services.opportunity_profit_screen import active_profit_screen, profit_screen_summary, profit_threshold_views
     value["profit_screen_summary"] = profit_screen_summary(active_profit_screen(value, latest=True))
+    estimates = profit_threshold_views(value)
+    latest_threshold = max(estimates.values(), key=lambda estimate: (not estimate["stale"], estimate["at"]), default=None)
+    value["profit_threshold_summary"] = ({key: latest_threshold[key] for key in ("limit", "stale")}
+                                         if latest_threshold else None)
+    if include_decision:
+        value["profit_threshold_views"] = estimates
     gaps = []
     if not value.get("user_scenario"): gaps.append({"code": "SCENARIO_UNKNOWN", "label": "明确使用场景"})
     if not selected: gaps.append({"code": "REFERENCES_MISSING", "label": "选择参考商品"})
@@ -264,10 +270,20 @@ class MarketOpportunityStore:
             return version_id or "draft", True
         return self._change(opportunity_id, expected_revision, "profit_screen", payload, change, request_id=request_id)
 
+    def save_profit_threshold(self, opportunity_id, payload, *, expected_revision, request_id):
+        from app.services.opportunity_profit_screen import preview_cost_threshold
+        def change(value, data, _tx):
+            key = data.get("concept_version_id") or "draft"
+            value.setdefault("profit_thresholds", {})[key] = preview_cost_threshold(value, data)
+            return key, True
+        return self._change(opportunity_id, expected_revision, "profit_threshold", payload, change, request_id=request_id)
+
     def create(self, payload, *, request_id, catalog_owner=None, queue=None):
         from app.schemas.opportunity import OpportunityCreate
         payload = OpportunityCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
         payload = deepcopy(payload); payload.pop("request_id", None)
+        if payload.get("page_observation") is None:
+            payload.pop("page_observation", None)
         if payload.get("selection") is None:
             payload.pop("selection", None)
         selection = payload.get("selection") or {}
@@ -301,12 +317,12 @@ class MarketOpportunityStore:
                 if not row: raise OpportunityError("OPPORTUNITY_TRASHED", "原机会在回收站，请先恢复", 409)
                 return {"opportunity": opportunity_from_document(row), "reused": True}
             identity, now = str(uuid.uuid4()), _now()
-            data = {**{key: value for key, value in payload.items() if key != "selection"}, "schema": SCHEMA, "opportunity_id": identity, "marketplace": "US", "scope_version": 1,
+            data = {**{key: value for key, value in payload.items() if key not in {"selection", "page_observation"}}, "schema": SCHEMA, "opportunity_id": identity, "marketplace": "US", "scope_version": 1,
                     "status": "active", "references": [], "concepts": [], "sourcing_matches": [],
                     "demand_evidence": [], "research_results": [], "conversions": []}
             if payload.get("selection"):
                 self._seed_discovery(tx, data, payload["selection"], request_id, now,
-                                     discovery_owner=discovery_owner, queue=queue)
+                                     discovery_owner=discovery_owner, queue=queue, page_observation=payload.get("page_observation"))
             row = tx.insert(OPPORTUNITIES, identity, data, created_at=now)
             request = {"opportunity_id": identity, "operation": "create",
                        "request_id": request_id, "signature": signature, "input": payload}
@@ -410,7 +426,7 @@ class MarketOpportunityStore:
             snapshot["discovery_result_id"] = catalog["catalog"]["result_id"]
         return snapshot
 
-    def _seed_discovery(self, tx, data, selection, request_id, stamp, *, discovery_owner=None, queue=None):
+    def _seed_discovery(self, tx, data, selection, request_id, stamp, *, discovery_owner=None, queue=None, page_observation=None):
         def record_request(operation, value, entity):
             token = _hash([request_id, operation, entity])
             key = _hash([data["opportunity_id"], operation, token])
@@ -453,6 +469,11 @@ class MarketOpportunityStore:
             record_request("reference", value, record["reference_id"])
         if catalog:
             attach_pool_pricing(data, queue, catalog, selection, asins, scope, tx=tx)
+        if page_observation:
+            value = {"source": "amazon_badge", **page_observation}
+            record = self._demand_record(data, value, tx=tx)
+            data["demand_evidence"].append(record)
+            record_request("demand_evidence", value, record["evidence_id"])
 
     @staticmethod
     def _replace_reference_evidence(previous, record):
@@ -624,6 +645,8 @@ class MarketOpportunityStore:
     def add_sourcing_match(self, opportunity_id, payload, *, expected_revision, request_id, verified_source=None):
         from app.schemas.opportunity import SourcingMatchCreate
         payload = SourcingMatchCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
+        if payload["source"].get("detail_task_id") is None:
+            payload["source"].pop("detail_task_id", None)
         def change(value, data, _tx):
             version = find_concept_version(value, data["concept_version_id"])
             if version is None or version["scope"] != opportunity_research_scope(value):
@@ -649,8 +672,14 @@ class MarketOpportunityStore:
                     raise OpportunityError("CAPTURE_SOURCE_UNVERIFIED", "须先核对已保存采集记录中的商品身份")
             if data.get("match_status") == "confirmed" and len(data.get("match_reason", "")) < 4:
                 raise OpportunityError("MATCH_REASON_REQUIRED", "确认匹配需要规格核对说明")
+            detail = (verified_source or {}).get("detail_observation")
+            if source.get("detail_task_id") and (not detail or detail.get("task_id") != source["detail_task_id"]
+                                                or detail.get("list_task_id") != source["capture_task_id"]
+                                                or detail.get("offer_id") != offer_id):
+                raise OpportunityError("DETAIL_SOURCE_UNVERIFIED", "商品详情未通过来源核对")
             identity = str(uuid.uuid4())
-            value["sourcing_matches"].append({**deepcopy(data), "source": source, "match_id": identity,
+            value["sourcing_matches"].append({**deepcopy(data),
+                "supplier_name": data.get("supplier_name") or (detail or {}).get("supplier_name"), "source": source, "match_id": identity,
                 "offer_id": offer_id, "offer_url": f"https://detail.1688.com/offer/{offer_id}.html",
                 "variant": deepcopy(version["variant"]), "sales_unit": deepcopy(version["sales_unit"]),
                 "scope": deepcopy(version["scope"]), "source_type": "MANUAL", "is_supplier_verified": False,
@@ -722,11 +751,13 @@ class MarketOpportunityStore:
         elif data["source"] == "amazon_badge":
             badge = record["amazon_badge"]
             badge["asin"] = badge["asin"].upper()
-            badge["label"] = badge["label"].upper()
+            if badge.get("label"):
+                badge["label"] = badge["label"].upper()
             if not any(row["asin"] == badge["asin"] and row.get("scope") == scope and row["role"] != "excluded"
                        for row in value["references"]):
                 raise OpportunityError("BADGE_REFERENCE_REQUIRED", "请选择当前范围内的参考商品")
-            record.update(source_type="OBSERVED", data_mode="observed", period="Amazon 商品页近一个月",
+            record.update(source_type="OBSERVED", data_mode="observed",
+                          period="Amazon 商品页近一个月" if badge.get("label") else "Amazon 商品页当日",
                           source_reference=f"https://www.amazon.com/dp/{badge['asin']}", metric=None, value=None)
         else:
             record["source_type"] = {"observed": "OBSERVED", "estimated": "INFERRED", "unknown": "UNKNOWN"}[data.get("data_mode", "unknown")]
@@ -741,6 +772,8 @@ class MarketOpportunityStore:
         payload = OpportunityDemandCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
         if payload["amazon_badge"] is None:
             payload.pop("amazon_badge")
+        elif payload["amazon_badge"].get("promo_price_usd") is None:
+            payload["amazon_badge"].pop("promo_price_usd", None)
         def change(value, data, _tx):
             record = self._demand_record(value, data)
             value["demand_evidence"].append(record)

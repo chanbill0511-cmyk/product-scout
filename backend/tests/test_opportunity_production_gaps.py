@@ -116,6 +116,46 @@ def test_cost_threshold_can_be_checked_before_supplier_quotes(tmp_path):
     assert screen["supplier_moq"] == 20 and screen["quote_basis"] == "Supplier trial quote"
 
 
+async def test_cost_threshold_survives_save_and_projection_without_scenario(tmp_path, monkeypatch):
+    from app.api.v1 import opportunities
+    from app.services.candidate_project_service import CandidateProjectStore
+
+    path = tmp_path / "selection.sqlite3"
+    store = MarketOpportunityStore(path)
+    monkeypatch.setattr(opportunities, "market_opportunity_store", store)
+    value = store.create({"keyword": "desk organizer", "fulfillment": "FBA"}, request_id="create")["opportunity"]
+    identity = value["opportunity_id"]
+    concept = store.add_concept(identity, {"name": "Desk organizer", "variant": {"name": "Black"},
+        "sales_unit": {"label": "unit", "units_per_sale": 1}, "target_price_usd": 24},
+        expected_revision=1, request_id="concept")
+    version = concept["entity_id"]
+    payload = {"request_id": "save-threshold", "concept_version_id": version, "selling_price": 24, "weight_lb": 1,
+        "size_tier": "standard_large", "package": "12 × 8 × 4 cm", "units": 30, "advertising_rate": 0.18}
+    app = FastAPI()
+    app.include_router(router, prefix="/opportunities")
+    endpoint = f"/opportunities/{identity}/profit-screen/threshold/save"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.post(endpoint, json=payload)).status_code == 428
+        response = await client.post(endpoint, json=payload, headers={"If-Match": "2"})
+        assert response.status_code == 200, response.text
+        opportunity = response.json()["data"]["opportunity"]
+        retried = await client.post(endpoint, json=payload, headers={"If-Match": "2"})
+        assert retried.status_code == 200 and retried.json()["data"]["reused"]
+    reference = opportunity["profit_threshold_views"][version]
+    assert reference["package"] == payload["package"] and reference["weight_lb"] == 1
+    assert reference["limit"] > 0 and reference["fee_version"] and reference["missing"] and not reference["stale"]
+    assert not opportunity.get("profit_screens")
+    converted = OpportunityCandidateStore(path).convert(identity, {"concept_version_id": version},
+        request_id="candidate", expected_revision=opportunity["revision"])
+    candidates = CandidateProjectStore(path)
+    project = candidates.get(converted["project"]["project_id"])
+    assert project["opportunity_cost_threshold"] == reference
+    assert not project["sections"].get("cost", {}).get("scenarios")
+    store.update(identity, {"fulfillment": "FBM"}, expected_revision=converted["opportunity"]["revision"])
+    assert candidates.get(project["project_id"])["opportunity_cost_threshold"]["stale"]
+    backup_module().inspect_database(path)
+
+
 async def test_invalid_observation_returns_displayable_422():
     app = FastAPI()
     app.add_exception_handler(RequestValidationError, validation_exception_handler)

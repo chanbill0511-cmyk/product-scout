@@ -19,7 +19,15 @@ def attach_pool_pricing(value, queue, catalog, selection, selected_asins, scope,
 
 def _attach_snapshot(value, queue, catalog, pricing_job_id, selected_asins, scope, *, tx):
     job = queue.pricing_result(catalog, pricing_job_id, tx=tx)
-    result = job.get("result") or {}
+    from app.services.opportunity_discovery_jobs import pricing_records
+    changed = False
+    for result in reversed(pricing_records(job)):
+        changed = _attach_result(value, catalog, job, result, selected_asins, scope) or changed
+    return changed
+
+
+def _attach_result(value, catalog, job, result, selected_asins, scope):
+    pricing_job_id = job["job_id"]
     component = (result.get("components") or {}).get("competitive_summary") or {}
     success = component.get("last_success") or {}
     observed = _timestamp(success.get("observed_at"))
@@ -49,7 +57,7 @@ def _attach_snapshot(value, queue, catalog, pricing_job_id, selected_asins, scop
                         "last_success": evidence, "last_response": evidence, "last_attempt": None,
                         "valid_result_indices": indices}
     snapshot = {
-        **result, "snapshot_id": str(uuid.uuid4()), "scope": scope, "status": "complete",
+        **result, "snapshot_id": str(uuid.uuid4()), "scope": scope, "status": "complete", "observed_at": success["observed_at"],
         "components": {"competitive_summary": scoped_component}, "reference_asins": sorted(selected),
         "pool_pricing_origin": {"job_id": pricing_job_id, "snapshot_id": result["snapshot_id"],
                                 "payload_hash": success["payload_hash"], "status": job["status"]},

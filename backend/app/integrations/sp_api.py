@@ -368,7 +368,7 @@ class SPAPIClient:
             attempt.verification_entity_id = entity_id_override or entity_id
             return payload
 
-    async def _official_request(self, method: str, path: str, **kwargs) -> dict:
+    async def _official_request(self, method: str, path: str, *, single_attempt=False, **kwargs) -> dict:
         """只返回真实 SP-API 数据；未配置或请求失败时不生成模拟证据。"""
         if not self._configured:
             raise RuntimeError("SP-API 未配置")
@@ -385,7 +385,7 @@ class SPAPIClient:
             except httpx.HTTPStatusError as exc:
                 if self.credential_scope == scope:
                     self._last_error = f"HTTP_{exc.response.status_code}"
-                if exc.response.status_code != 429 or attempt == 2:
+                if single_attempt or exc.response.status_code != 429 or attempt == 2:
                     raise
                 retry_after = exc.response.headers.get("Retry-After")
                 try:
@@ -750,10 +750,10 @@ class SPAPIClient:
             indices.append(index); seen.add(identifier)
         return indices
 
-    async def get_competitive_summary_official(self, asins):
+    async def get_competitive_summary_official(self, asins, *, single_attempt=False):
         asins = self._research_asins(asins)
         return await self._official_request("POST", "/batches/products/pricing/2022-05-01/items/competitiveSummary",
-            json={"requests": [{"asin": asin, "marketplaceId": "ATVPDKIKX0DER", "method": "GET",
+            single_attempt=single_attempt, json={"requests": [{"asin": asin, "marketplaceId": "ATVPDKIKX0DER", "method": "GET",
                 "uri": "/products/pricing/2022-05-01/items/competitiveSummary",
                 "includedData": ["featuredBuyingOptions", "referencePrices", "lowestPricedOffers"],
                 "lowestPricedOffersInputs": [{"itemCondition": "New", "offerType": "Consumer"}]} for asin in asins]},

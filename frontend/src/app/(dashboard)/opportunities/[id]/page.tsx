@@ -62,6 +62,7 @@ export default function OpportunityDetail() {
     kind: "CAPTURE";
     capture_task_id: string;
     offer_id: string;
+    detail_task_id?: string;
   } | null>(null);
   const [asin, setAsin] = useState(""),
     [role, setRole] = useState("direct"),
@@ -125,8 +126,8 @@ export default function OpportunityDetail() {
       setSupplier((value.sourcing_matches || []).find((item:any)=>item.match_id===location.match)?.supplier_name || "");
     }
     invalidateReusePreview();setTab(location.workspace);setVersion(location.version);setMatch(location.match);setQuote(location.quote);setPrimary(location.primary);
-    const task=query.get("capture_task_id"),offer=query.get("offer_id");
-    setCapture(task && offer ? {kind:"CAPTURE",capture_task_id:task,offer_id:offer} : null);setUrl(query.get("offer_url") || "");
+    const task=query.get("capture_task_id"),offer=query.get("offer_id"),detail=query.get("detail_task_id");
+    setCapture(task && offer ? {kind:"CAPTURE",capture_task_id:task,offer_id:offer,...(detail ? {detail_task_id:detail} : {})} : null);setUrl(query.get("offer_url") || "");
     if(resolved.invalid.length)setNotice(`链接中的${resolved.invalid.join("、")}已过期或不属于当前机会，已清除，请重新选择。`);
     locationOwner.current=opId;
     window.history.replaceState(window.history.state,"",opportunityLocationHref(opId,location,query.toString()));
@@ -472,13 +473,30 @@ export default function OpportunityDetail() {
     setQuote("");
     setPrimary("");
   };
-  const selectMatch = (matchId: string) => {
+  const fillDetailObservation = (source: any) => {
+    const detail = source?.source_evidence?.detail_observation;
+    if (!detail) return;
+    const date = new Date(detail.observed_at);
+    const localDate = Number.isFinite(date.getTime()) ? [
+      date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0"),
+    ].join("-") : "";
+    setSupplier(source.supplier_name || detail.supplier_name || "");
+    setPrice(detail.price == null ? "" : String(detail.price));
+    setMoq(detail.moq == null ? "" : String(detail.moq));
+    setCurrency(detail.currency || "");
+    setDate(localDate);
+    setMinQty(""); setMaxQty(""); setLead("");
+    setReference(`1688 商品详情 ${source.offer_url} · 采集 ${detail.task_id} · ${detail.observed_at}`);
+    setReason("商品详情观测，待核对所选 SKU、数量档和包装。");
+    setConfirmed(false);
+  };
+  const selectMatch = (matchId: string, added?: any) => {
     invalidateReusePreview();
     resetQuoteDraft();
     setMatch(matchId);
-    setSupplier(
-      matches.find((m: any) => m.match_id === matchId)?.supplier_name || "",
-    );
+    const current = added ?? matches.find((item: any) => item.match_id === matchId);
+    setSupplier(current?.supplier_name || "");
+    if (added) fillDetailObservation(added);
   };
   const selectVersion = (versionId: string) => {
     invalidateReusePreview();
@@ -670,9 +688,11 @@ export default function OpportunityDetail() {
         key={`${opId}:${o.research_scope?.scope_version}:${screeningKey}:${screenReference?.asin || ""}:${screenQuote ?? ""}`}
         screen={o.profit_screens?.[screeningKey]}
         summary={o.profit_screen_views?.[screeningKey] ?? null}
+        threshold={o.profit_threshold_views?.[screeningKey]}
         versionId={screeningVersion?.version_id} target={screeningVersion?.target_price_usd ?? o.target_price_min}
         opportunityId={opId} referencePrice={screenQuote} referencePack={referencePackage(screenReference)}
-        fulfillment={o.fulfillment} busy={busy || conflict} onSave={data => write("/profit-screen", data)} />}
+        fulfillment={o.fulfillment} busy={busy || conflict} onSave={data => write("/profit-screen", data)}
+        onSaveThreshold={data => write("/profit-screen/threshold/save", data)} />}
         <OpportunitySettings opportunity={o} write={write} busy={busy || conflict} />
       </div>
       {error && (
@@ -924,6 +944,7 @@ export default function OpportunityDetail() {
           write={write}
           setNotice={setNotice}
           selectMatch={selectMatch}
+          fillDetailObservation={fillDetailObservation}
           match={match}
           matchObj={matchObj}
           matches={matches}

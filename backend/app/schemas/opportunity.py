@@ -65,6 +65,25 @@ class CoverBatch(OpportunityModel):
     opportunities: list[CoverTarget] = Field(min_length=1, max_length=20)
 
 
+class AmazonPurchaseBadge(OpportunityModel):
+    asin: ASIN
+    label: Optional[str] = Field(default=None, pattern=r"^[1-9][0-9]{0,8}(?:\.[0-9]{1,2})?[KkMm]?\+$", max_length=14)
+    regular_price_usd: Optional[float] = Field(default=None, gt=0, le=1e7)
+    member_price_usd: Optional[float] = Field(default=None, gt=0, le=1e7)
+    promo_price_usd: Optional[float] = Field(default=None, gt=0, le=1e7)
+
+    @model_validator(mode="after")
+    def has_observation(self):
+        if not any((self.label, self.regular_price_usd, self.member_price_usd, self.promo_price_usd)):
+            raise ValueError("至少填写一项页面价格或购买徽标")
+        return self
+
+
+class AmazonPageObservation(OpportunityModel):
+    amazon_badge: AmazonPurchaseBadge
+    captured_at: AwareDatetime
+
+
 class OpportunityCreate(RequestIdentity):
     selection: Optional[Union[CatalogSelection, ReportSelection]] = Field(default=None, discriminator='kind')
     name_zh: Optional[str] = Field(default=None, max_length=200)
@@ -77,11 +96,19 @@ class OpportunityCreate(RequestIdentity):
     target_price_min: Optional[float] = Field(default=None, ge=0, le=1e7)
     target_price_max: Optional[float] = Field(default=None, ge=0, le=1e7)
     fulfillment: Literal["FBA", "FBM", "UNKNOWN"] = "UNKNOWN"
+    page_observation: Optional[AmazonPageObservation] = None
 
     @model_validator(mode="after")
     def price_range(self):
         if self.target_price_min is not None and self.target_price_max is not None and self.target_price_min > self.target_price_max:
             raise ValueError("目标售价下限不能大于上限")
+        if self.page_observation:
+            if not isinstance(self.selection, CatalogSelection) or self.page_observation.amazon_badge.asin.upper() not in {
+                asin.upper() for asin in self.selection.asins
+            }:
+                raise ValueError("页面观测须对应本次保存的参考商品")
+            if self.page_observation.captured_at > datetime.now(timezone.utc):
+                raise ValueError("资料时间不能晚于现在")
         return self
 
 
@@ -168,6 +195,7 @@ class OpportunityOfferURL(OpportunityModel):
 class OpportunityCapture(OpportunityModel):
     kind: Literal["CAPTURE"]
     capture_task_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,200}$")
+    detail_task_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,200}$")
     offer_id: str = Field(pattern=r"^[1-9][0-9]{0,24}$")
 
 
@@ -215,13 +243,6 @@ class OpportunityQuoteCreate(RequestIdentity):
         return self
 
 
-class AmazonPurchaseBadge(OpportunityModel):
-    asin: ASIN
-    label: str = Field(pattern=r"^[1-9][0-9]{0,8}(?:\.[0-9]{1,2})?[KkMm]?\+$", max_length=14)
-    regular_price_usd: Optional[float] = Field(default=None, gt=0, le=1e7)
-    member_price_usd: Optional[float] = Field(default=None, gt=0, le=1e7)
-
-
 class OpportunityDemandCreate(RequestIdentity):
     source: Literal["manual", "market_import", "amazon_badge"] = "manual"
     amazon_badge: Optional[AmazonPurchaseBadge] = None
@@ -247,7 +268,7 @@ class OpportunityDemandCreate(RequestIdentity):
             raise ValueError("选择具名报告及其指标")
         if self.source == "amazon_badge":
             if not self.amazon_badge or not self.captured_at or self.metric is not None or self.value is not None:
-                raise ValueError("填写参考商品、近月购买徽标和观测日期")
+                raise ValueError("填写参考商品、页面价格或购买徽标，以及观测日期")
         elif self.amazon_badge is not None:
             raise ValueError("购买徽标须使用 Amazon 页面观测类型")
         if self.source == "manual" and self.data_mode == "observed" and not (

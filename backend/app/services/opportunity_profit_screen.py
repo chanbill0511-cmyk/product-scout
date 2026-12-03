@@ -94,6 +94,10 @@ def calculate_profit_screen(value, data, context, version):
             **{key: data[key] for key in ("supplier_moq", "quote_basis", "duty_rate") if data.get(key) is not None}}
 
 
+class ProfitThresholdWrite(ProfitScreenInputs, RequestIdentity):
+    pass
+
+
 def preview_cost_threshold(value, data):
     from app.services.market_opportunity_service import OpportunityError
     context, version = screen_context(value, data.get("concept_version_id"))
@@ -101,9 +105,28 @@ def preview_cost_threshold(value, data):
         raise OpportunityError("CONCEPT_SCOPE_STALE", "请选择当前范围的最新方案")
     screen = calculate_profit_screen(value, {**data, "purchase": 0, "shipping": 0}, context, version)
     result = screen["result"]
-    return {"selling_price": result["revenue"]["selling_price"], "fba_fee": result["fees"]["fba_fee"],
-            "limit": result["stress_test"]["max_landed_cost_at_10pct_margin"],
-            "fee_verification": result["fee_version"]["verification"], "fee_estimate": screen["fba_estimate"]}
+    fee = result["fee_version"]
+    missing = ["对应数量档的采购报价", "头程及入库杂费"]
+    if data.get("duty_rate") is None:
+        missing.append("关税")
+    if fee["verification"] != "packaging_estimate":
+        missing.append("实际 FBA 配送费")
+    return {"at": screen["at"], "context": context, "package": screen["package"], "weight_lb": data["weight_lb"],
+            "size_tier": data["size_tier"], "units": data["units"], "advertising_rate": data["advertising_rate"],
+            "duty_rate": data.get("duty_rate"), "selling_price": result["revenue"]["selling_price"],
+            "fba_fee": result["fees"]["fba_fee"], "limit": result["stress_test"]["max_landed_cost_at_10pct_margin"],
+            "fee_version": fee["fee_version"], "fee_verification": fee["verification"],
+            "fee_estimate": screen["fba_estimate"], "missing": missing}
+
+
+def profit_threshold_views(value):
+    views = {}
+    now = datetime.now(timezone.utc)
+    for key, record in (value.get("profit_thresholds") or {}).items():
+        context, _ = screen_context(value, record["context"]["version_id"])
+        age = now - datetime.fromisoformat(record["at"])
+        views[key] = {**record, "stale": context != record["context"] or not timedelta(0) <= age <= timedelta(days=30)}
+    return views
 
 
 def profit_screen_summary(record):

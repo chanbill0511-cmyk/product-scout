@@ -19,6 +19,7 @@ export type Decision = {
     period?: string;
     captured_at?: string;
     source_reference?: string;
+    page_badge?: string;
   };
   competitors: { asin: string; title?: string; brand?: string; family_asin?: string; price: Price; price_history?: Price[] }[];
   fresh_price_count: number;
@@ -51,6 +52,7 @@ function displayDate(value?: string) {
 }
 
 function demandLabel(demand: Decision["demand"]) {
+  if (demand.page_badge) return `近月购买徽标 ${demand.page_badge} · 待补连续趋势`;
   if (demand.state === "unknown") return "待补需求证据";
   if (demand.state === "historical") return "当前需求待复核";
   if (demand.state === "zero") return "该记录未观察到需求";

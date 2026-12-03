@@ -4,10 +4,12 @@ import Link from "next/link";
 import { apiRequest } from "@/lib/api";
 export default function OpportunityAttach({
   captureTaskId,
+  detailTaskId,
   offerId,
   url,
 }: {
   captureTaskId?: string;
+  detailTaskId?: string;
   offerId?: string;
   url?: string;
 }) {
@@ -32,6 +34,7 @@ export default function OpportunityAttach({
   const params = new URLSearchParams();
   if (captureTaskId && offerId) {
     params.set("capture_task_id", captureTaskId);
+    if (detailTaskId) params.set("detail_task_id", detailTaskId);
     params.set("offer_id", offerId);
   } else if (url) params.set("offer_url", url);
   return (
@@ -53,7 +56,7 @@ export default function OpportunityAttach({
               className="mt-2 block text-blue-700 underline"
               href={`/opportunities/${item.opportunity_id}?${params.toString()}`}
             >
-              {item.keyword}
+              {item.presentation?.name_zh || item.keyword}
             </Link>
           ))}
           <Link

@@ -19,6 +19,7 @@ export default function OpportunitySourcing(props: any) {
     write,
     setNotice,
     selectMatch,
+    fillDetailObservation,
     match,
     matchObj,
     matches,
@@ -85,7 +86,7 @@ export default function OpportunitySourcing(props: any) {
       </div>}
       {capture && (
         <p className="text-sm text-slate-600">
-          已选采集商品 {capture.offer_id}；保存时将核对采集记录。
+          已选采集商品 {capture.offer_id}。{capture.detail_task_id ? "将核对详情记录并带入观察字段。" : "保存时将核对列表来源。"}
           <button
             className="ml-2 text-blue-700 underline"
             onClick={() => setCapture(null)}
@@ -124,7 +125,8 @@ export default function OpportunitySourcing(props: any) {
             source_reference: "",
           });
           if (x) {
-            selectMatch(x.entity_id || "");
+            selectMatch(x.entity_id || "", x.opportunity?.sourcing_matches?.find((item: any) => item.match_id === x.entity_id));
+            setCapture(null);
             setUrl("");
             setNotice("货源已记录，规格仍需确认");
           }
@@ -153,6 +155,10 @@ export default function OpportunitySourcing(props: any) {
       </label>
       {matchObj && (
         <>
+          {matchObj.source_evidence?.detail_observation && <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span>已归档 1688 详情观测，规格与数量档待核对。</span>
+            <button className="btn-light" type="button" disabled={busy} onClick={() => fillDetailObservation(matchObj)}>带入详情观测</button>
+          </div>}
           <div className="flex items-center gap-4 border-y border-slate-200 py-3">
             <ProductImage source="1688" url={matchObj.capture_validated ? matchObj.source_evidence?.image_url : undefined} title={matchObj.source_evidence?.title || `1688 商品 ${matchObj.offer_id}`} className="h-24 w-24" detail />
             <div className="min-w-0"><p className="break-words font-medium">{matchObj.source_evidence?.title || matchObj.supplier_name || `1688 商品 ${matchObj.offer_id}`}</p>

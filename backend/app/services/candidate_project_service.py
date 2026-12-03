@@ -215,6 +215,13 @@ class CandidateProjectStore:
         if origin.get("opportunity_id"):
             opportunity = tx.get("market_opportunities", origin["opportunity_id"])
             project["origin_available"] = opportunity is not None
+            if opportunity and (project.get("concept_economics") or {}).get("state") == "current":
+                version_id = origin.get("concept_version_id")
+                if version_id and version_id in (opportunity.payload.get("profit_thresholds") or {}):
+                    from app.services.opportunity_profit_screen import profit_threshold_views
+                    view = profit_threshold_views(opportunity.payload)[version_id]
+                    if view["selling_price"] == project.get("target_price"):
+                        project["opportunity_cost_threshold"] = view
             primary = origin.get("primary_reference_snapshot") or {}
             asin = project.get("asin")
             if (opportunity and asin and asin == primary.get("asin") and project["target_market"] == "US"
@@ -1221,7 +1228,7 @@ def _storage_payload(project: dict) -> dict:
     storage = deepcopy(project)
     for alias in ("project_id", "revision", "created_at", "updated_at", "assessment", "status",
                   "manual_decision", "manual_decision_reason", "reference_options", "concept_economics",
-                  "origin_available", "presentation_image"):
+                  "origin_available", "presentation_image", "opportunity_cost_threshold"):
         storage.pop(alias, None)
     for snapshot in storage.get("decision_snapshots") or []:
         if "system_assessment" in snapshot:

@@ -21,7 +21,7 @@ export type ResultRow = {
 };
 export type Catalog = { result_id: string | null; products: ResultRow[]; observed_at: string; cache_hit: boolean };
 export type DiscoveryJob = {
-  job_id: string; status: string; catalog?: Catalog; error_code?: string;
+  job_id: string; status: string; catalog?: Catalog; error_code?: string; retry_not_before?: string | null;
   scope: { marketplace: string; keyword: string };
   parameters?: { keyword?: string; asins?: string[]; identifier_only?: boolean };
 };

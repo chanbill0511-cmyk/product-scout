@@ -24,6 +24,7 @@ import ProfitWorkbench from "@/components/profit/ProfitWorkbench";
 import MarketBinding from "@/components/market/MarketBinding";
 import SourceDetails from "@/components/candidate/SourceDetails";
 import OpportunityResearchRefs from "@/components/candidate/OpportunityResearchRefs";
+import { ThresholdDetails, type Threshold } from "@/components/candidate/OpportunityProfitScreen";
 import CandidateScopeEditor from "@/components/candidate/CandidateScopeEditor";
 import EvidenceChanges from "@/components/candidate/EvidenceChanges";
 import { DemandInput, RiskReview, UserDecision } from "@/components/candidate/DecisionInputs";
@@ -76,6 +77,7 @@ type Task = {
   last_error?: string; generated?: boolean; details?: Record<string, unknown>;
 };
 type Project = Omit<CandidateImageContext, "amazon_official"> & {
+  opportunity_cost_threshold?: Threshold;
   revision: number; origin_available?: boolean; opportunity_origin?: {opportunity_id:string;conversion_id?:string;concept_snapshot?:{name?:string;version?:number;differentiation?:string;variant?:{name?:string};sales_unit?:{label?:string;units_per_sale?:number}}}; opportunity_origin_history?: any[]; reference_options?: {quote_ids:string[];evidence_ids:string[]}; source?: any; variant?: {name:string;attributes:Record<string,string>}; sales_unit?: {label:string;units_per_sale:number};
   concept_economics?: ConceptEconomicsData | null;
   workflow_stage?: string; user_decision?: {decision:string;reason:string;decided_at:string} | null; system_assessment?: Assessment & {evidence_gate?: Assessment["amazon_official_gate"]};
@@ -838,7 +840,9 @@ function SamplingCosts({ project, onProfit, onSupply }: { project: Project; onPr
   const current = costAge >= 0 && costAge <= 30 * 86_400_000 && !!basis && (!planPrice || basis.selling_price === planPrice) &&
     (!project.concept_economics || project.concept_economics.state === "current" && project.concept_economics.scenario?.state === "current");
   const estimate = current ? stored : null;
-  const ceiling = estimate?.stress_test?.max_landed_cost_at_10pct_margin;
+  const reference = project.opportunity_cost_threshold;
+  const threshold = !estimate && !reference?.stale ? reference : undefined;
+  const ceiling = estimate ? estimate.stress_test?.max_landed_cost_at_10pct_margin : threshold?.limit;
   const landed = estimate?.stress_test?.landed_cost_per_unit;
   const quoteMissing = !project.reference_options?.quote_ids.length;
   const usd = (number?: number | null) => number == null ? "待核对" : `$${number.toFixed(2)}`;
@@ -850,9 +854,11 @@ function SamplingCosts({ project, onProfit, onSupply }: { project: Project; onPr
     </div>
     <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-3">
       <div><dt className="text-xs text-slate-600">计划售价</dt><dd className="font-medium">{usd(planPrice ?? (estimate ? basis?.selling_price : undefined))}</dd></div>
-      <div><dt className="text-xs text-slate-600">FBA 配送估算</dt><dd className="font-medium">{usd(estimate?.fees?.fba_fee ?? estimate?.estimated_platform_breakdown?.fba_fee)}</dd></div>
+      <div><dt className="text-xs text-slate-600">FBA 配送估算</dt><dd className="font-medium">{usd(estimate?.fees?.fba_fee ?? estimate?.estimated_platform_breakdown?.fba_fee ?? threshold?.fba_fee)}</dd></div>
       <div><dt className="text-xs text-slate-600">10% 净利到岸上限</dt><dd className="font-medium">{ceiling === null ? "当前假设下不可达" : usd(ceiling)}</dd></div>
     </dl>
+    {threshold && <div className="mt-2"><p className="text-xs font-medium">来源机会的方案估算 · 待复核</p><ThresholdDetails value={threshold} /></div>}
+    {!estimate && reference?.stale && <p className="mt-2 text-xs text-amber-800">来源机会的成本上限待更新</p>}
     <p className="mt-2 text-sm text-slate-600">{status}</p>
   </section>;
 }

@@ -46,6 +46,7 @@ export function opportunityLocationHref(opportunityId:string, location:Opportuni
 const opportunitySteps: Record<string, [OpportunityWorkspace, string, string]> = {
   SCENARIO_UNKNOWN: ["references", "opportunity-settings", "明确目标买家与使用场景"],
   DEMAND_UNVERIFIED: ["demand", "opportunity-demand", "补充当前美国站需求资料"],
+  DEMAND_TREND_MISSING: ["demand", "opportunity-demand", "补充连续需求趋势"],
   DEMAND_NOT_SUPPORTED: ["demand", "opportunity-demand", "核对需求记录的周期与范围"],
   REFERENCES_MISSING: ["references", "opportunity-references", "选出直接竞品"],
   COMPETITOR_PRICE_MISSING: ["references", "opportunity-research", "核对直接竞品报价"],

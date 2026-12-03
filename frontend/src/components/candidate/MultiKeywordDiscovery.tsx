@@ -5,13 +5,17 @@ import Link from "next/link";
 import ProductImage from "@/components/product/ProductImage";
 import { ApiError, apiRequest } from "@/lib/api";
 import { jobPath, opportunityError, type DiscoveryJob } from "@/lib/useDiscoveryJob";
-import { currentPrice, priceBounds } from "@/lib/opportunityPool";
+import { currentPrice, matchesPrice, priceBounds } from "@/lib/opportunityPool";
 import type { PoolReference, PoolResult } from "@/lib/opportunityPoolTypes";
 import { keywordList, packageTier, priceScreen } from "@/lib/multiKeywordScreen";
 
 type Batch = {
   keyword: string; catalogId?: string; catalogRequest?: string; result?: PoolResult;
-  pricingIds?: string[]; pendingPricing?: string; priceRequest?: string; done?: boolean; error?: string;
+  pricingIds?: string[]; pendingPricing?: string; priceRequest?: string; done?: boolean; error?: string; retryAt?: string;
+};
+type PageObservation = {
+  captured_at: string;
+  amazon_badge: {asin: string; label: string | null; regular_price_usd: number | null; member_price_usd: number | null; promo_price_usd: number | null};
 };
 const sessionKey = "productscout.multi-discovery.v1";
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
@@ -35,9 +39,12 @@ function pause(signal: AbortSignal) {
   });
 }
 
-async function waitForJob(id: string, signal: AbortSignal) {
+async function waitForJob(id: string, signal: AbortSignal, onRetry?: (at?: string) => void) {
+  let retryAt: string | undefined;
   while (!signal.aborted) {
     const task = await apiRequest<DiscoveryJob>(`${jobPath}/${id}`, { signal });
+    const next = task.status === "queued" ? task.retry_not_before || undefined : undefined;
+    if (next !== retryAt) { retryAt = next; onRetry?.(next); }
     if (task.status !== "queued" && task.status !== "running") return task;
     await pause(signal);
   }
@@ -59,6 +66,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
   const [saving, setSaving] = useState("");
   const [error, setError] = useState("");
   const [saved, setSaved] = useState<Record<string, string>>({});
+  const [observing, setObserving] = useState("");
   const controller = useRef<AbortController | null>(null);
   const saveLock = useRef(false);
   const saveBodies = useRef<Record<string, string>>({});
@@ -106,7 +114,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
         if (signal.aborted) return;
         if (retry && batch.done) continue;
         setRunning(batch.keyword);
-        update(index, { error: undefined });
+        update(index, { error: undefined, retryAt: undefined });
         try {
           let catalogId = batch.catalogId;
           if (!catalogId) {
@@ -144,7 +152,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
             pricingId = pricing.job_id;
             update(index, {pendingPricing: pricingId});
           }
-          const priced = await waitForJob(pricingId, signal);
+          const priced = await waitForJob(pricingId, signal, retryAt => update(index, {retryAt}));
           const usable = ["partial", "succeeded", "failed"].includes(priced.status);
           const pricingIds = usable ? [...new Set([...ids, pricingId])].slice(-6) : ids;
           result = await pool(pricingIds);
@@ -166,7 +174,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
     }
   }
 
-  async function save(row: PoolReference, batch: Batch) {
+  async function save(row: PoolReference, batch: Batch, observation?: PageObservation) {
     if (!batch.result?.catalog_snapshot.result_id || saveLock.current || controller.current) return;
     const key = `${batch.catalogId}:${row.asin}`;
     saveLock.current = true;
@@ -176,6 +184,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
       keyword: batch.result.query.keyword, request_id: `multi:${key}`,
       selection: {kind: "catalog", result_id: batch.result.catalog_snapshot.result_id, discovery_job_id: batch.catalogId,
         asins: [row.asin], ...(row.price.pricing_job_id ? {pricing_job_id: row.price.pricing_job_id} : {})},
+      ...(observation ? {page_observation: observation} : {}),
     });
     saveBodies.current[key] = body;
     remember(batches);
@@ -185,12 +194,31 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
       });
       const next = { ...saved, [row.asin]: result.opportunity.opportunity_id };
       delete saveBodies.current[key];
+      setObserving("");
       setSaved(next);
       remember(batches, input, next);
       onSaved?.();
     } catch (failure) {
       setError(opportunityError(failure, "保存未确认，可对同一商品重试。"));
     } finally { saveLock.current = false; setSaving(""); }
+  }
+
+  function saveObservation(event: FormEvent<HTMLFormElement>, row: PoolReference, batch: Batch) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const price = (name: string) => form.get(name) ? Number(form.get(name)) : null;
+    const badge = { asin: row.asin, label: String(form.get("badge")).trim() || null,
+      regular_price_usd: price("regular"), member_price_usd: price("member"), promo_price_usd: price("promo") };
+    if (!badge.label && badge.regular_price_usd == null && badge.member_price_usd == null && badge.promo_price_usd == null) {
+      setError("填写至少一个商品页价格或购买徽标。");
+      return;
+    }
+    const captured = new Date(`${form.get("date")}T00:00:00`);
+    if (!Number.isFinite(captured.getTime()) || captured.getTime() > Date.now()) {
+      setError("观测日期须为今天或更早。");
+      return;
+    }
+    void save(row, batch, {captured_at: captured.toISOString(), amazon_badge: badge});
   }
 
   const bounds = priceBounds({min, max, repeat: false});
@@ -200,15 +228,21 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
     if (!batch.result) continue;
     for (const row of references(batch.result)) {
       const previous = unique.get(row.asin);
-      if (!previous || (currentPrice(previous.row.price, now).state !== "observed" && currentPrice(row.price, now).state === "observed")) {
+      if (!previous || (currentPrice(previous.row.price, now).state !== "observed" && currentPrice(row.price, now).state === "observed")
+          || (!previous.row.price.offer_points_usd?.length && row.price.state === "historical" && row.price.offer_points_usd?.length)) {
         unique.set(row.asin, {row, batch});
       }
     }
   }
-  const screened = [...unique.values()].map(entry => ({...entry, tier: packageTier(entry.row.spec.package_dimensions_cm),
-    outcome: priceScreen(entry.row, bounds, now)}));
-  const visible = bounds.valid ? screened.filter(({tier, outcome}) => (!standard || tier !== "oversize") &&
-    (outcome === "included" && (!standard || tier !== "unknown") || pending && outcome !== "excluded")) : [];
+  const screened = [...unique.values()].map(entry => {
+    const price = currentPrice(entry.row.price, now);
+    const matches = (price.offer_points_usd || []).filter(value => matchesPrice([value], bounds));
+    return {...entry, price, matches, tier: packageTier(entry.row.spec.package_dimensions_cm),
+      outcome: priceScreen(entry.row, bounds, now)};
+  });
+  const visible = bounds.valid ? screened.filter(({tier, outcome, matches}) => (!standard || tier !== "oversize") &&
+    ((outcome === "included" || matches.length > 0) && (!standard || tier !== "unknown") || pending && outcome !== "excluded")) : [];
+  const historical = visible.filter(({price}) => price.state === "historical").length;
   const retryable = batches.some(batch => !batch.done);
   return <div className="space-y-4">
     <form className="space-y-3 border-b border-slate-200 pb-4" onSubmit={run}>
@@ -231,17 +265,18 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
     {batches.length > 0 && <>
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600" role="status">
-        {batches.map(batch => <span key={batch.keyword}>{batch.keyword} · {batch.keyword === running ? "查询中" :
+        {batches.map(batch => <span key={batch.keyword}>{batch.keyword} · {batch.keyword === running ? (batch.retryAt
+          ? `Amazon 限流，预计 ${new Date(batch.retryAt).toLocaleTimeString("zh-CN")} 后自动重试`
+          : batch.pendingPricing ? "后台核价中" : "查询目录中") :
           batch.error || (batch.done ? `已查 ${batch.result?.catalog_snapshot.sample_count ?? 0} 件` : "等待查询")}</span>)}
       </div>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-lg font-semibold">跨词筛选结果</h2>
-        <p className="text-xs text-slate-600">{visible.length}/{unique.size} 件 · 按 ASIN 去重 · Amazon 新品套装报价未含运费</p>
+        <p className="text-xs text-slate-600">{visible.length}/{unique.size} 件 · 按 ASIN 去重{historical > 0 && ` · ${historical} 件历史报价待复核`}</p>
       </div>
       {visible.length === 0 && <p className="text-sm text-slate-600">当前没有满足筛选的商品。可显示待补项，查看还缺哪些依据。</p>}
       <ul className="divide-y divide-slate-200 border-y border-slate-200">
-        {visible.map(({row, batch, tier}) => {
-          const price = currentPrice(row.price, now);
+        {visible.map(({row, batch, tier, price, matches}) => {
           const values = price.offer_points_usd || [];
           const priceText = values.length ? money.format(Math.min(...values)) + (Math.min(...values) === Math.max(...values) ? "" : `–${money.format(Math.max(...values))}`) : "";
           const pack = row.spec.package_dimensions_cm;
@@ -254,11 +289,29 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
             </div>
             <div className="min-w-28 text-xs">
               <p className="font-semibold tabular-nums">{price.state === "observed" ? priceText : errors[price.error_code || ""] || sourceLabels[price.state]}{price.state === "historical" && priceText ? ` · ${priceText}` : ""}</p>
+              {!!matches.length && bounds.active && <p className="mt-1 font-medium tabular-nums">{price.state === "historical" ? "历史命中价" : "命中价"} {matches.map(value => money.format(value)).join("、")}</p>}
+              {priceText && <p className="mt-1 text-slate-600">新品报价样本 · 未含运费{price.observed_at && ` · ${new Date(price.observed_at).toLocaleString("zh-CN")}`}</p>}
               <p className="mt-1 text-slate-600">{size}{pack?.weight_g ? ` · ${(pack.weight_g / 453.59237).toFixed(2)} lb` : ""} · {tiers[tier]}</p>
             </div>
             {saved[row.asin] ? <Link className="btn-light" href={`/opportunities/${saved[row.asin]}`}>查看已保存</Link>
-              : <button type="button" className="btn-light" aria-label={`保存到我的机会 · ${row.asin}`} disabled={!!running || !!saving || !batch.result?.catalog_snapshot.result_id} onClick={() => void save(row, batch)}>
-                {saving === `${batch.catalogId}:${row.asin}` ? "保存中…" : "保存到我的机会"}</button>}
+              : <div className="flex flex-wrap gap-2">
+                <button type="button" className="btn-light" aria-label={`保存到我的机会 · ${row.asin}`} disabled={!!running || !!saving || !batch.result?.catalog_snapshot.result_id} onClick={() => void save(row, batch)}>
+                  {saving === `${batch.catalogId}:${row.asin}` ? "保存中…" : "保存到我的机会"}</button>
+                <button type="button" className="btn-light" aria-expanded={observing === row.asin}
+                  disabled={!!running || !!saving || !batch.result?.catalog_snapshot.result_id || !!saveBodies.current[`${batch.catalogId}:${row.asin}`]}
+                  onClick={() => setObserving(observing === row.asin ? "" : row.asin)}>补充原页观测</button>
+              </div>}
+            {observing === row.asin && !saved[row.asin] && <form className="w-full rounded-lg bg-slate-50 p-3" onSubmit={event => saveObservation(event, row, batch)}>
+              <p className="mb-2 text-sm">填写 Amazon 商品页上实际看到的价格或徽标。</p>
+              <fieldset disabled={!!running || !!saving || !!saveBodies.current[`${batch.catalogId}:${row.asin}`]} className="grid items-end gap-2 sm:grid-cols-3 lg:grid-cols-6">
+                <label className="text-xs">观测日期<input className="field mt-1" name="date" type="date" required /></label>
+                <label className="text-xs">近月购买徽标<input className="field mt-1" name="badge" maxLength={14} pattern="[1-9][0-9]{0,8}(\.[0-9]{1,2})?[KkMm]?\+" placeholder="500+" /></label>
+                <label className="text-xs">普通价 USD<input className="field mt-1" name="regular" type="number" min=".01" step=".01" /></label>
+                <label className="text-xs">Prime 价 USD<input className="field mt-1" name="member" type="number" min=".01" step=".01" /></label>
+                <label className="text-xs">促销价 USD<input className="field mt-1" name="promo" type="number" min=".01" step=".01" /></label>
+                <button className="btn-dark" type="submit">连同观测保存</button>
+              </fieldset>
+            </form>}
           </li>;
         })}
       </ul>

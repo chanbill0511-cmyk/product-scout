@@ -9,7 +9,7 @@ import ProductImage from "@/components/product/ProductImage";
 import type { ProductImageSource } from "@/lib/productImageUrl";
 import OpportunityDiscovery, { opportunityError } from "@/components/candidate/OpportunityDiscovery";
 import { MoveToTrashButton } from "@/components/product/SelectionTrash";
-import { ScreenLine, type ScreenSummary } from "@/components/candidate/OpportunityProfitScreen";
+import { ScreenLine, ThresholdLine, type ScreenSummary, type Threshold } from "@/components/candidate/OpportunityProfitScreen";
 
 type Opportunity = {
   opportunity_id: string;
@@ -21,6 +21,7 @@ type Opportunity = {
   readiness?: { next_action?: string };
   decision_next_step?: string;
   profit_screen_summary?: ScreenSummary;
+  profit_threshold_summary?: Pick<Threshold, "limit" | "stale">;
 };
 
 export default function Opportunities() {
@@ -44,7 +45,7 @@ export default function Opportunities() {
   useEffect(() => {
     const q = new URLSearchParams(window.location.search);
     const out = new URLSearchParams();
-    for (const key of ["capture_task_id", "offer_id", "offer_url"]) {
+    for (const key of ["capture_task_id", "detail_task_id", "offer_id", "offer_url"]) {
       const value = q.get(key);
       if (value) out.set(key, value);
     }
@@ -52,10 +53,12 @@ export default function Opportunities() {
     setDiscoveryKeyword((q.get("keyword") || "").slice(0, 200));
     if (out.size || q.get("view") === "saved") setPanel("saved");
   }, []);
+  const listRequest = useRef(0);
   const loadItems = useCallback(() => {
+    const request = ++listRequest.current;
     apiRequest<{ opportunities: Opportunity[] }>("/api/v1/opportunities")
-      .then((x) => setItems(x.opportunities))
-      .catch(() => setError("机会列表暂时不可用"));
+      .then((x) => { if (request === listRequest.current) setItems(x.opportunities); })
+      .catch(() => { if (request === listRequest.current) setError("机会列表暂时不可用"); });
   }, []);
   useEffect(loadItems, [loadItems]);
   const create = async (e: React.FormEvent) => {
@@ -134,7 +137,7 @@ export default function Opportunities() {
       </header>
       <nav className="work-tabs mt-3" aria-label="市场机会工作区">
         <button type="button" className="work-tab" aria-current={panel === "discover" ? "page" : undefined} onClick={() => setPanel("discover")}>发现商品</button>
-        <button type="button" className="work-tab" aria-current={panel === "saved" ? "page" : undefined} onClick={() => setPanel("saved")}>我的机会</button>
+        <button type="button" className="work-tab" aria-current={panel === "saved" ? "page" : undefined} onClick={() => { setPanel("saved"); loadItems(); }}>我的机会</button>
       </nav>
       <div hidden={panel !== "discover"}><OpportunityDiscovery key={discoveryKeyword} initialKeyword={discoveryKeyword} onSaved={loadItems} /></div>
       <div hidden={panel !== "saved"}>
@@ -204,7 +207,10 @@ export default function Opportunities() {
                       {sourceQuery ? "继续关联货源" : o.status === "archived" ? "查看已归档机会"
                         : o.decision_next_step ? opportunityStepLabel(o.decision_next_step) : o.readiness?.next_action || "继续研究"} →
                     </span>
-                    <span className="mt-1 block text-xs"><ScreenLine summary={o.profit_screen_summary} /></span>
+                    <span className="mt-1 block text-xs">
+                      {o.profit_threshold_summary && (!o.profit_screen_summary || o.profit_screen_summary.stale)
+                        ? <ThresholdLine value={o.profit_threshold_summary} /> : <ScreenLine summary={o.profit_screen_summary} />}
+                    </span>
                   </span>
                 </Link>
                 <div className="flex flex-wrap items-center gap-2">

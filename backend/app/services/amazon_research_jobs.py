@@ -67,8 +67,11 @@ class AmazonResearchJobs:
             if not tx.get("market_opportunities",opportunity_id):raise ResearchJobError('OPPORTUNITY_NOT_FOUND',404)
             rows=[x.payload for x in tx.list(self.namespace) if x.payload['opportunity_id']==opportunity_id]
         return [self.public(x) for x in sorted(rows,key=lambda x:(x['created_at'],x['job_id']),reverse=True)[:limit]]
+    def queued_jobs(self, tx):
+        return [row.payload for row in tx.list(self.namespace) if row.payload['status']=='queued']
+
     def peek_queued(self):
-        with self.db.read() as tx:rows=[x.payload for x in tx.list(self.namespace) if x.payload['status']=='queued']
+        with self.db.read() as tx:rows=self.queued_jobs(tx)
         return deepcopy(min(rows,key=lambda x:(x['created_at'],x['job_id']))) if rows else None
     def submit(self,opportunity_id,expected_revision,operation,parameters,*,request_id,max_attempts=None):
         if operation not in OPERATIONS or not isinstance(request_id,str) or not 1<=len(request_id)<=100 or (max_attempts is not None and (type(max_attempts)is not int or not 1<=max_attempts<=50)):
@@ -174,39 +177,51 @@ class AmazonResearchJobs:
     def _stopped_result(self,job_id,code):
         job=self._get(job_id)
         return deepcopy(job.get('result')) if job.get('phase')=='binding' else self._stop_record(job.get('result'),code)
+    async def collect_job(self, job, checkpoint):
+        return await self.service.research(job['operation'], job['parameters'], job['scope'], on_component=checkpoint)
+
+    def finish_collection(self, job, result, used):
+        self._patch(job['job_id'], status='succeeded' if result['status']=='complete' else 'partial' if result['status']=='partial' else 'failed',
+                    phase='collected', finished_at=now(), attempts_used=used)
+        if result.get('observed_at'):
+            self.publish(job, result)
+
+    def has_observations(self, job, checkpoint):
+        return bool(checkpoint.get('observed_at'))
+
     async def run_one(self,job_id):
         with self.db.write() as tx:
             row=tx.get(self.namespace,job_id)
-            if not row or row.payload['status']!='queued':return None
+            if not row or not any(job['job_id'] == job_id for job in self.queued_jobs(tx)):return None
             job={**row.payload,'status':'running','phase':'collecting','updated_at':now()}
             tx.replace(self.namespace,job_id,job,expected_revision=row.revision,updated_at=job['updated_at'])
         budget=None
+        already_used = job.get('attempts_used', 0) if job.get('pricing_prior_results') else 0
         async def checkpoint(record):
             current=self._get(job_id)
             if current['cancel_requested']:raise asyncio.CancelledError()
             self._guard(job)
             states=[x.get('status') for x in (record.get('components') or {}).values()]
-            self._patch(job_id,result=record,result_available=bool(record),attempts_used=budget.used if budget else 0,progress=dict(completed=sum(x not in {'running','not_attempted'} for x in states),total=len(states),attempts_used=budget.used if budget else 0))
+            self._patch(job_id,result=record,result_available=bool(record),attempts_used=already_used + (budget.used if budget else 0),progress=dict(completed=sum(x not in {'running','not_attempted'} for x in states),total=len(states),attempts_used=already_used + (budget.used if budget else 0)))
         async def execute():
             self._guard(job)
-            with candidate_runtime_scope(None),operation_budget_scope(AMAZON_SP,job['max_attempts'],job_id=job_id) as count:
+            with candidate_runtime_scope(None),operation_budget_scope(AMAZON_SP,job['max_attempts']-already_used,job_id=job_id) as count:
                 nonlocal budget
                 budget=count
-                return await self.service.research(job['operation'],job['parameters'],job['scope'],on_component=checkpoint)
+                return await self.collect_job(job, checkpoint)
         self._active_id=job_id
         self._active=asyncio.create_task(execute())
         try:
             result=await asyncio.wait_for(self._active,timeout=job['deadline_seconds'])
             await checkpoint(result)
-            self._patch(job_id,status='succeeded' if result['status']=='complete' else 'partial' if result['status']=='partial' else 'failed',phase='collected',finished_at=now(),attempts_used=budget.used if budget else 0)
-            if result.get('observed_at'):self.publish(job, result)
+            self.finish_collection(job, result, already_used + (budget.used if budget else 0))
         except asyncio.CancelledError:
             requested=self._get(job_id).get('cancel_requested')
-            self._patch(job_id,status='cancelled' if requested else 'interrupted',phase='finished',finished_at=now(),error_code='CANCELLED' if requested else 'PROCESS_INTERRUPTED',result=self._stopped_result(job_id,'CANCELLED' if requested else 'PROCESS_INTERRUPTED'),attempts_used=budget.used if budget else 0)
+            self._patch(job_id,status='cancelled' if requested else 'interrupted',phase='finished',finished_at=now(),error_code='CANCELLED' if requested else 'PROCESS_INTERRUPTED',result=self._stopped_result(job_id,'CANCELLED' if requested else 'PROCESS_INTERRUPTED'),attempts_used=already_used + (budget.used if budget else 0))
             if not requested:raise
         except Exception as exc:
             checkpointed=self._get(job_id).get('result') or {}
-            self._patch(job_id,status='partial' if checkpointed.get('observed_at') else 'failed',phase='finished',finished_at=now(),error_code=getattr(exc,'code',None) or sp_api_error_code(exc),result=self._stopped_result(job_id,getattr(exc,'code',None) or sp_api_error_code(exc)),attempts_used=budget.used if budget else 0)
+            self._patch(job_id,status='partial' if self.has_observations(job, checkpointed) else 'failed',phase='finished',finished_at=now(),error_code=getattr(exc,'code',None) or sp_api_error_code(exc),result=self._stopped_result(job_id,getattr(exc,'code',None) or sp_api_error_code(exc)),attempts_used=already_used + (budget.used if budget else 0))
         finally:self._active=None;self._active_id=None
         return self.public(self._get(job_id))
 

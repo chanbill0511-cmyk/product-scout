@@ -16,7 +16,7 @@ from app.services.catalog_market_metrics import catalog_market_metrics
 from app.services.amazon_catalog_tracking import amazon_catalog_tracking, authorization
 from app.services.market_import_service import market_import_store
 from app.services.integration_runtime_service import AMAZON_SP, RuntimeDenied
-from app.services.opportunity_profit_screen import ProfitScreenInputs, ProfitScreenWrite, preview_cost_threshold
+from app.services.opportunity_profit_screen import ProfitScreenInputs, ProfitScreenWrite, ProfitThresholdWrite, preview_cost_threshold
 from app.services.opportunity_demand_series import DemandSeriesWrite
 from app.services.amazon_research_jobs import ResearchJobError
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
@@ -257,6 +257,12 @@ async def estimate_cost_threshold(opportunity_id: str, payload: ProfitScreenInpu
     return APIResponse(data=preview_cost_threshold(value, payload.model_dump(mode="json")), source="derived")
 
 
+@router.post("/{opportunity_id}/profit-screen/threshold/save")
+async def save_cost_threshold(opportunity_id: str, payload: ProfitThresholdWrite, if_match: IfMatch = None):
+    return APIResponse(data=market_opportunity_store.save_profit_threshold(
+        opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id), source="derived")
+
+
 @router.patch("/{opportunity_id}")
 async def update_opportunity(opportunity_id: str, payload: OpportunityUpdate, if_match: IfMatch = None):
     result = market_opportunity_store.update(opportunity_id, payload.model_dump(mode="json", exclude_unset=True), expected_revision=_revision(if_match))
@@ -309,6 +315,8 @@ async def add_concept_version(opportunity_id: str, concept_id: str, payload: Con
 @router.post("/{opportunity_id}/sourcing-matches")
 async def add_sourcing_match(opportunity_id: str, payload: SourcingMatchCreate, if_match: IfMatch = None):
     revision, data = _revision(if_match), _body(payload)
+    if payload.source.kind == "CAPTURE" and payload.source.detail_task_id is None:
+        data["source"].pop("detail_task_id", None)
     replay = market_opportunity_store.request_replay(opportunity_id, "sourcing_match", payload.request_id, data)
     if replay is not None:
         return APIResponse(data=replay, source="manual")
@@ -319,7 +327,15 @@ async def add_sourcing_match(opportunity_id: str, payload: SourcingMatchCreate, 
         raise RevisionConflict(revision, opportunity["revision"])
     from app.api.v1.candidates import _resolve_candidate_source, OfferUrlSource, CaptureOfferSource
     model = OfferUrlSource if payload.source.kind == "OFFER_URL" else CaptureOfferSource
-    verified = await _resolve_candidate_source(model(**payload.source.model_dump()))
+    verified = await _resolve_candidate_source(model(**payload.source.model_dump(exclude={"detail_task_id"})))
+    if payload.source.kind == "CAPTURE" and payload.source.detail_task_id:
+        from app.integrations.scraper_1688_client import scraper_1688
+        from app.services.sourcing_detail_observation import detail_observation
+        proof = detail_observation(await scraper_1688.get_crawl_run(payload.source.detail_task_id),
+            payload.source.detail_task_id, payload.source.capture_task_id, payload.source.offer_id)
+        if proof is None:
+            raise OpportunityError("DETAIL_SOURCE_UNVERIFIED", "商品详情与此列表采集及商品不匹配，或详情尚未完成", 422)
+        verified["detail_observation"] = proof
     result = market_opportunity_store.add_sourcing_match(opportunity_id, data, expected_revision=revision,
                                                         request_id=payload.request_id, verified_source=verified)
     return APIResponse(data=result, source="manual")

@@ -126,8 +126,8 @@ export default function OpportunityDemand({
     const optionalPrice = (name: string) => form.get(name) ? Number(form.get(name)) : null;
     const result = await write("/demand-evidence", {
       source: "amazon_badge", captured_at: new Date(`${form.get("date")}T00:00:00`).toISOString(),
-      amazon_badge: { asin: form.get("asin"), label: String(form.get("badge")).trim(),
-        regular_price_usd: optionalPrice("regular"), member_price_usd: optionalPrice("member") },
+      amazon_badge: { asin: form.get("asin"), label: String(form.get("badge")).trim() || null,
+        regular_price_usd: optionalPrice("regular"), member_price_usd: optionalPrice("member"), promo_price_usd: optionalPrice("promo") },
     });
     if (result) setMessage("Amazon 页面观测已保存。");
   }
@@ -148,9 +148,10 @@ export default function OpportunityDemand({
             <p key={record.evidence_id || record.demand_id} className="py-3 text-sm text-slate-700">
               {record.amazon_badge ? <>
                 <a className="text-primary-700 underline" href={record.source_reference} target="_blank" rel="noreferrer">{record.amazon_badge.asin}</a>
-                {` · 近月购买 ${record.amazon_badge.label}`}
+                {record.amazon_badge.label && ` · 近月购买 ${record.amazon_badge.label}`}
                 {record.amazon_badge.regular_price_usd != null && ` · 普通价 $${record.amazon_badge.regular_price_usd.toFixed(2)}`}
                 {record.amazon_badge.member_price_usd != null && ` · 会员价 $${record.amazon_badge.member_price_usd.toFixed(2)}`}
+                {record.amazon_badge.promo_price_usd != null && ` · 促销价 $${record.amazon_badge.promo_price_usd.toFixed(2)}`}
                 {` · ${new Date(record.captured_at).toLocaleDateString("zh-CN")} · 页面观测`}
               </> : <>{record.summary || marketMetricLabel(record.metric)} · {record.value ?? "定性"} · {dataModeLabel(record.data_mode)}</>}
               {record.period ? ` · 周期 ${record.period}` : " · 周期未知"}
@@ -180,7 +181,7 @@ export default function OpportunityDemand({
         资料来源
         <select className="field mt-1" value={source} onChange={(event) => { setSource(event.target.value); setMessage(""); setError(""); }}>
           <option value="manual">手工资料</option>
-          <option value="amazon_badge">Amazon 近月购买徽标</option>
+          <option value="amazon_badge">Amazon 商品页观测</option>
           <option value="market_import">已导入文件</option>
         </select>
       </label>
@@ -195,16 +196,17 @@ export default function OpportunityDemand({
           onSelect={(record, selectedMetric) => saveImported(record, selectedMetric)}
         /></>
       ) : source === "amazon_badge" ? <form onSubmit={savePurchaseBadge} className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
-        <p className="text-sm text-slate-600">填写商品页显示的购买区间下限（如 500+ 或 1K+）。此资料可用于核对当前热度。</p>
+        <p className="text-sm text-slate-600">填写页面看到的价格或购买徽标，例如 500+ 或 1K+。</p>
         {references.length === 0 ? <p className="text-sm text-amber-800">请先在「市场与竞品」添加参考商品。</p> : <>
           <label className="block text-sm">参考商品<select className="field mt-1" name="asin" required>
             {references.map(item => <option key={item.asin} value={item.asin}>{item.asin}{item.title ? ` · ${item.title}` : ""}</option>)}
           </select></label>
           <div className="grid gap-3 sm:grid-cols-2">
-            <label className="text-sm">近月购买徽标<input className="field mt-1" name="badge" placeholder="例如 500+" maxLength={14} pattern="[1-9][0-9]{0,8}(\.[0-9]{1,2})?[KkMm]?\+" required /></label>
+            <label className="text-sm">近月购买徽标<input className="field mt-1" name="badge" placeholder="例如 500+" maxLength={14} pattern="[1-9][0-9]{0,8}(\.[0-9]{1,2})?[KkMm]?\+" /></label>
             <label className="text-sm">观测日期<input className="field mt-1" name="date" type="date" required /></label>
             <label className="text-sm">普通价 USD（选填）<input className="field mt-1" name="regular" type="number" min="0.01" step="0.01" /></label>
             <label className="text-sm">会员价 USD（选填）<input className="field mt-1" name="member" type="number" min="0.01" step="0.01" /></label>
+            <label className="text-sm">促销价 USD（选填）<input className="field mt-1" name="promo" type="number" min="0.01" step="0.01" /></label>
           </div>
           <button className="btn-dark" type="submit" disabled={busy}>保存页面观测</button>
         </>}

@@ -21,12 +21,19 @@ async def startup(tmp_path, monkeypatch):
         yield client, runtime
 
 
-async def test_local_service_only_boots_once_when_two_requests_arrive_cold(startup, tmp_path, monkeypatch):
+@pytest.mark.parametrize("pinned_release", [False, True])
+async def test_local_service_only_boots_once_when_two_requests_arrive_cold(startup, tmp_path, monkeypatch, pinned_release):
     client, runtime = startup
     directory = tmp_path / "1688-scraper"
     directory.mkdir()
     (tmp_path / "product-scout").mkdir()
-    monkeypatch.setattr(supply_chain, "SCRAPER_DIR", directory)
+    configured = directory
+    if pinned_release:
+        release = tmp_path / "releases" / "current"
+        release.mkdir(parents=True)
+        configured = release / "1688-scraper"
+        configured.symlink_to(directory, target_is_directory=True)
+    monkeypatch.setattr(supply_chain, "SCRAPER_DIR", configured)
     processes = []
     probing_after_start = asyncio.Event()
     release_health = asyncio.Event()
@@ -63,6 +70,7 @@ async def test_local_service_only_boots_once_when_two_requests_arrive_cold(start
     def spawn(arguments, **kwargs):
         assert arguments[1:4] == ["-m", "uvicorn", "app.main:app"]
         assert kwargs["env"]["S1688_CDP_URL"] == "http://127.0.0.1:9222"
+        assert kwargs["stdout"].name == str(tmp_path / "product-scout" / "scraper.log")
         processes.append(arguments)
         return SimpleNamespace(pid=42, poll=lambda: None)
 

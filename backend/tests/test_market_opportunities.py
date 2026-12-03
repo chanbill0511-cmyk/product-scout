@@ -338,6 +338,14 @@ async def test_capture_match_validates_real_history_before_transaction_and_repla
     calls = []
     async def history(task_id):
         calls.append(task_id)
+        if task_id.startswith("detail_"):
+            return {"run": {"task_id": task_id, "status": "succeeded", "task_type": "enrich",
+                    "source_task_id": "fixture_capture" if task_id == "detail_valid" else "different_list",
+                    "selected_offer_id": "12345678", "enrichment_section": "detail"},
+                    "result": {"source": "real", "captured_at": "2026-12-03T13:13:33Z", "products": [{
+                    "offer_id": "12345678", "supplier": {"name": "Fixture supplier"},
+                    "price_range": {"min": 10.2, "max": 10.2, "unit": "元"}, "moq": 1,
+                    "quote_evidence": {"source": "sku_dom", "moq_explicit": True}}]}}
         return {"run": {"task_id": task_id, "status": "succeeded"},
                 "result": {"source": "real", "products": [{"offer_id": "12345678", "title": "Actual fixture offer"}]}}
     monkeypatch.setattr(scraper_1688, "get_crawl_run", history)
@@ -359,3 +367,16 @@ async def test_capture_match_validates_real_history_before_transaction_and_repla
         count = len(calls)
         repeated = await client.post(path, json=payload, headers=headers)
         assert repeated.json()["data"]["reused"] is True and len(calls) == count
+        revision = {"If-Match": str(response.json()["data"]["opportunity"]["revision"])}
+        attachment = {**payload, "request_id": "with-detail",
+                      "source": {**payload["source"], "detail_task_id": "detail_wrong"}}
+        rejected = await client.post(path, json=attachment, headers=revision)
+        assert rejected.status_code == 422
+        attachment["source"]["detail_task_id"] = "detail_valid"
+        captured = await client.post(path, json=attachment, headers=revision)
+        assert captured.status_code == 200, captured.text
+        draft = captured.json()["data"]["opportunity"]["sourcing_matches"][-1]
+        detail = draft["source_evidence"]["detail_observation"]
+        assert (detail["price"], detail["currency"], detail["moq"], draft["supplier_name"]) == (10.2, "CNY", 1, "Fixture supplier")
+        assert detail["observed_at"] == "2026-12-03T13:13:33+00:00"
+        assert not draft["quotes"] and not draft["is_supplier_verified"]

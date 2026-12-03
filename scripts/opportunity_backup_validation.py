@@ -106,7 +106,8 @@ def validate_pool_pricing(record, payloads):
                 "Opportunity pool pricing row scope is invalid")
     job = payloads.get(("opportunity_discovery_jobs", origin["job_id"]))
     if job:
-        original = job.get("result") or {}
+        original = next((item for item in [job.get("result") or {}, *job.get("pricing_prior_results", [])]
+                         if item.get("snapshot_id") == origin.get("snapshot_id")), {})
         success = ((original.get("components") or {}).get("competitive_summary") or {}).get("last_success") or {}
         source_rows = (success.get("payload") or {}).get("responses") or []
         verified = [source_rows[i] for i in success.get("valid_result_indices") or []
@@ -244,6 +245,12 @@ def validate_opportunity_ledger(payloads,revisions):
             if (match.get('source') or {}).get('kind')=='CAPTURE':
                 proof=match.get('source_evidence') or {}
                 require(match.get('capture_validated') is True and proof.get('offer_id')==match.get('offer_id') and proof.get('capture_task_id')==match['source'].get('capture_task_id') and proof.get('offer_url')==match['offer_url'],'Capture source proof mismatch')
+                if match["source"].get("detail_task_id"):
+                    detail = proof.get("detail_observation") or {}
+                    require(detail.get("task_id") == match["source"]["detail_task_id"]
+                            and detail.get("list_task_id") == match["source"]["capture_task_id"]
+                            and detail.get("offer_id") == match["offer_id"], "1688 detail source proof mismatch")
+                    timestamp(detail["observed_at"])
             for quote_id,quote in keyed(match.get('quotes'),'quote_id').items():
                 require(quote_id not in quotes and quote.get('match_id')==match['match_id'] and all(quote.get(key)==match.get(key) for key in ('concept_version_id','offer_id','scope')) and quote.get('variant')==match['variant']['name'],'Quote identity differs from frozen match')
                 quotes[quote_id]=quote
@@ -295,6 +302,11 @@ def validate_opportunity_ledger(payloads,revisions):
             require(scope_ok(context.get("scope"), identity) and (context.get("version_id") or "draft") == version_id
                     and (version_id == "draft" or version_id in versions), "Opportunity profit estimate scope mismatch")
             timestamp(screen["at"])
+        for key, estimate in value.get("profit_thresholds", {}).items():
+            context = estimate["context"]
+            require(scope_ok(context.get("scope"), identity) and (context.get("version_id") or "draft") == key
+                    and (key == "draft" or key in versions), "Opportunity cost threshold scope mismatch")
+            timestamp(estimate["at"])
         for series in value.get("demand_series", []):
             original = payloads.get(("market_imports", series.get("import_id")), {})
             require(scope_ok(series.get("scope"), identity) and original.get("keyword") == series["scope"]["keyword"]
@@ -314,6 +326,10 @@ def validate_opportunity_ledger(payloads,revisions):
         if operation == "profit_screen":
             require(entity == (record["input"].get("concept_version_id") or "draft")
                     and entity in opportunities[owner].get("profit_screens", {}), "Profit screen request target missing")
+            continue
+        if operation == "profit_threshold":
+            require(entity == (record["input"].get("concept_version_id") or "draft")
+                    and entity in opportunities[owner].get("profit_thresholds", {}), "Cost threshold request target missing")
             continue
         if operation == "demand_series":
             report = payloads.get(("market_imports", entity), {})

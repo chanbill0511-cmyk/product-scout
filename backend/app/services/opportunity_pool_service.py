@@ -7,7 +7,7 @@ from app.services.amazon_market_research_service import catalog_observations, di
 from app.services.market_import_service import MarketImportStore
 from app.services.market_opportunity_service import _key
 from app.services.opportunity_decision import DEMAND_MAX_AGE, US_MARKETPLACE_ID, _number, _price_observations, _timestamp
-from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
+from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs, pricing_records
 from app.services.opportunity_pool_evidence import pool_screening_evidence
 
 DEMAND_METRICS = {"SEARCH_VOLUME", "UNITS_SOLD", "CONVERSION_RATE"}
@@ -94,16 +94,17 @@ def _demand_observations(queue, scope, opportunity, now, allowed_asins):
 
 def _pool_prices(queue, catalog_job, pricing_job_ids, asins, now):
     jobs = [queue.pricing_result(catalog_job, job_id) for job_id in pricing_job_ids]
-    results = [job.get("result") or {} for job in jobs]
-    by_snapshot = {result.get("snapshot_id"): job["job_id"] for job, result in zip(jobs, results) if result}
+    pairs = [(job, result) for job in jobs for result in pricing_records(job)]
+    results = [result for _, result in pairs]
+    by_snapshot = {result.get("snapshot_id"): job["job_id"] for job, result in pairs}
     prices = _price_observations(results, catalog_job["scope"], set(asins), now, include_offer_points=True)
     for price in prices.values():
         if price.get("snapshot_id") in by_snapshot:
             price["pricing_job_id"] = by_snapshot[price["snapshot_id"]]
     rejected = {}
-    for job, result in zip(jobs, results):
-        requested = set(job["parameters"]["asins"]).intersection(asins)
+    for job, result in pairs:
         component = (result.get("components") or {}).get("competitive_summary") or {}
+        requested = set((component.get("inputs") or {}).get("asins", job["parameters"]["asins"])).intersection(asins)
         response = component.get("last_response") or component.get("last_success") or {}
         errors = {}
         for entry in (response.get("payload") or {}).get("responses") or []:

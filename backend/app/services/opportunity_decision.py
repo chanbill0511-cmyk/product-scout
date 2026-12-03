@@ -159,12 +159,21 @@ def build_opportunity_decision(opportunity, *, now=None):
         demand = {key: item.get(key) for key in ("evidence_id", "metric", "value", "period", "captured_at", "source_reference")}
         demand["state"] = ("positive" if item["value"] > 0 else "zero") if recent else "historical"
         break
+    if demand["state"] in {"unknown", "historical"}:
+        reference_asins = {item["asin"] for item in references}
+        badges = [(captured, badge["label"]) for item in opportunity["demand_evidence"]
+                  if item.get("scope") == scope and item.get("source") == "amazon_badge"
+                  and (badge := item.get("amazon_badge") or {}).get("label") and badge.get("asin") in reference_asins
+                  and (captured := _timestamp(item.get("captured_at"))) is not None
+                  and timedelta(0) <= now - captured <= timedelta(days=30)]
+        if badges:
+            demand["page_badge"] = max(badges)[1]
 
     fresh_prices = sum(row["price"]["state"] == "observed" for row in rows)
     if not opportunity.get("user_scenario"):
         next_step = "SCENARIO_UNKNOWN"
     elif demand["state"] in {"unknown", "historical"}:
-        next_step = "DEMAND_UNVERIFIED"
+        next_step = "DEMAND_TREND_MISSING" if demand.get("page_badge") else "DEMAND_UNVERIFIED"
     elif demand["state"] == "zero":
         next_step = "DEMAND_NOT_SUPPORTED"
     elif not rows:
@@ -179,7 +188,7 @@ def build_opportunity_decision(opportunity, *, now=None):
         status = "archived"
     elif opportunity.get("status") == "watch" or demand["state"] == "zero":
         status = "watch"
-    elif next_step in {"SCENARIO_UNKNOWN", "DEMAND_UNVERIFIED", "REFERENCES_MISSING", "COMPETITOR_PRICE_MISSING"}:
+    elif next_step in {"SCENARIO_UNKNOWN", "DEMAND_UNVERIFIED", "DEMAND_TREND_MISSING", "REFERENCES_MISSING", "COMPETITOR_PRICE_MISSING"}:
         status = "needs_evidence"
     else:
         status = "continue"

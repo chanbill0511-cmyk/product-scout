@@ -812,7 +812,7 @@ function SupplierCard({ s, keyword, captureTaskId, allowCandidate = false, onAdd
         </div>
 
         {allowCandidate && ((captureTaskId && s.offer_id) || s.product_url) ? <SourceCandidate compact observedSpecs={Array.isArray(s.specs) ? s.specs.filter(item => item && typeof item.name === "string" && typeof item.value === "string") : []} fallbackUrl={s.product_url} initialName={s.description || s.name} initialSource={captureTaskId && s.offer_id ? {kind:"CAPTURE",capture_task_id:captureTaskId,offer_id:s.offer_id} : {kind:"OFFER_URL",url:s.product_url!}} /> : null}
-        {allowCandidate && ((captureTaskId && s.offer_id) || s.product_url) && <OpportunityAttach captureTaskId={captureTaskId} offerId={s.offer_id} url={s.product_url} />}
+        {allowCandidate && ((captureTaskId && s.offer_id) || s.product_url) && <OpportunityAttach captureTaskId={captureTaskId} detailTaskId={detailResult?.status === "succeeded" ? detailResult.taskId : undefined} offerId={s.offer_id} url={s.product_url} />}
         {onEnrich && <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3"><p className="text-xs text-slate-600">按需补充当前商品；结果作为独立任务保存，不改变原始列表。剩余导航额度：{navigationRemaining ?? "未知"}。</p><div className="mt-2 flex flex-wrap gap-2"><button type="button" onClick={()=>onEnrich("detail")} disabled={enrichBusy || navigationRemaining === 0} className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:opacity-50">补充商品详情（最多 {plans?.detail_max ?? 1} 页）</button><button type="button" onClick={()=>onEnrich("store")} disabled={enrichBusy || navigationRemaining === 0} className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:opacity-50">补充店铺资料（最多 {plans?.store_max ?? 2} 页）</button></div>{detailResult && <div className="mt-2 text-xs text-slate-600"><p className="font-medium">独立详情结果 · {crawlStatusLabel({status:detailResult.status})}</p><p>MOQ：{detailResult.item.moq ?? "未取得，待核验"}（{evidenceLabel(detailResult.item.field_evidence?.moq)}） · 价格：{detailResult.item.price_rmb == null ? "未取得" : `¥${detailResult.item.price_rmb}`}（{evidenceLabel(detailResult.item.field_evidence?.price_rmb)}）</p>{detailResult.item.specs?.length ? <p>规格：{detailResult.item.specs.map(x=>`${x.name}：${x.value}`).join("；")}</p> : null}</div>}{storeResult && <div className="mt-2 text-xs text-slate-600"><p className="font-medium">独立店铺结果 · {crawlStatusLabel({status:storeResult.status})}</p><p>店铺：{storeResult.item.name || "未取得"} · 来源报告年限：{supplierYears(storeResult.item)}</p></div>}</div>}
         {/* ── 分隔线 ── */}
         <div className="border-t border-slate-200 my-2" />
@@ -1669,7 +1669,7 @@ export default function SupplyChainPage() {
                 1688 会话 · {siteLabels[siteSession.state || "unknown"] || "未知"}
                 {siteSession.observed_at && ` · ${formatSnapshotTime(siteSession.observed_at)} 观测`}
               </span>
-              <StartScraperService onReady={result=>{setScraperOnline(result.service_ready);setBrowserReady(result.browser_ready);setBudgetRefresh(n=>n+1);}} />
+              <StartScraperService serviceOnline={scraperOnline === true} onReady={result=>{setScraperOnline(result.service_ready);setBrowserReady(result.browser_ready);setBudgetRefresh(n=>n+1);}} />
               {profileEnrichment?.enabled && (
                 <span
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs ${
@@ -2526,7 +2526,7 @@ export default function SupplyChainPage() {
                 {loginOpening ? "正在打开登录会话…" : "打开1688登录/验证"}
               </button>}
               {errorCode && SCRAPER_SETTINGS_CODES.has(errorCode) && <Link href={errorCode === "INTEGRATION_DISABLED" ? "/settings#runtime-scraper_1688" : "/settings#scraper-control"} className="px-4 py-2 bg-slate-100 text-slate-700 rounded-lg text-sm hover:bg-slate-200">查看许可与额度</Link>}
-              {errorCode === "SCRAPER_SERVICE_UNAVAILABLE" && <StartScraperService onReady={result=>{setScraperOnline(result.service_ready);setBrowserReady(result.browser_ready);}} />}
+              {errorCode === "SCRAPER_SERVICE_UNAVAILABLE" && <StartScraperService serviceOnline={scraperOnline === true} onReady={result=>{setScraperOnline(result.service_ready);setBrowserReady(result.browser_ready);}} />}
             </div>
             {errorCode === "AUTH_REQUIRED" && <p className="mt-3 text-xs text-amber-800">完成验证后仍需等待冷却结束；系统不会自动清除冷却或重试。</p>}
           </div>

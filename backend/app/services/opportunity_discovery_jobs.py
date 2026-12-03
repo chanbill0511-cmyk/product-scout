@@ -5,20 +5,54 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from app.services.amazon_market_research_service import (
-    catalog_observations, catalog_quantities, digest, normalize_references, now, valid_catalog_items,
+    catalog_observations, catalog_quantities, digest, normalize_references, now, pricing_retry_seconds, valid_catalog_items,
 )
 from app.services.amazon_research_jobs import AmazonResearchJobs, ResearchJobError, TERMINAL
 from app.services.integration_runtime_service import AMAZON_SP, integration_runtime
 from app.services.market_opportunity_service import CATALOG_DISCOVERIES, _key
 from app.services.opportunity_discovery import archive_catalog
+from app.services.opportunity_decision import pricing_response_rows, US_MARKETPLACE_ID
 
 DISCOVERY_JOBS = "opportunity_discovery_jobs"
 REQUESTS = "opportunity_discovery_requests"
 MAX_CATALOG_PAGES = 3
+# Amazon getCompetitiveSummary default usage plan: 0.033 requests/sec, burst one.
+PRICING_INTERVAL = 31
+MAX_PRICING_RETRIES = 3
+
+
+def pricing_records(job):
+    return [record for record in [*job.get("pricing_prior_results", []), job.get("result")] if record]
+
+
+def pricing_rate_limit(record, asins):
+    component = (record.get("components") or {}).get("competitive_summary") or {}
+    attempt = component.get("last_attempt") or {}
+    if attempt.get("error_code") == "HTTP_429":
+        return asins, attempt.get("retry_after_seconds") or 0
+    response = component.get("last_response") or {}
+    throttled = set()
+    delay = 0
+    for row in (response.get("payload") or {}).get("responses") or []:
+        if not isinstance(row, dict):
+            continue
+        request, body = row.get("request") or {}, row.get("body") or {}
+        asin = request.get("asin") or body.get("asin")
+        market = request.get("marketplaceId") or body.get("marketplaceId")
+        if (asin in asins and market == US_MARKETPLACE_ID and body.get("asin", asin) == asin
+                and body.get("marketplaceId", market) == market and (row.get("status") or {}).get("statusCode") == 429):
+            throttled.add(asin)
+            headers = row.get("headers")
+            if isinstance(headers, dict):
+                for key, value in headers.items():
+                    if key.lower() == "retry-after":
+                        delay = max(delay, pricing_retry_seconds(value) or 0)
+    return throttled, delay
 
 
 class OpportunityDiscoveryJobs(AmazonResearchJobs):
     namespace = DISCOVERY_JOBS
+    pricing_interval = PRICING_INTERVAL
 
     def submit_discovery(self, owner, keyword, asins, request_id, *, expand_from=None):
         keyword = _key(keyword)
@@ -167,6 +201,55 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
             self._wake.set()
         return self.public(record)
 
+    def queued_jobs(self, tx):
+        records = [row.payload for row in tx.list(self.namespace)]
+        cooldowns = {}
+        for row in records:
+            until = row.get("pricing_next_at")
+            if until:
+                scope = digest([row["credential_generation"], row["account_scope"]])
+                cooldowns[scope] = max(until, cooldowns.get(scope, ""))
+        stamp = now()
+        return [row for row in records if row["status"] == "queued" and (
+            row["operation"] != "pricing" or max(row.get("retry_not_before") or "",
+                cooldowns.get(digest([row["credential_generation"], row["account_scope"]]), "")) <= stamp
+        )]
+
+    async def collect_job(self, job, checkpoint):
+        if job["operation"] != "pricing":
+            return await super().collect_job(job, checkpoint)
+        asins = job.get("pricing_retry_asins") or job["parameters"]["asins"]
+        return await self.service.research("pricing", {"asins": asins}, job["scope"], on_component=checkpoint,
+                                           managed_pricing=True)
+
+    def has_observations(self, job, checkpoint):
+        return super().has_observations(job, checkpoint) or any(
+            item.get("observed_at") for item in job.get("pricing_prior_results", []))
+
+    def finish_collection(self, job, result, used):
+        if job["operation"] != "pricing":
+            return super().finish_collection(job, result, used)
+        requested = set(job.get("pricing_retry_asins") or job["parameters"]["asins"])
+        retry, delay = pricing_rate_limit(result, requested)
+        stamp = datetime.now(timezone.utc)
+        wait = max(self.pricing_interval, delay)
+        # Enforce the seller's cooldown even when this job has exhausted its retries.
+        cooldown = (stamp + timedelta(seconds=min(wait, 86400 * 7))).isoformat()
+        prior = job.get("pricing_prior_results", [])
+        if (retry and len(prior) < MAX_PRICING_RETRIES and used < job["max_attempts"]
+                and (stamp + timedelta(seconds=wait)) < datetime.fromisoformat(job["created_at"]) + timedelta(hours=1)):
+            self._patch(job["job_id"], status="queued", phase="retry_wait", attempts_used=used, error_code="HTTP_429",
+                        retry_not_before=cooldown, pricing_next_at=cooldown, pricing_retry_asins=sorted(retry),
+                        pricing_prior_results=[*prior, result], result=None)
+            return
+        all_requested = set(job["parameters"]["asins"])
+        observed = {asin for item in [*prior, result]
+                    for asin, _, _ in pricing_response_rows(item["components"]["competitive_summary"], all_requested)}
+        status = "succeeded" if observed == all_requested else "partial" if observed else "failed"
+        self._patch(job["job_id"], status=status, phase="finished", finished_at=now(), attempts_used=used,
+                    pricing_next_at=cooldown if used > job.get("attempts_used", 0) or retry else None,
+                    retry_not_before=None, error_code="HTTP_429" if retry else None)
+
     def keyword_catalog(self, owner, job_id, *, tx=None, allow_asins=False):
         if tx is None:
             with self.db.read() as read:
@@ -266,6 +349,9 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
     def public(row):
         value = AmazonResearchJobs.public(row)
         value.pop("owner", None)
+        value.pop("pricing_next_at", None)
+        value.pop("pricing_retry_asins", None)
+        value.pop("pricing_prior_results", None)
         if "page_token" in value.get("parameters", {}):
             value["parameters"].pop("page_token")
         if (value["phase"] == "collected" and value["status"] in {"succeeded", "partial"}

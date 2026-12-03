@@ -24,6 +24,7 @@ async def pool(research, monkeypatch):
     client, runtime, calls, store, _, service, _, account = research
     monkeypatch.setattr(discovery, "integration_runtime", runtime)
     queue = discovery.OpportunityDiscoveryJobs(store.db.path, store=store, service=service, client=client)
+    queue.pricing_interval = 0
     await client._client.aclose()
     fixture = deepcopy(FIXTURE["catalog"])
     template = deepcopy(fixture["items"][0])
@@ -216,6 +217,57 @@ async def test_pool_pricing_is_scoped_idempotent_and_keeps_partial_observations(
     assert len(calls) == 3 and len(store.list_opportunities()) == 1
 
 
+async def test_pricing_jobs_wait_for_retry_after_and_only_requery_throttled_asins(pool, monkeypatch):
+    from test_opportunity_backup_integration import backup_module
+
+    queue, store, _, _ = pool
+    queue.pricing_interval = 31
+    catalog = await run_lookup(queue)
+    original = queue.client.get_competitive_summary_official
+    requests = []
+
+    async def throttle_once(asins, *args, **kwargs):
+        requests.append(asins)
+        response = await original(asins, *args, **kwargs)
+        if len(requests) == 1:
+            row = next(row for row in response["responses"] if row["request"]["asin"] == ASINS[1])
+            row.update(status={"statusCode": 429}, headers={"Retry-After": "45"})
+            response.response_metadata["valid_result_indices"] = queue.client._valid_pricing_indices(response, asins)
+        return response
+
+    monkeypatch.setattr(queue.client, "get_competitive_summary_official", throttle_once)
+    first = queue.submit_pricing("owner", catalog["job_id"], list(ASINS[:2]), "rate-limit")
+    queued = await queue.run_one(first["job_id"])
+    assert queued["status"] == "queued"
+    retry = datetime.fromisoformat(queued["retry_not_before"])
+    started = datetime.fromisoformat(queued["updated_at"])
+    assert timedelta(seconds=44) <= retry - started <= timedelta(seconds=45)
+    previous = discovery.pricing_records(queue._get(first["job_id"]))[0]
+    second = queue.submit_pricing("owner", catalog["job_id"], [ASINS[2]], "next-pricing")
+    assert await queue.run_one(second["job_id"]) is None
+    assert queue.peek_queued() is None
+    other = await run_lookup(queue, request="catalog-during-cooldown")
+    assert other["status"] == "succeeded"
+
+    monkeypatch.setattr(discovery, "now", lambda: retry.isoformat())
+    assert queue.peek_queued()["job_id"] == first["job_id"]
+    done = await queue.run_one(first["job_id"])
+    assert done["status"] == "succeeded" and done["attempts_used"] == 2
+    assert requests == [list(ASINS[:2]), [ASINS[1]]]
+    result = read_pool("owner", catalog["job_id"], pricing_job_id=first["job_id"], queue=queue)
+    prices = {item["asin"]: item["price"] for group in result["groups"] for item in group["references"]}
+    assert prices[ASINS[0]]["offer_points_usd"] == [25]
+    assert prices[ASINS[0]]["observed_at"] == previous["observed_at"]
+    assert prices[ASINS[1]]["offer_points_usd"] == [15, 35]
+    selection = {"kind": "catalog", "result_id": catalog["catalog"]["result_id"], "asins": list(ASINS[:2]),
+                 "discovery_job_id": catalog["job_id"], "pricing_job_id": first["job_id"]}
+    opportunity = store.create({"keyword": KEYWORD, "selection": selection}, request_id="save-prices",
+                               catalog_owner="owner", queue=queue)["opportunity"]
+    snapshots = [row for row in opportunity["research_results"] if row.get("pool_pricing_origin")]
+    assert {tuple(row["reference_asins"]) for row in snapshots} == {(ASINS[0],), (ASINS[1],)}
+    backup_module().inspect_database(store.db.path)
+
+
 async def test_pool_uses_reproducible_exact_keyword_demand_and_distinguishes_zero(pool, tmp_path):
     from app.services.market_import_service import MarketImportStore
 
@@ -403,11 +455,24 @@ async def test_pool_creates_from_matching_job_and_handles_http_revision_contract
     monkeypatch.setattr(discovery, "opportunity_discovery_jobs", queue)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         base = "/api/v1/opportunities"
-        created = await client.post(base, json={"keyword": KEYWORD, "selection": selection, "request_id": "new-from-pool"})
+        payload = {"keyword": KEYWORD, "user_scenario": "home storage", "selection": selection, "request_id": "new-from-pool",
+                   "page_observation": {"captured_at": datetime.now(timezone.utc).isoformat(),
+                   "amazon_badge": {"asin": ASINS[1], "label": "1k+", "regular_price_usd": 24.99,
+                                    "member_price_usd": 22.99, "promo_price_usd": 20.99}}}
+        invalid = await client.post(base, json={**payload, "selection": {**selection, "asins": [ASINS[0]]}})
+        assert invalid.status_code == 422
+        created = await client.post(base, json=payload)
         assert created.status_code == 200, created.text
         value = created.json()["data"]["opportunity"]
         assert len(value["references"]) == 1
         assert value["research_results"][0]["discovery_job_id"] == catalog["job_id"]
+        assert len(value["demand_evidence"]) == 1
+        assert value["demand_evidence"][0]["amazon_badge"]["promo_price_usd"] == 20.99
+        assert not value["demand_evidence"][0]["is_demand_evidence"]
+        assert value["decision_analysis"]["demand"] == {"state": "unknown", "page_badge": "1K+"}
+        assert value["decision_analysis"]["next_step"] == "DEMAND_TREND_MISSING"
+        replay = await client.post(base, json=payload)
+        assert replay.status_code == 200 and replay.json()["data"]["reused"]
         path = f"{base}/{value['opportunity_id']}/catalog-selection"
         payload = {"discovery_job_id": catalog["job_id"], "asins": [ASINS[2]], "request_id": "add-more"}
         absent = await client.post(path, json=payload)

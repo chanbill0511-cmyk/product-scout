@@ -2,6 +2,8 @@
 from __future__ import annotations
 import asyncio
 import hashlib
+import math
+from email.utils import parsedate_to_datetime
 import json
 import re
 import uuid
@@ -88,6 +90,17 @@ def catalog_observations(record):
     return list(items.values())
 
 
+def pricing_retry_seconds(value):
+    try:
+        delay = float(value)
+    except (ValueError, TypeError):
+        try:
+            delay = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return max(0, delay) if math.isfinite(delay) else None
+
+
 class ResearchCheckpointError(RuntimeError):
     pass
 
@@ -122,7 +135,7 @@ class AmazonMarketResearchService:
                 blocking_reason='SELLER_ID_REQUIRED' if operation=='restrictions' and not account.get('seller_id') else None,
                 last_attempt=saved.get('last_attempt'),last_success=saved.get('last_success')))
         return dict(marketplace='US',currency='USD',operations=result)
-    async def research(self,operation,parameters,scope,*,on_component=None):
+    async def research(self,operation,parameters,scope,*,on_component=None,managed_pricing=False):
         if operation not in OPERATIONS:raise ValueError('Unsupported research operation')
         generation=self.client.credential_scope;account=self.account()
         record=dict(schema='amazon_market_research.v1',snapshot_id=str(uuid.uuid4()),operation=operation,scope=deepcopy(scope),
@@ -193,6 +206,10 @@ class AmazonMarketResearchService:
                         guard();code=sp_api_error_code(exc)
                         component.update(status='forbidden' if code=='HTTP_403' else 'rate_limited' if code=='HTTP_429' or 'BUDGET' in code else 'failed',
                             last_attempt=dict(at=now(),attempted=False if isinstance(exc,RuntimeDenied) else None,status='failed',error_code=code))
+                        if code == 'HTTP_429' and managed_pricing:
+                            response = getattr(exc, "response", None)
+                            if response is not None:
+                                component['last_attempt']['retry_after_seconds'] = pricing_retry_seconds(response.headers.get("Retry-After"))
                         capability_key='cap:'+digest([operation,generation,account]);prior=self._cache(capability_key) or {}
                         self._store(capability_key,dict(schema='amazon_research_cache.v1',cache_identity=[operation,generation,account],record_type='capability',operation=operation,capability='error',
                             last_success=prior.get('last_success'),last_attempt=deepcopy(component['last_attempt'])))
@@ -207,7 +224,8 @@ class AmazonMarketResearchService:
                 record['pagination']=deepcopy(payload.get('pagination') or {})
                 record['api_result_total']=payload.get('numberOfResults');record['result_count']=len(record['references'])
         elif operation=='pricing':
-            await collect('competitive_summary',parameters,lambda:self.client.get_competitive_summary_official(parameters['asins']),timedelta(minutes=15))
+            await collect('competitive_summary',parameters,lambda:self.client.get_competitive_summary_official(parameters['asins'],
+                **({'single_attempt': True} if managed_pricing else {})),timedelta(minutes=15))
         elif operation=='fees':
             await collect('product_fees',parameters,lambda:self.client.get_product_fees_official(parameters['quotes']),timedelta(days=1))
         elif operation=='restrictions':
