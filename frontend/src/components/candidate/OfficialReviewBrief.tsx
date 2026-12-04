@@ -1,9 +1,24 @@
 import { ArrowUpRight, ChevronDown, ClipboardCheck } from "lucide-react";
-import type { CloudInsights, Finding, OfficialReport, StudySection, TopicRow } from "./OfficialReviewDetails";
-import { cloudLead, currentFeedback, feedbackHighlights, metricText, painPointStrength, studySections, themePerformance, type MentionRow } from "./officialReviewPresentation";
+import type { BuyerSummary, CloudInsights, Finding, OfficialReport, StudySection, TopicRow } from "./OfficialReviewDetails";
+import { buyerFeedbackSummary, currentFeedback, feedbackHighlights, metricText, painPointStrength, studySections, themePerformance, type MentionRow } from "./officialReviewPresentation";
 import styles from "./OfficialReviewBrief.module.css";
 
 type Evidence = (ids: string[], snippets?: string[]) => void;
+
+export function BuyerFeedbackOverview({ report, evidence }: { report: OfficialReport; evidence: (summary: BuyerSummary) => void }) {
+  const summary = buyerFeedbackSummary(report);
+  return <section className={styles.reader} aria-label="买家反馈摘要">
+    <h3>买家反馈摘要</h3>
+    {summary.claims?.length ? summary.claims.map(claim => <div key={claim.sentiment} className={styles.excerpt}>
+      <h4>{claim.text}</h4>
+      <blockquote lang="en">{claim.excerpt}</blockquote>
+    </div>) : <p>{summary.text}</p>}
+    {!!summary.refs.length && <button className={styles.evidence} type="button"
+      onClick={() => evidence(summary)}>
+      核对摘要依据 <ArrowUpRight size={14} aria-hidden="true" />
+    </button>}
+  </section>;
+}
 
 function MentionColumn({ rows, maximum, title, evidence, negative = false }: {
   rows: MentionRow[]; maximum: number; title: string; evidence?: Evidence; negative?: boolean;
@@ -87,23 +102,12 @@ function ThemePerformance({ report, evidence }: { report: OfficialReport; eviden
 }
 
 export function OfficialReviewBrief({ report, cloud, evidence }: { report: OfficialReport; cloud: CloudInsights; evidence?: Evidence }) {
-  const lead = cloudLead(cloud);
-  if (!lead) return null;
   const { positive, negative, maximum } = feedbackHighlights(report);
   const painPoints = currentFeedback(report).filter(row => row.sentiment === "negative").slice(0, 6);
   return <section className={styles.brief}>
-    <div className={styles.hero}>
-      <div className={styles.lead}>
-        <h3>{cloud.version === 3 ? "DeepSeek 多维评论报告" : "DeepSeek 深度分析"}</h3>
-        <p className={styles.takeaway}>{lead.title}</p>
-        {lead.observation && <p className={styles.deck}>{lead.observation}</p>}
-        <p className={styles.model}>{cloud.model}{cloud.partial ? " · 已保留可核对内容" : ""}</p>
-      </div>
-      <div className={styles.priority}>
-        <span>{lead.decision ? "样品怎么定" : lead.action ? "优先验什么" : "目前的解释"}</span>
-        <p>{lead.decision || lead.action || lead.hypothesis}</p>
-        {evidence && lead.refs.length > 0 && <button type="button" onClick={() => evidence(lead.refs)}>核对首要判断 <ArrowUpRight size={15} aria-hidden="true" /></button>}
-      </div>
+    <div className={styles.sectionTitle}>
+      <h3>{cloud.version === 3 ? "DeepSeek 多维分析" : "DeepSeek 深度分析"}</h3>
+      <p>{cloud.model}{cloud.partial ? " · 已保留可核对内容" : ""}</p>
     </div>
     <section className={styles.feedback}>
       <div className={styles.sectionTitle}>

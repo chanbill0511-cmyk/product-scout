@@ -1,4 +1,4 @@
-import type { CloudInsights, OfficialReport, StudySection, TopicRow } from "./OfficialReviewDetails";
+import type { BuyerClaim, BuyerSummary, CloudInsights, OfficialReport, StudySection, TopicRow } from "./OfficialReviewDetails";
 
 export type MentionRow = TopicRow & { mentions: number };
 
@@ -21,6 +21,33 @@ export function feedbackHighlights(report: OfficialReport) {
   const positive = ranked.filter(row => row.sentiment === "positive").slice(0, 4);
   const negative = ranked.filter(row => row.sentiment === "negative").slice(0, 4);
   return { positive, negative, maximum: Math.max(1, ...positive.map(row => row.mentions), ...negative.map(row => row.mentions)) };
+}
+
+export function buyerFeedbackSummary(report: OfficialReport): BuyerSummary {
+  if (report.buyer_summary?.claims?.length && report.buyer_summary.claims.every(claim => claim.excerpt)) {
+    return report.buyer_summary;
+  }
+  const current = currentFeedback(report);
+  const rows = ["positive", "negative"].map(sentiment => {
+    const sameDirection = current.filter(row => row.sentiment === sentiment);
+    return sameDirection[0];
+  }).filter((row): row is TopicRow => Boolean(row));
+  const sentences = rows.map(row => {
+    return `Amazon 返回了「${row.label}」的${row.sentiment === "negative" ? "负向线索" : "正向主题"}。`;
+  });
+  return { text: sentences.join("") || "当前暂无可归纳的商品反馈。", refs: rows.map(row => row.id),
+    snippet_refs: [] };
+}
+
+export function summaryReferences(report: OfficialReport, claim: BuyerClaim) {
+  const seen = new Set<string>();
+  return (report.topics || []).filter(topic => !topic.historical && claim.refs.includes(topic.id))
+    .flatMap(topic => topic.sources.filter(source => !source.historical)
+      .flatMap(source => (source.review_snippets || []).flatMap(snippet => {
+        if (!claim.snippet_refs.includes(snippet.id) || seen.has(snippet.id)) return [];
+        seen.add(snippet.id);
+        return [{ topic, source, snippet }];
+      })));
 }
 
 export function cloudLead(cloud?: CloudInsights | null) {

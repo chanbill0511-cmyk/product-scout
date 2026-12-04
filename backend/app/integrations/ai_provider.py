@@ -37,7 +37,7 @@ class ModelConfig:
 
 @dataclass(frozen=True)
 class LocalOllamaConfig:
-    model: str = "qwen2.5:7b"
+    model: str = "qwen3.5:9b"
     api_base: str = "http://localhost:11434/v1"
 
 

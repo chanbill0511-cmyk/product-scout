@@ -59,7 +59,7 @@ test("standalone review link uses the visible eligible reference and works witho
   assert.equal(link([]), "/review-analyzer");
 });
 
-test("review exports identify the edition and put referenced decisions before evidence tables", () => {
+test("the review reader and exports show supported experiences before validation advice", () => {
   const presentation = load("components/candidate/officialReviewPresentation.ts");
   const brief = load("components/candidate/OfficialReviewBrief.tsx", {
     "./officialReviewPresentation": presentation,
@@ -75,11 +75,16 @@ test("review exports identify the edition and put referenced decisions before ev
     "./OfficialReviewDetails": details, "./officialReviewPresentation": presentation,
   });
   const decision = { kind: "设计取舍", title: "先核对尺寸适配", hypothesis: "格内净宽可能限制取放", action: "试装常用物件", decision: "拿取受阻时调整格位", refs: ["fit"] };
+  const shelf = { id: "store", label: "收纳整理", sentiment: "positive", mentions: 10,
+    insight: "有买家用它收纳大瓶洗发水。", action: "放进常用大瓶后检查拿取空间。",
+    snippet_refs: ["clip"], sources: [{ evidence_id: "buyer-evidence", index: 0, review_snippets: [{ id: "clip" }] }] };
   const report = { asin: "B000000001", snapshot_id: "fixture", summary: "保留分类收纳", statuses: {},
+    buyer_summary: { text: "旧模型把刷子写成了牙刷", refs: ["store", "fit"], snippet_refs: ["clip", "fit-clip"] },
     topics: [
-      { id: "fit", label: "整体尺寸", sentiment: "negative", mentions: 1, sources: [{ evidence_id: "archive-source", index: 2 }] },
+      { id: "fit", label: "整体尺寸", sentiment: "negative", mentions: 1,
+        insight: "无证据的句子", sources: [{ evidence_id: "archive-source", index: 2, review_snippets: [{ id: "fit-clip" }] }] },
       { id: "size", label: "整体尺寸", sentiment: "positive", mentions: 8, sources: [] },
-      { id: "store", label: "收纳整理", sentiment: "positive", mentions: 10, sources: [] },
+      shelf,
       { id: "old", label: "历史提及", sentiment: "positive", historical: true, mentions: 100, sources: [] },
       { id: "unknown", label: "缺少计数", sentiment: "negative", mentions: null, sources: [] },
     ],
@@ -101,6 +106,8 @@ test("review exports identify the edition and put referenced decisions before ev
   assert.match(enhanced, /^# 官方评论报告 · DeepSeek 多维分析/);
   assert.match(enhanced, /验完怎么决定　拿取受阻时调整格位/);
   assert.match(enhanced, /整体尺寸（负向，archive-source#3）/);
+  assert.match(enhanced, /收纳整理.*正向主题.*整体尺寸.*负向线索/);
+  assert.doesNotMatch(enhanced, /无证据的描述|无证据的句子|牙刷/);
   const quick = enhanced.split("## 用户反馈分布")[1].split("## 差评痛点")[0];
   assert.match(quick, /\| 正向 \| 收纳整理 \| 10 \|/);
   assert.match(quick, /\| 负向 \| 整体尺寸 \| 1 \|/);
@@ -121,4 +128,31 @@ test("review exports identify the edition and put referenced decisions before ev
   assert.match(html, /正负反馈并存/);
   assert.match(html, /用户任务/);
   assert.doesNotMatch(html, /历史提及/);
+  const overview = renderToStaticMarkup(React.createElement(brief.BuyerFeedbackOverview, { report, evidence() {} }));
+  assert.match(overview, /买家反馈摘要/);
+  assert.match(overview, /核对摘要依据/);
+  assert.match(overview, /收纳整理.*正向主题.*整体尺寸.*负向线索/);
+  assert.doesNotMatch(overview, /洗发水|牙刷|无证据的句子|检查拿取空间/);
+
+  const claims = [
+    { text: "正向主题：收纳整理", excerpt: "The bottle fits next to the brush.", sentiment: "positive", refs: ["store"], snippet_refs: ["clip"] },
+    { text: "负向主题：整体尺寸", excerpt: "The rack slides on wet surfaces.", sentiment: "negative", refs: ["fit"], snippet_refs: ["fit-clip"] },
+  ];
+  const sourceReport = { ...report, buyer_summary: { ...report.buyer_summary, text: "正向主题：收纳整理。负向主题：整体尺寸。", claims },
+    topics: report.topics.map(row => ({ ...row, sources: row.sources.map(source => ({ ...source,
+      observed_at: "2026-12-02",
+      review_snippets: (source.review_snippets || []).map(snippet => ({ ...snippet, text: claims.find(claim => claim.snippet_refs.includes(snippet.id))?.excerpt }))
+        .concat({ id: "unselected", text: "Unrelated excerpt" }),
+    })) })) };
+  const citations = renderToStaticMarkup(React.createElement(details.BuyerSummarySources, {
+    report: sourceReport, claims, showAll() {},
+  }));
+  assert.match(citations, /正向主题：收纳整理.*The bottle fits next to the brush[.].*负向主题：整体尺寸.*The rack slides on wet surfaces[.]/);
+  const reader = renderToStaticMarkup(React.createElement(brief.BuyerFeedbackOverview, { report: sourceReport, evidence() {} }));
+  assert.match(reader, /正向主题：收纳整理.*<blockquote lang="en">The bottle fits next to the brush[.]<\/blockquote>/);
+  assert.doesNotMatch(citations, /Unrelated excerpt/);
+  const claimExport = officialReviewMarkdown(sourceReport, [], cloud);
+  assert.ok(claimExport.indexOf("> The bottle fits next to the brush.") < claimExport.indexOf("## 验证建议与洞察"));
+  assert.match(claimExport, /来源　buyer-evidence#1/);
+  assert.match(claimExport, /来源　archive-source#3/);
 });

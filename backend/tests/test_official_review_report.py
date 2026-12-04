@@ -8,7 +8,7 @@ from app.services import official_review_reports as reports
 from app.services.opportunity_review_insights import _review_trends, _topic_details, US_MARKETPLACE_ID
 from app.core.selection_db import SelectionDB
 
-ASIN = "B0FYLYCM5X"
+ASIN = "B000000002"
 
 
 def feedback(snapshot="first"):
@@ -63,35 +63,168 @@ async def test_legacy_report_upgrades_from_archive_and_cites_actual_snippets(mon
     db = SelectionDB(tmp_path / "reports.sqlite3")
     review, authority = feedback(), ["credential", {}]
     item = {"id": "fragment", "text": "The tall bottle fits next to the brush.", "subtopic": "Bottle clearance"}
+    negative = {"id": "negative-fragment", "text": "Tipped when I pulled the brush out.", "subtopic": "Base stability"}
     review["topics"][0]["review_snippets"] = [item]
     review["topics"][1]["review_snippets"] = [item]
+    review["topics"][2]["review_snippets"] = [negative]
     review["topics"][-1]["review_snippets"] = [{**item, "text": "Different ASIN, unrelated evidence"}]
-    identity = reports._identity("owner", authority, review)
+    identity = reports._identity("owner", authority, review, model=reports.LEGACY_REPORT_MODEL)
+    current_identity = reports._identity("owner", authority, review)
+    assert current_identity != identity
+    topic = reports._rows(review)[0]
+    legacy = {"id": topic["id"], "label": "收纳与使用", "insight": "片段提到高瓶可放在刷具旁。",
+              "hypothesis": "格内余量可能影响能否同时放入。", "action": "同格试摆高瓶和刷具。", "snippet_refs": ["fragment"]}
     with db.write() as tx:
-        tx.insert(reports.NAMESPACE, identity, {"interpretation": {"mode": "ai", "model_state": "complete"}}, created_at="2026-11-29")
+        tx.insert(reports.NAMESPACE, reports._snippet_identity(identity, version=1),
+                  {"interpretation": {"mode": "ai", "model_state": "complete", "snippet_input_count": 1,
+                                      "interpretations": [legacy]}}, created_at="2026-11-29")
     original = reports.read_report(db, "owner", authority, review)
+    assert original["report_id"] == identity
     assert original["mode"] == "ai" and original["snippet_analysis"]["pending"]
-    assert not original["insights"]["snippets"]
+    assert original["topics"][0]["feedback_label"] == legacy["label"]
     calls = []
 
     async def interpret(facts):
         calls.append(facts)
         related = next(row for row in facts if row["snippets"])
+        alternate = next(row for row in facts if row["sentiment"] == "negative" and row["snippets"])
         assert len(related["snippets"]) == 1 and "Different ASIN" not in str(facts)
         clue = related["snippets"][0]
         assert clue["text"] == item["text"]
-        item_output = {"id": related["id"], "label": "收纳", "insight": "片段提到高瓶可放在刷具旁。",
+        item_output = {"id": related["id"], "label": "高瓶和刷具能放在一起", "insight": "片段提到高瓶可放在刷具旁。",
                        "hypothesis": "格内余量可能影响能否同时放入。", "action": "同格试摆高瓶和刷具，核对拿取余量。"}
-        return {"items": [{**item_output, "support": ["R999"]}, {**item_output, "support": [clue["id"]]}]}
+        problem = alternate["snippets"][0]["id"]
+        summary = {"positive": [clue["id"]], "negative": [problem]}
+        swapped = {"summary": {**summary, "negative": [clue["id"]]}}
+        assert reports._summary_inputs(swapped, {related["id"]: {clue["id"]: item["id"]},
+                                                 alternate["id"]: {problem: negative["id"]}}, [related, alternate]) == {
+            "positive": [related["id"], item["id"]],
+        }
+        return {"summary": summary, "items": [{**item_output, "support": [problem]}, {**item_output, "support": [clue["id"]]}]}
 
     monkeypatch.setattr(reports, "external_calls_disabled", lambda: False)
     monkeypatch.setattr(reports, "local_interpret", interpret)
     upgraded = await reports.generate_report(db, "owner", authority, review)
     assert upgraded["report_id"] == original["report_id"]
-    assert upgraded["snippet_analysis"] == {"available": 1, "analyzed": 1, "pending": False}
+    assert upgraded["snippet_analysis"] == {"available": 2, "analyzed": 2, "pending": False}
     assert upgraded["insights"]["snippets"][0]["snippet_refs"] == ["fragment"]
+    assert upgraded["topics"][0]["feedback_label"] == "高瓶和刷具能放在一起"
+    assert upgraded["topics"][0]["label"] == "收纳整理"
+    assert not upgraded["topics"][1].get("feedback_label")
+    assert upgraded["buyer_summary"] == {
+        "text": "正向主题：收纳整理。负向主题：稳定性。",
+        "refs": [row["id"] for row in upgraded["topics"][:2]],
+        "snippet_refs": ["fragment", "negative-fragment"],
+        "claims": [
+            {"text": "正向主题：收纳整理", "sentiment": "positive", "excerpt": item["text"],
+             "refs": [upgraded["topics"][0]["id"]], "snippet_refs": ["fragment"]},
+            {"text": "负向主题：稳定性", "sentiment": "negative", "excerpt": negative["text"],
+             "refs": [upgraded["topics"][1]["id"]], "snippet_refs": ["negative-fragment"]},
+        ],
+    }
+    assert upgraded["buyer_summary"] == original["buyer_summary"]
+    assert cloud_input(upgraded) == cloud_input(original)
     assert item["text"] not in str(cloud_input(upgraded))
     assert await reports.generate_report(db, "owner", authority, review) == upgraded
+    assert len(calls) == 1
+
+
+def test_local_context_shares_space_between_positive_and_negative_topics():
+    review = feedback()
+    review["topics"][0]["review_snippets"] = [{"id": str(i), "text": str(i) + "x" * 350, "subtopic": ""} for i in range(80)]
+    review["topics"][2]["review_snippets"] = [{"id": "negative", "text": "Falls off when used.", "subtopic": ""}]
+    facts, allowed, count = reports._model_input(reports._render(review))
+    positive, negative = facts[:2]
+    assert 2 < count < 81
+    assert positive["sentiment"] == "positive" and negative["sentiment"] == "negative"
+    assert len(positive["snippets"]) > 1 and allowed[negative["id"]] == {"R2": "negative"}
+
+
+def test_summary_preserves_original_action_object_and_condition_without_the_model():
+    data = feedback()
+    data["topics"][0]["review_snippets"] = [
+        {"id": "generic", "text": "Nice, great product!", "subtopic": ""},
+        {"id": "use", "text": "When I store a tall bottle beside the brush, it fits and stays upright.", "subtopic": ""},
+    ]
+    data["topics"][2]["review_snippets"] = [
+        {"id": "bad", "text": "Awful.", "subtopic": ""},
+        {"id": "condition", "text": "If I mount it on textured tile, the rack falls off when I pull the brush.", "subtopic": ""},
+    ]
+    report = reports._render(data)
+    facts, _, _ = reports._model_input(report)
+    expected = [data["topics"][0]["review_snippets"][1]["text"], data["topics"][2]["review_snippets"][1]["text"]]
+    assert [row["snippets"][0]["text"] for row in facts[:2]] == expected
+    assert [claim["excerpt"] for claim in report["buyer_summary"]["claims"]] == expected
+    assert report["buyer_summary"]["snippet_refs"] == ["use", "condition"]
+    assert "toothbrush" not in str(report["buyer_summary"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_snippets", [True, False])
+async def test_local_interpret_constrains_topic_ids_and_evidence_aliases(monkeypatch, with_snippets):
+    facts = [
+        {"id": "tid-1", "topic": "Fit", "sentiment": "positive",
+         "snippets": [{"id": "R1", "text": "Fits tall bottles."}] if with_snippets else []},
+        {"id": "tid-2", "topic": "Stability", "sentiment": "negative",
+         "snippets": [{"id": "R2", "text": "Tips over when I pull the brush out."}] if with_snippets else []},
+        {"id": "tid-3", "topic": "Durability", "sentiment": "negative", "snippets": []},
+    ]
+
+    async def ollama_json(_instructions, inputs, schema, **_options):
+        array = schema["properties"]["items"]
+        item = array["items"]["properties"]
+        assert array["minItems"] == 1
+        assert item["id"]["enum"] == [row["id"] for row in inputs]
+        if with_snippets:
+            assert item["id"]["enum"] == ["tid-1", "tid-2"]
+            assert item["support"]["items"]["enum"] == ["R1", "R2"]
+            assert item["support"]["minItems"] == 1
+            directions = schema["properties"]["summary"]["properties"]
+            assert {side: spec["maxItems"] for side, spec in directions.items()} == {"positive": 1, "negative": 1}
+        else:
+            assert item["id"]["enum"] == ["tid-1", "tid-2", "tid-3"]
+            assert item["support"]["maxItems"] == 0
+        return {}
+
+    monkeypatch.setattr(reports, "_ollama_json", ollama_json)
+    await reports.local_interpret(facts)
+
+
+@pytest.mark.asyncio
+async def test_legacy_summary_is_rebuilt_when_the_model_selects_the_wrong_evidence(monkeypatch, tmp_path):
+    db = SelectionDB(tmp_path / "reports.sqlite3")
+    review, authority = feedback(), ["credential", {}]
+    snippet = {"id": "one", "text": "It fits large bottles.", "subtopic": "Bottle fit"}
+    review["topics"][0]["review_snippets"] = [snippet]
+    identity = reports._identity("owner", authority, review)
+    row = reports._rows(review)[0]
+    with db.write() as tx:
+        tx.insert(reports.NAMESPACE, reports._snippet_identity(identity, version=4), {"interpretation": {
+            "mode": "ai", "model_state": "partial", "snippet_input_count": 1, "buyer_feedback_ready": True,
+            "buyer_summary": {"text": "有买家提到牙刷架能放大瓶。", "refs": [row["id"]], "snippet_refs": ["one"]},
+        }}, created_at="2026-12-03")
+    legacy = reports.read_report(db, "owner", authority, review)
+    assert legacy["snippet_analysis"]["pending"]
+    assert legacy["buyer_summary"]["claims"][0]["excerpt"] == snippet["text"]
+    assert "牙刷" not in str(legacy["buyer_summary"])
+    calls = []
+
+    async def interpret(facts):
+        calls.append(facts)
+        source = facts[0]["snippets"][0]["id"]
+        return {"items": [{"id": facts[0]["id"], "label": "能放大瓶", "insight": "架子能放大瓶。",
+                           "hypothesis": "可核对隔层余量。", "action": "放入大瓶检查取用空间。", "support": [source]}],
+                "summary": {"positive": ["R999"]}}
+
+    monkeypatch.setattr(reports, "external_calls_disabled", lambda: False)
+    monkeypatch.setattr(reports, "local_interpret", interpret)
+    refreshed = await reports.generate_report(db, "owner", authority, review)
+    assert refreshed["report_id"] == legacy["report_id"]
+    assert refreshed["mode"] == "ai" and refreshed["model_state"] == "complete"
+    assert refreshed["buyer_summary"] == legacy["buyer_summary"]
+    assert refreshed["insights"]["snippets"][0]["snippet_refs"] == ["one"]
+    assert refreshed["snippet_analysis"] == {"available": 1, "analyzed": 1, "pending": False}
+    assert await reports.generate_report(db, "owner", authority, review) == refreshed
     assert len(calls) == 1
 
 

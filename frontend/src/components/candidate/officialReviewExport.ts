@@ -1,5 +1,5 @@
 import { evidenceLabels, quoteLabel, trendPeriods, type OfficialReport, type OfficialTopic, type CloudInsights } from "./OfficialReviewDetails";
-import { cloudLead, currentFeedback, feedbackHighlights, metricText, painPointStrength, studySections, themePerformance } from "./officialReviewPresentation";
+import { buyerFeedbackSummary, currentFeedback, feedbackHighlights, metricText, painPointStrength, studySections, summaryReferences, themePerformance } from "./officialReviewPresentation";
 
 const clean = (value: string) => value.replace(/[\r\n]+/g, " ").replace(/[<>]/g, character => character === "<" ? "&lt;" : "&gt;").replace(/[|]/g, "\\|");
 
@@ -14,15 +14,27 @@ export function officialReviewMarkdown(report: OfficialReport, returns: Official
     `${clean(product?.title || report.asin)} · ASIN ${report.asin} · Amazon 美国站`,
     analyzed ? `DeepSeek / ${clean(cloud.model)} · ${cloud.generated_at.slice(0, 10)}${cloud.partial ? " · 已归档部分有依据的判断" : ""}` :
       "深度分析状态：未生成新版 DeepSeek 分析。本文件含本机证据与判断。",
-    "", "## 选品结论", "", clean(report.summary)];
-  const lead = cloudLead(cloud);
-  if (lead) {
-    lines.push("", `> AI 归纳 · ${clean(lead.title)}`);
-    if (lead.observation) lines.push(`> ${clean(lead.observation)}`);
-    if (lead.decision || lead.action) lines.push(`> 优先核验 · ${clean(lead.decision || lead.action)}`);
+    "", "## 买家反馈摘要", ""];
+  const summary = buyerFeedbackSummary(report);
+  const rows = report.topics || [];
+  const byId = new Map(rows.map(row => [row.id, row]));
+  const summarySources = summary.refs.flatMap(id => {
+    const sources = byId.get(id)?.sources?.filter(source => !source.historical) || [];
+    const linked = sources.filter(source => source.review_snippets?.some(snippet => summary.snippet_refs.includes(snippet.id)));
+    return (linked.length ? linked : sources).map(source => `${source.evidence_id}#${source.index + 1}`);
+  });
+  if (summary.claims?.length) {
+    for (const claim of summary.claims) {
+      lines.push(`- ${clean(claim.text)}`, `> ${clean(claim.excerpt).replace(/[\`*_[\]]/g, "\\$&")}`, "");
+      const refs = summaryReferences(report, claim).map(({ source }) => `${source.evidence_id}#${source.index + 1}`);
+      if (refs.length) lines.push(`- 来源　${[...new Set(refs)].join("、")}`, "");
+    }
+  } else {
+    lines.push(`> ${clean(summary.text)}`);
+    if (summarySources.length) lines.push("", `- 来源　${[...new Set(summarySources)].join("、")}`);
   }
   const { positive, negative } = feedbackHighlights(report);
-  if (lead && (positive.length || negative.length)) {
+  if (positive.length || negative.length) {
     lines.push("", "## 用户反馈分布", "", "正负主题共用提及次数刻度，每侧最多四项。", "",
       "| 方向 | 主题 | 提及次数 |", "| --- | --- | --- |");
     for (const row of positive) lines.push(`| 正向 | ${clean(row.label)} | ${row.mentions} |`);
@@ -43,8 +55,6 @@ export function officialReviewMarkdown(report: OfficialReport, returns: Official
       for (const row of themes) lines.push(`| ${clean(row.label)} | ${row.positive ? metricText(row.positive) : "无该方向记录"} | ${row.negative ? metricText(row.negative) : "无该方向记录"} |`);
     } else lines.push("当前无可对照的商品主题。");
   }
-  const rows = report.topics || [];
-  const byId = new Map(rows.map(row => [row.id, row]));
   const blocks = [
     ...(analyzed ? studySections.map(section => ({ title: section.title, items: cloud.sections?.[section.id],
       empty: cloud.version === 3 ? "本次没有通过证据校验的该维度判断。" : "旧版归档尚未生成该维度。" })) : []),
@@ -58,6 +68,7 @@ export function officialReviewMarkdown(report: OfficialReport, returns: Official
   if (analyzed && cloud.omissions && Object.keys(cloud.omissions).length) {
     lines.push("", "本机已省略未通过校验的云端字段。");
   }
+  if (blocks.some(block => block.items?.length)) lines.push("", "## 验证建议与洞察");
   for (const block of blocks) {
     if (!block.items?.length && !("empty" in block)) continue;
     lines.push("", `## ${clean(block.title)}`, "");

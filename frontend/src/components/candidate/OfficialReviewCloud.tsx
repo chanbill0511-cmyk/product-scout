@@ -83,7 +83,7 @@ export default function OfficialReviewCloud({ scope, snapshot, cloud, onResult, 
   }}>
     <summary className="cursor-pointer text-sm font-semibold text-teal-800">{analyzed ? "DeepSeek 多维评论报告已生成" : "生成 DeepSeek 多维评论报告"}</summary>
     <p className="mt-2 text-xs leading-relaxed text-slate-600">DeepSeek 结合下列通用体验线索分别分析差评原因、使用情境和综合取舍。商品 ASIN、官方主题原始名称、数值、原文与证据编号留在本机。</p>
-    {analyzed && <p className="mt-2 text-sm">{cloud.partial ? "已归档部分有依据的判断" : "已归档"} · {cloud.model} · {cloud.generated_at.slice(0, 10)}，可在「深度洞察」查看。</p>}
+    {analyzed && <p className="mt-2 text-sm">{cloud.partial ? "已归档部分有依据的判断" : "已归档"} · {cloud.model} · {cloud.generated_at.slice(0, 10)}，可在「验证建议与洞察」查看。</p>}
     {analyzed && !!omittedFields && <p className="mt-2 text-xs text-slate-600">已保留可核对内容 · 省略字段 · {omittedFields}</p>}
     {analyzed && !!rejectedFindings && <p className="mt-2 text-xs text-slate-600">未收录的判断 · {rejectedFindings}</p>}
     {cloud && !analyzed && <p className="mt-2 text-sm">已保留旧版云端报告。可用同一份证据生成多维报告。</p>}

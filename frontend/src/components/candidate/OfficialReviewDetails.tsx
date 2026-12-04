@@ -4,7 +4,7 @@ import { useMemo, useState } from "react";
 import ProductImage from "@/components/product/ProductImage";
 import { formatOfficialTopicMetrics } from "@/lib/officialTopicMetrics";
 import { OfficialReviewBrief } from "./OfficialReviewBrief";
-import { metricText } from "./officialReviewPresentation";
+import { metricText, summaryReferences } from "./officialReviewPresentation";
 
 export type OfficialTopic = {
   topic: string; collection: string; index: number; topic_id?: string; sentiment?: string;
@@ -17,12 +17,16 @@ export type Trend = { evidence_id: string; topic?: string; label?: string; senti
   points: { start: string; end: string; value: number }[] };
 export type TopicRow = {
   id: string; topic: string; label: string; sentiment: string; insight?: string; hypothesis?: string; action?: string;
+  snippet_refs?: string[];
   mentions?: number | null; percentage?: number | null; impact?: number | null; historical: boolean;
   orders: string[]; evidence_level?: string; subtopics?: string[]; sources: OfficialTopic[]; trend?: Trend | null;
 };
 export type Finding = { title: string; observation?: string; hypothesis?: string; action: string; decision?: string; refs: string[]; snippet_refs?: string[]; status?: string; kind?: string; proposed_test_parameters?: boolean; scenario?: string; task?: string };
 export type StudySection = "causes" | "scenarios" | "synthesis";
 export type CloudInsights = { model: string; generated_at: string; findings: Finding[]; version?: number; sections?: Partial<Record<StudySection, Finding[]>>; partial?: boolean; rejections?: Record<string, number>; omissions?: Record<string, number> };
+type BuyerEvidence = { text: string; refs: string[]; snippet_refs: string[] };
+export type BuyerClaim = BuyerEvidence & { sentiment: "positive" | "negative"; excerpt: string };
+export type BuyerSummary = BuyerEvidence & { claims?: BuyerClaim[] };
 export type ReviewProduct = { asin: string; title?: string; brand?: string; class_name?: string; image?: string;
   parents?: string[]; children?: string[]; observed_at?: string; evidence_id?: string;
   price?: { state: string; price_min_usd?: number; price_max_usd?: number; observed_at?: string; source_evidence_id?: string } };
@@ -30,6 +34,7 @@ export type OfficialReport = {
   asin: string; marketplace: string; snapshot_id: string; summary: string; product?: ReviewProduct;
   topics?: TopicRow[]; disagreements?: { positive: TopicRow; negative: TopicRow }[]; trends?: Trend[];
   insights?: { issues: Finding[]; contexts: Finding[]; combined: Finding[]; snippets?: Finding[] }; statuses: Record<string, string>;
+  buyer_summary?: BuyerSummary | null;
   snippet_analysis?: { available: number; analyzed: number; pending: boolean };
 };
 const sign = (value?: string) => value === "negative" ? "负向" : "正向";
@@ -119,20 +124,6 @@ export function TopicBoards({ report, evidence, printing }: { report: OfficialRe
         {!rows.some(row => row.sentiment === direction) && <p className="text-sm text-slate-500">官方未返回该方向的主题。</p>}
       </section>)}
     </div>
-  </section>;
-}
-
-export function RiskCards({ report, evidence, concise = false }: { report: OfficialReport; evidence?: (ids: string[]) => void; concise?: boolean }) {
-  const risks = report.insights?.issues || [];
-  return <section className={`${card} h-full bg-amber-50/50`}>
-    <h4 className="font-semibold">关注风险与待验证项</h4>
-    {risks.length ? <ul className={`mt-2 grid gap-2 text-sm ${concise ? "" : "sm:grid-cols-2"}`}>
-      {risks.slice(0, concise ? 2 : undefined).map(item => <li key={item.refs[0]} className="rounded bg-white p-2">
-        <p className="font-medium">{item.title} <span className="text-xs font-normal text-amber-800">· {item.status}</span></p>
-        <p className="mt-1 text-xs">{item.action}</p>
-        {evidence && <button className="mt-1 text-xs text-teal-800 underline" type="button" onClick={() => evidence(item.refs)}>查看依据</button>}
-      </li>)}
-    </ul> : <p className="mt-1 text-sm text-slate-600">当前官方主题未提供可用于判断的负向线索。</p>}
   </section>;
 }
 
@@ -250,5 +241,24 @@ export function OfficialSources({ report, filter, snippets, clearFilter }: { rep
         {row.sources.map(item => <Source item={item} selected={snippets} key={`${item.evidence_id}:${item.index}`} />)}
       </section>)}
     </div>
+  </section>;
+}
+
+export function BuyerSummarySources({ report, claims, showAll }: { report: OfficialReport; claims: BuyerClaim[]; showAll: () => void }) {
+  return <section className="space-y-3" aria-label="摘要原文依据">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="font-semibold">摘要原文依据</h3>
+      <button type="button" className="text-xs text-teal-800 underline" onClick={showAll}>查看全部官方依据</button>
+    </div>
+    {claims.map(claim => <section key={claim.sentiment} className={card}>
+      <h4 className="mb-2 text-sm font-semibold">{claim.text}</h4>
+      {summaryReferences(report, claim).map(({ topic, source, snippet }) =>
+        <div key={snippet.id} className="break-words border-t border-slate-100 py-2 text-sm">
+          <blockquote lang="en">{snippet.text}</blockquote>
+          <p className="mt-1 text-xs text-slate-600">
+            {topic.label} · {sign(topic.sentiment)} · {source.observed_at.slice(0, 10)} · 证据 {source.evidence_id}#{source.index + 1}
+          </p>
+        </div>)}
+    </section>)}
   </section>;
 }
