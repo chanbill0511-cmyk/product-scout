@@ -278,6 +278,42 @@ class AmazonOfficialEvidenceService:
         record = self._get_cache_record(key)
         return deepcopy(record["value"]) if record else None
 
+    def historical_us_topics(self, entities: set[tuple[str, str]]) -> dict:
+        """Summarize previously observed topics under the current credential scope."""
+        generation = sp_api.credential_scope
+        if not generation or not self.cache_path.is_file():
+            return {}
+        keys = {self._cache_key(endpoint, "default", MARKETPLACE_IDS["US"], entity, generation): (endpoint, entity)
+                for endpoint, entity in entities if endpoint in {"item_review_topics", "browse_node_return_topics"}}
+        if not keys:
+            return {}
+        pending = sorted(keys)
+        result = {}
+        with sqlite3.connect(self.cache_path.resolve().as_uri() + "?mode=ro", uri=True) as connection:
+            if not connection.execute("SELECT 1 FROM sqlite_schema WHERE name = 'amazon_official_cache'").fetchone():
+                return {}
+            for offset in range(0, len(pending), 200):
+                batch = pending[offset:offset + 200]
+                placeholders = ",".join("?" for _ in batch)
+                for key, raw in connection.execute(
+                    f"SELECT cache_key, value_json FROM amazon_official_cache WHERE cache_key IN ({placeholders})", batch,
+                ):
+                    endpoint, entity = keys[key]
+                    try:
+                        component = json.loads(raw)
+                    except (TypeError, ValueError):
+                        continue
+                    evidence = component.get("last_success") or {}
+                    if not evidence.get("source_evidence_id") or not evidence.get("report_period"):
+                        continue
+                    kind = "review" if endpoint == "item_review_topics" else "return"
+                    topics = normalize_topics({endpoint: {**component, "status": "available"}}, kind)
+                    result[endpoint, entity] = [
+                        {name: topic[name] for name in ("topic", "kind", "entity_id", "source_evidence_id", "report_period")}
+                        for topic in topics if topic["sentiment"] in {"negative", "return"}
+                    ]
+        return result if sp_api.credential_scope == generation else {}
+
     def _get_cache_record(self, key: str, *, allow_expired: bool = False) -> Optional[dict]:
         self._ensure_cache_table()
         with sqlite3.connect(self.cache_path) as connection:

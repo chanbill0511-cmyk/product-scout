@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import Link from "next/link";
 import CatalogPreview from "@/components/candidate/CatalogPreview";
 import ProductImage from "@/components/product/ProductImage";
@@ -9,7 +9,7 @@ import { jobPath, opportunityError, type Catalog, type DiscoveryJob } from "@/li
 import { useCatalogPreviewMetrics } from "@/lib/catalogPreviewMetrics";
 import { currentPrice, matchesPrice, priceBounds } from "@/lib/opportunityPool";
 import type { PoolReference, PoolResult } from "@/lib/opportunityPoolTypes";
-import { keywordList, packageTier, priceScreen } from "@/lib/multiKeywordScreen";
+import { discoveryBatches, keywordList, packageTier, priceScreen } from "@/lib/multiKeywordScreen";
 
 type Batch = {
   keyword: string; catalogId?: string; catalogRequest?: string; result?: PoolResult;
@@ -57,10 +57,28 @@ const references = (result: PoolResult) => [...new Map(
   result.groups.flatMap(group => group.references.filter(row => !row.is_parent).map(row => [row.asin, row] as const)),
 ).values()];
 
-export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onReviews }: {
-  initialKeyword: string; onSaved?: () => void; onReviews: (jobId: string, asin: string) => void;
-}) {
-  const [input, setInput] = useState(initialKeyword);
+type CatalogSeed = { keyword: string; catalogId: string };
+
+export type MultiKeywordActions = {
+  search: (terms: string[], options: { append?: boolean; seed?: CatalogSeed }) => boolean;
+  busy: () => boolean;
+};
+
+type Props = {
+  initialKeyword: string;
+  input: string;
+  onInput: (value: string) => void;
+  onBusyChange: (value: boolean) => void;
+  onSaved?: () => void;
+  onReviews: (jobId: string, asin: string) => void;
+  inspirationButton?: ReactNode;
+  inspirationPanel?: ReactNode;
+};
+
+const staleCatalog = new Set(["DISCOVERY_EXPIRED", "CREDENTIAL_SCOPE_CHANGED", "RESEARCH_JOB_NOT_FOUND"]);
+const MultiKeywordDiscovery = forwardRef<MultiKeywordActions, Props>(function MultiKeywordDiscovery(
+  { initialKeyword, input, onInput, onBusyChange, onSaved, onReviews, inspirationButton, inspirationPanel }, ref,
+) {
   const [batches, setBatches] = useState<Batch[]>([]);
   const [min, setMin] = useState("19.90");
   const [max, setMax] = useState("30");
@@ -84,102 +102,143 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
     try {
       const previous = JSON.parse(sessionStorage.getItem(sessionKey) || "null");
       if (previous && typeof previous.input === "string" && Array.isArray(previous.batches)) {
-        setInput(previous.input); setBatches(previous.batches); setSaved(previous.saved || {});
+        if (!initialKeyword) onInput(previous.input);
+        setBatches(previous.batches); setSaved(previous.saved || {});
+        if (typeof previous.min === "string") setMin(previous.min);
+        if (typeof previous.max === "string") setMax(previous.max);
+        if (typeof previous.standard === "boolean") setStandard(previous.standard);
+        if (typeof previous.pending === "boolean") setPending(previous.pending);
         saveBodies.current = previous.saveBodies || {};
       }
     } catch { /* The workspace can run without session storage. */ }
     return () => controller.current?.abort();
-  }, []);
+  }, [initialKeyword, onInput]);
 
   function remember(value: Batch[], termInput = input, results = saved) {
-    try { sessionStorage.setItem(sessionKey, JSON.stringify({ input: termInput, batches: value, saved: results, saveBodies: saveBodies.current })); }
+    try { sessionStorage.setItem(sessionKey, JSON.stringify({ input: termInput, batches: value, saved: results, min, max, standard, pending, saveBodies: saveBodies.current })); }
     catch { /* State remains available in this tab. */ }
   }
 
-  async function run(event: FormEvent, retry = false) {
-    event.preventDefault();
-    if (controller.current || saveLock.current) return;
-    const keywords = retry ? batches.map(batch => batch.keyword) : keywordList(input);
+  function start(keywords: string[], options: { retry?: boolean; reuse?: boolean; seed?: CatalogSeed } = {}) {
+    if (controller.current || saveLock.current) return false;
     if (!keywords.length || keywords.length > 6 || keywords.some(word => word.length > 200)) {
-      setError("输入 1–6 个关键词，每个最多 200 字。"); return;
+      setError("输入 1–6 个关键词，每个最多 200 字。");
+      return false;
     }
     if (!priceBounds({min, max, repeat: false}).valid) {
-      setError("检查售价上下限。"); return;
+      setError("检查售价上下限。");
+      return false;
     }
     setError("");
-    if (!retry) setActiveAsin("");
+    const termInput = options.retry ? input : keywords.join("\n");
+    if (!options.retry) onInput(termInput);
+    const current = options.retry ? [...batches] : discoveryBatches(keywords, options.reuse ? batches : [], options.seed);
+    void runBatches(current, termInput, !!options.retry);
+    return true;
+  }
+
+  useImperativeHandle(ref, () => ({
+    search(terms, { append, seed }) {
+      const active = append ? [...batches.map(batch => batch.keyword), ...keywordList(input)] : [];
+      return start(keywordList([...active, ...terms].join("\n")), {reuse: true, seed});
+    },
+    busy: () => !!controller.current || saveLock.current,
+  }));
+
+  async function runBatches(initial: Batch[], termInput: string, retry: boolean) {
     const abort = new AbortController();
     controller.current = abort;
+    onBusyChange(true);
     const signal = abort.signal;
-    let current: Batch[] = retry ? [...batches] : keywords.map(keyword => ({ keyword }));
+    let current = initial;
     function update(index: number, patch: Partial<Batch>) {
       current = current.map((batch, position) => position === index ? { ...batch, ...patch } : batch);
       if (!signal.aborted) setBatches(current);
-      remember(current);
+      remember(current, termInput);
     }
+
+    async function runBatch(index: number, batch: Batch) {
+      let catalogId = batch.catalogId;
+      if (!catalogId) {
+        const request_id = batch.catalogRequest || crypto.randomUUID();
+        update(index, {catalogRequest: request_id});
+        const task = await apiRequest<DiscoveryJob>(jobPath, {
+          method: "POST", signal, body: JSON.stringify({keyword: batch.keyword, asins: [], request_id}),
+        });
+        catalogId = task.job_id;
+        update(index, {catalogId});
+      }
+      if (!batch.result) {
+        const catalog = await waitForJob(catalogId, signal);
+        if (catalog.status !== "succeeded" || !catalog.catalog) {
+          // A transferred or restored job may have expired since the last render.
+          const code = catalog.error_code || "";
+          if (batch.catalogId && staleCatalog.has(code)) return false;
+          update(index, {catalogId: undefined, catalogRequest: undefined,
+            error: errors[code] || "目录查询未完成，可重试"});
+          return true;
+        }
+      }
+
+      const root = `${jobPath}/${catalogId}`;
+      const ids = batch.pricingIds || [];
+      const pool = (jobs: string[]) => apiRequest<PoolResult>(
+        `${root}/pool?${new URLSearchParams(jobs.map(job => ["pricing_jobs", job]))}`, {signal});
+      let result = await pool(ids);
+      update(index, {result});
+      const products = references(result).filter(row => ["unqueried", "unavailable", "historical"].includes(currentPrice(row.price, Date.now()).state));
+      if (!products.length) {
+        update(index, {done: true});
+        return true;
+      }
+      let pricingId = batch.pendingPricing;
+      if (!pricingId) {
+        const request_id = batch.priceRequest || crypto.randomUUID();
+        update(index, {priceRequest: request_id});
+        const pricing = await apiRequest<DiscoveryJob>(`${root}/pricing`, {
+          method: "POST", signal, body: JSON.stringify({asins: products.map(row => row.asin), request_id}),
+        });
+        pricingId = pricing.job_id;
+        update(index, {pendingPricing: pricingId});
+      }
+      const priced = await waitForJob(pricingId, signal, retryAt => update(index, {retryAt}));
+      const usable = ["partial", "succeeded", "failed"].includes(priced.status);
+      const pricingIds = usable ? [...new Set([...ids, pricingId])].slice(-6) : ids;
+      result = await pool(pricingIds);
+      const incomplete = references(result).some(row => ["unavailable", "unqueried"].includes(row.price.state));
+      update(index, {result, done: usable && !incomplete, pricingIds, pendingPricing: undefined, priceRequest: undefined,
+        error: usable && !incomplete ? undefined : errors[priced.error_code || ""] || "部分或全部报价未取得，可重试"});
+      return true;
+    }
+
     setBatches(current);
-    remember(current);
+    remember(current, termInput);
     try {
-      for (const [index, batch] of current.entries()) {
+      for (const [index, planned] of initial.entries()) {
         if (signal.aborted) return;
-        if (retry && batch.done) continue;
-        setRunning(batch.keyword);
-        update(index, { error: undefined, retryAt: undefined });
-        try {
-          let catalogId = batch.catalogId;
-          if (!catalogId) {
-            const request_id = batch.catalogRequest || crypto.randomUUID();
-            update(index, {catalogRequest: request_id});
-            const task = await apiRequest<DiscoveryJob>(jobPath, {
-              method: "POST", signal, body: JSON.stringify({keyword: batch.keyword, asins: [], request_id}),
-            });
-            catalogId = task.job_id;
-            update(index, {catalogId});
-          }
-          if (!batch.result) {
-            const catalog = await waitForJob(catalogId, signal);
-            if (catalog.status !== "succeeded" || !catalog.catalog) {
-              update(index, {catalogId: undefined, catalogRequest: undefined,
-                error: errors[catalog.error_code || ""] || "目录查询未完成，可重试"});
-              continue;
+        if (retry && planned.done) continue;
+        setRunning(planned.keyword);
+        update(index, {error: undefined, retryAt: undefined});
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const batch = current[index];
+          const reset = {catalogId: undefined, catalogRequest: undefined, result: undefined,
+            pricingIds: undefined, pendingPricing: undefined, priceRequest: undefined, done: false};
+          try {
+            if (await runBatch(index, batch)) break;
+          } catch (failure) {
+            if (signal.aborted) return;
+            const code = failure instanceof ApiError ? (failure.detail as {detail?: {code?: string}})?.detail?.code : undefined;
+            if (!batch.catalogId || !code || !staleCatalog.has(code) || attempt > 0) {
+              update(index, {error: opportunityError(failure, "本次查询未完成，可重试")});
+              break;
             }
           }
-          const root = `${jobPath}/${catalogId}`;
-          const ids = batch.pricingIds || [];
-          const pool = (jobs: string[]) => apiRequest<PoolResult>(
-            `${root}/pool?${new URLSearchParams(jobs.map(job => ["pricing_jobs", job]))}`, {signal});
-          let result = await pool(ids);
-          update(index, {result});
-          const products = references(result).filter(row => ["unqueried", "unavailable", "historical"].includes(currentPrice(row.price, Date.now()).state));
-          if (!products.length) { update(index, {done: true}); continue; }
-          let pricingId = batch.pendingPricing;
-          if (!pricingId) {
-            const request_id = batch.priceRequest || crypto.randomUUID();
-            update(index, {priceRequest: request_id});
-            const pricing = await apiRequest<DiscoveryJob>(`${root}/pricing`, {
-              method: "POST", signal, body: JSON.stringify({asins: products.map(row => row.asin), request_id}),
-            });
-            pricingId = pricing.job_id;
-            update(index, {pendingPricing: pricingId});
-          }
-          const priced = await waitForJob(pricingId, signal, retryAt => update(index, {retryAt}));
-          const usable = ["partial", "succeeded", "failed"].includes(priced.status);
-          const pricingIds = usable ? [...new Set([...ids, pricingId])].slice(-6) : ids;
-          result = await pool(pricingIds);
-          const incomplete = references(result).some(row => ["unavailable", "unqueried"].includes(row.price.state));
-          update(index, {result, done: usable && !incomplete, pricingIds, pendingPricing: undefined, priceRequest: undefined,
-            error: usable && !incomplete ? undefined : errors[priced.error_code || ""] || "部分或全部报价未取得，可重试"});
-        } catch (failure) {
-          if (signal.aborted) return;
-          const code = failure instanceof ApiError ? (failure.detail as {detail?: {code?: string}})?.detail?.code : undefined;
-          const reset = code && ["DISCOVERY_EXPIRED", "CREDENTIAL_SCOPE_CHANGED", "RESEARCH_JOB_NOT_FOUND"].includes(code);
-          update(index, {...(reset ? {catalogId: undefined, catalogRequest: undefined, result: undefined,
-            pricingIds: undefined, pendingPricing: undefined, priceRequest: undefined} : {}),
-            error: opportunityError(failure, "本次查询未完成，可重试")});
+          update(index, reset);
         }
       }
     } finally {
       controller.current = null;
+      onBusyChange(false);
       setRunning("");
     }
   }
@@ -188,6 +247,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
     if (!batch.result?.catalog_snapshot.result_id || saveLock.current || controller.current) return;
     const key = `${batch.catalogId}:${row.asin}`;
     saveLock.current = true;
+    onBusyChange(true);
     setSaving(key);
     setError("");
     const body = saveBodies.current[key] ?? JSON.stringify({
@@ -210,7 +270,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
       onSaved?.();
     } catch (failure) {
       setError(opportunityError(failure, "保存未确认，可对同一商品重试。"));
-    } finally { saveLock.current = false; setSaving(""); }
+    } finally { saveLock.current = false; onBusyChange(false); setSaving(""); }
   }
 
   function saveObservation(event: FormEvent<HTMLFormElement>, row: PoolReference, batch: Batch) {
@@ -233,14 +293,17 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
 
   const bounds = priceBounds({min, max, repeat: false});
   const now = Date.now();
-  const unique = new Map<string, {row: PoolReference; batch: Batch}>();
+  const unique = new Map<string, {row: PoolReference; batch: Batch; keywords: string[]}>();
   for (const batch of batches) {
     if (!batch.result) continue;
     for (const row of references(batch.result)) {
       const previous = unique.get(row.asin);
+      const keywords = previous ? [...previous.keywords, batch.keyword] : [batch.keyword];
       if (!previous || (currentPrice(previous.row.price, now).state !== "observed" && currentPrice(row.price, now).state === "observed")
           || (!previous.row.price.offer_points_usd?.length && row.price.state === "historical" && row.price.offer_points_usd?.length)) {
-        unique.set(row.asin, {row, batch});
+        unique.set(row.asin, {row, batch, keywords});
+      } else {
+        previous.keywords = keywords;
       }
     }
   }
@@ -294,23 +357,25 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
       onReviews={activeJobId && !loadedCatalog?.error ? () => onReviews(activeJobId, active.row.asin) : undefined} />
   </>;
   return <div className="space-y-4">
-    <form className="space-y-3 border-b border-slate-200 pb-4" onSubmit={run}>
+    <form className="space-y-3 border-b border-slate-200 pb-4" onSubmit={event => { event.preventDefault(); start(keywordList(input)); }}>
       <label className="block text-sm font-medium">美国市场关键词（每行一个）
-        <textarea className="field mt-1" rows={3} value={input} onChange={event => setInput(event.target.value)}
+        <textarea className="field mt-1" rows={3} value={input} onChange={event => onInput(event.target.value)}
           disabled={!!running} placeholder={"vertical laptop stand\nexpandable tech organizer"} />
       </label>
       <div className="flex flex-wrap items-end gap-3">
         <label className="text-sm">最低套装价 USD<input className="field mt-1 w-32" type="number" min="0" step=".01" value={min} onChange={event => setMin(event.target.value)} /></label>
         <label className="text-sm">最高套装价 USD<input className="field mt-1 w-32" type="number" min="0" step=".01" value={max} onChange={event => setMax(event.target.value)} /></label>
         <button className="btn-dark" type="submit" disabled={!!running || !!saving}>查询并核价</button>
+        {inspirationButton}
         {running && <button type="button" className="btn-light" onClick={() => controller.current?.abort()}>停止继续查询</button>}
-        {!running && retryable && <button type="button" className="btn-light" onClick={event => void run(event, true)} disabled={!!saving}>重试未完成关键词</button>}
+        {!running && retryable && <button type="button" className="btn-light" onClick={() => start(batches.map(batch => batch.keyword), {retry: true})} disabled={!!saving}>重试未完成关键词</button>}
       </div>
       <div className="flex flex-wrap gap-4 text-sm text-slate-700">
         <label className="inline-flex gap-2"><input type="checkbox" checked={standard} onChange={event => setStandard(event.target.checked)} />仅保留 FBA 标准尺寸</label>
         <label className="inline-flex gap-2"><input type="checkbox" checked={pending} onChange={event => setPending(event.target.checked)} />显示待补报价或包装的商品</label>
       </div>
     </form>
+    {inspirationPanel}
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
     {batches.length > 0 && <>
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600" role="status">
@@ -326,7 +391,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
       {visible.length === 0 && <p className="text-sm text-slate-600">当前没有满足筛选的商品。可显示待补项，查看还缺哪些依据。</p>}
       <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
       <ul className="min-w-0 divide-y divide-slate-200 border-y border-slate-200">
-        {visible.map(({row, batch, tier, price, matches}) => {
+        {visible.map(({row, batch, tier, price, matches, keywords}) => {
           const values = price.offer_points_usd || [];
           const priceText = values.length ? money.format(Math.min(...values)) + (Math.min(...values) === Math.max(...values) ? "" : `–${money.format(Math.max(...values))}`) : "";
           const pack = row.spec.package_dimensions_cm;
@@ -345,7 +410,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
                 <ProductImage source="amazon" url={row.main_image_url} title={row.title || row.asin} className="h-14 w-14" />
                 <span className="min-w-0">
                   <span className="block break-words text-sm font-medium">{row.title || row.asin}</span>
-                  <span className="mt-1 block break-words text-xs text-slate-600">{row.asin} · {batch.keyword}</span>
+                  <span className="mt-1 block break-words text-xs text-slate-600">{row.asin} · {keywords.join(" · ")}</span>
                 </span>
               </span>
               <span className="min-w-28 text-xs">
@@ -385,4 +450,6 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
       </div>
     </>}
   </div>;
-}
+});
+
+export default MultiKeywordDiscovery;

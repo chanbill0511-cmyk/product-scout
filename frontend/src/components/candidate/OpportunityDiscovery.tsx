@@ -1,13 +1,15 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Grid2X2, List, Search } from "lucide-react";
+import { Grid2X2, List, Search, Sparkles } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { apiRequest } from "@/lib/api";
 import ProductImage from "@/components/product/ProductImage";
 import CatalogPreview, { catalogQuantity, catalogRanks } from "@/components/candidate/CatalogPreview";
 import DiscoverySelection from "@/components/candidate/DiscoverySelection";
-import MultiKeywordDiscovery from "@/components/candidate/MultiKeywordDiscovery";
+import MultiKeywordDiscovery, { type MultiKeywordActions } from "@/components/candidate/MultiKeywordDiscovery";
+import KeywordInspiration, { inspirationPanelId } from "@/components/candidate/KeywordInspiration";
+import { keywordList } from "@/lib/multiKeywordScreen";
 import { CatalogOfficialReview } from "@/components/candidate/OfficialReviewPanel";
 
 import { Catalog, jobPath, opportunityError, ResultRow, useDiscoveryJob } from "@/lib/useDiscoveryJob";
@@ -33,7 +35,11 @@ const metricNames: Record<string, string> = { SEARCH_VOLUME: "搜索量", UNITS_
 export default function OpportunityDiscovery({ initialKeyword = "", onSaved }: { initialKeyword?: string; onSaved?: () => void }) {
   const router = useRouter();
   const [mode, setMode] = useState<"keyword" | "multi" | "asin" | "report">("keyword");
-  const [multiOpened, setMultiOpened] = useState(false);
+  const multi = useRef<MultiKeywordActions>(null);
+  const [multiInput, setMultiInput] = useState(initialKeyword);
+  const [inspirationOpen, setInspirationOpen] = useState(false);
+  const [inspirationSeed, setInspirationSeed] = useState("");
+  const [multiBusy, setMultiBusy] = useState(false);
   const [keyword, setKeyword] = useState(initialKeyword);
   const [asins, setAsins] = useState("");
   const [results, setResults] = useState<CatalogBatch | ReportBatch | null>(null);
@@ -118,6 +124,58 @@ export default function OpportunityDiscovery({ initialKeyword = "", onSaved }: {
     else setDraft({ kind: "catalog", batch, asins: [...selection, asin] });
   }
 
+  function toggleInspiration() {
+    if (!inspirationOpen) {
+      const words = mode === "multi" ? keywordList(multiInput) : keywordList(keyword);
+      setInspirationSeed(words.length === 1 ? words[0].slice(0, 200) : "");
+    }
+    setInspirationOpen(!inspirationOpen);
+  }
+
+  function searchInspiredWord(word: string, keepOpen = false) {
+    if (busy || lookup.busy || multi.current?.busy()) return;
+    setError("");
+    setKeyword(word);
+    setMode("keyword");
+    if (!keepOpen) setInspirationOpen(false);
+    void lookup.start({keyword: word, asins: []});
+  }
+
+  function searchInspiredGroup(words: string[], append = false) {
+    if (busy || lookup.busy || !multi.current || multi.current.busy()) return;
+    const single = batch && !batch.identifierOnly && batch.catalog.result_id ? batch : null;
+    const includeSingle = append && mode === "keyword" ? single?.keyword || keyword.trim() : "";
+    setMode("multi");
+    setError("");
+    if (multi.current.search(keywordList([includeSingle, ...words].join("\n")), {
+      append: append && mode === "multi",
+      seed: single ? {keyword: single.keyword, catalogId: single.jobId} : undefined,
+    })) setInspirationOpen(false);
+  }
+
+  function addInspiredDraft(words: string[]) {
+    const previous = mode === "multi" ? multiInput : [multiInput, keyword].join("\n");
+    const next = keywordList([previous, ...words].join("\n"));
+    if (next.length > 6) {
+      setError("待查列表最多 6 个关键词。请先移除部分关键词。");
+      return false;
+    }
+    setError("");
+    setMultiInput(next.join("\n"));
+    setMode("multi");
+    setInspirationOpen(false);
+    return true;
+  }
+
+  const inspirationButton = <button type="button" className="btn-light" aria-expanded={inspirationOpen}
+    aria-controls={inspirationOpen ? inspirationPanelId : undefined} onClick={toggleInspiration}>
+    <Sparkles size={16} aria-hidden="true" />灵感
+  </button>;
+  const inspirationPanel = inspirationOpen && <KeywordInspiration initialSeed={inspirationSeed}
+    revision={batch?.jobId || ""} disabled={!!busy || lookup.busy || multiBusy}
+    canAppend={mode === "multi" ? !!keywordList(multiInput).length : !!batch && !batch.identifierOnly}
+    onSingle={searchInspiredWord} onGroup={searchInspiredGroup} onDraft={addInspiredDraft} />;
+
   async function search(event: React.FormEvent) {
     event.preventDefault();
     const seed = mode === "asin" ? "" : keyword.trim();
@@ -197,15 +255,22 @@ export default function OpportunityDiscovery({ initialKeyword = "", onSaved }: {
       <div className="flex flex-wrap gap-2" aria-label="查询方式">
         {([["keyword", "关键词"], ["multi", "多个关键词"], ["asin", "按 ASIN"], ["report", "已导入报告"]] as const).map(([key, label]) =>
           <button key={key} type="button" disabled={!!busy || lookup.busy} aria-pressed={mode === key} className={mode === key ? "btn-dark" : "btn-light"}
-            onClick={() => { setMode(key); setError(""); if (key === "multi") setMultiOpened(true); }}>{label}</button>)}
+            onClick={() => {
+              if (key === "multi" && !multiInput.trim()) setMultiInput(keyword);
+              setMode(key); setError("");
+            }}>{label}</button>)}
       </div>
-    {multiOpened && <div className="mt-4" hidden={mode !== "multi"}>
-      <MultiKeywordDiscovery initialKeyword={keyword} onSaved={onSaved} onReviews={(jobId, asin) => setReview({ jobId, asin })} />
-    </div>}
+    <div className="mt-4" hidden={mode !== "multi"}>
+      <MultiKeywordDiscovery ref={multi} initialKeyword={initialKeyword} input={multiInput} onInput={setMultiInput} onBusyChange={setMultiBusy}
+        onSaved={onSaved} onReviews={(jobId, asin) => setReview({ jobId, asin })}
+        inspirationButton={mode === "multi" ? inspirationButton : undefined}
+        inspirationPanel={mode === "multi" ? inspirationPanel : undefined} />
+      {mode === "multi" && error && <p role="alert" className="mt-2 text-sm text-red-700">{error}</p>}
+    </div>
     <div hidden={mode === "multi"}>
     <form className="border-b border-slate-200 pb-5" onSubmit={search}>
       <div className="mt-4 flex flex-wrap items-end gap-3">
-        {mode !== "asin" && <label className="min-w-48 flex-1 text-sm">美国市场关键词
+        {mode !== "asin" && <label className={`min-w-48 flex-1 text-sm ${mode === "keyword" ? "basis-full sm:basis-auto" : ""}`}>美国市场关键词
           <input className="field mt-1" value={keyword} required maxLength={200} disabled={!!busy || lookup.busy}
             placeholder="例如 trailer side marker light" onChange={(event) => { setKeyword(event.target.value); setError(""); }} />
         </label>}
@@ -216,8 +281,10 @@ export default function OpportunityDiscovery({ initialKeyword = "", onSaved }: {
         <button type="submit" className="btn-dark inline-flex items-center gap-2" disabled={!!busy || lookup.busy}>
           <Search size={16} aria-hidden />{searching ? "查询中…" : mode === "report" ? "查找报告" : "查询目录"}
         </button>
+        {mode === "keyword" && inspirationButton}
       </div>
     </form>
+    {mode === "keyword" && inspirationPanel}
     {lookup.job && <div role="status" className="mt-3 flex flex-wrap items-center gap-3 text-sm text-slate-700">
       <span>{lookup.pollError ? "任务进度暂不可读" : lookup.status === "queued" ? "等待 Amazon 查询" : "正在读取 Amazon 目录"}</span>
       {lookup.pollError && <button className="btn-light" type="button" onClick={lookup.resume}>继续读取</button>}

@@ -49,3 +49,18 @@ export function priceScreen(item: PoolReference, bounds: ReturnType<typeof price
   if (price.state !== "observed" || !price.offer_points_usd?.length) return "pending";
   return matchesPrice(price.offer_points_usd, bounds) ? "included" : "excluded";
 }
+
+export function discoveryBatches<T extends { keyword: string; catalogId?: string }>(
+  keywords: string[], existing: T[], seed?: { keyword: string; catalogId: string },
+): (T | { keyword: string; catalogId?: string })[] {
+  const key = (word: string) => keywordList(word)[0]?.toLowerCase();
+  const previous = new Map(existing.map(batch => [key(batch.keyword), batch]));
+  return keywords.map(keyword => {
+    const normalized = key(keyword);
+    const batch = previous.get(normalized);
+    if (seed && normalized === key(seed.keyword) && !batch?.catalogId) {
+      return { keyword, catalogId: seed.catalogId };
+    }
+    return batch || { keyword };
+  });
+}

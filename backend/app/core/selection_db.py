@@ -71,6 +71,18 @@ class DocumentTransaction:
         documents = [_document(row) for row in rows]
         return documents if include_trashed else [row for row in documents if TRASHED_AT not in row.payload]
 
+    def list_fields(self, namespace: str, fields: tuple[str, ...], *, where: dict, limit: int) -> list[tuple]:
+        """Read a bounded JSON projection without materializing whole document payloads."""
+        columns = ", ".join("json_extract(payload, ?)" for _ in fields)
+        conditions = "".join(" AND json_extract(payload, ?) = ?" for _ in where)
+        values = [value for entry in where.items() for value in entry]
+        rows = self._connection.execute(
+            f"SELECT id, {columns} FROM documents WHERE namespace = ?{conditions} "
+            "AND json_type(payload, ?) IS NULL ORDER BY updated_at DESC, id LIMIT ?",
+            (*fields, namespace, *values, f"$.{TRASHED_AT}", limit),
+        )
+        return [tuple(row) for row in rows]
+
     def insert(
         self, namespace: str, document_id: str, payload: dict, *, created_at: str, updated_at: Optional[str] = None,
     ) -> Document:

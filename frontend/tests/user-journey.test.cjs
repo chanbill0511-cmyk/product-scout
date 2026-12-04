@@ -53,7 +53,18 @@ const { groupOfficialTopics, resolveOfficialTopicObservedAt } = loadSource('lib/
 const ResearchRefs = loadSource('components/candidate/OpportunityResearchRefs.tsx').default;
 const { buildOfficialResearchDigest, researchEvidenceAsinExcerpt } = loadSource('lib/officialResearchDigest.ts');
 const CatalogPreview = loadSource('components/candidate/CatalogPreview.tsx').default;
-const { keywordList, packageTier, priceScreen } = loadSource('lib/multiKeywordScreen.ts');
+const { discoveryBatches, keywordList, packageTier, priceScreen } = loadSource('lib/multiKeywordScreen.ts');
+
+test('inspiration carries the single catalog job into the multi query and preserves resumable pricing', () => {
+  const seed = {keyword: 'Under Desk Tray', catalogId: 'single-catalog'};
+  const existing = [{keyword: 'No-Drill Tray', catalogId: 'multi-catalog', pricingIds: ['pricing-job']}];
+  const result = discoveryBatches(['under  desk tray', 'no-drill tray', 'Cable Rack'], existing, seed);
+  assert.deepEqual(result, [
+    {keyword: 'under  desk tray', catalogId: 'single-catalog'}, existing[0], {keyword: 'Cable Rack'},
+  ]);
+  assert.equal(result[1], existing[0]);
+  assert.deepEqual(discoveryBatches(['no-drill tray'], [], seed), [{keyword: 'no-drill tray'}]);
+});
 const { priceBounds } = loadSource('lib/opportunityPool.ts');
 
 const US = 'ATVPDKIKX0DER';

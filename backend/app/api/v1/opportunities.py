@@ -21,6 +21,8 @@ from app.services.opportunity_demand_series import DemandSeriesWrite
 from app.services.amazon_research_jobs import ResearchJobError
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
 from app.services.opportunity_pool_service import read_pool
+from app.services.keyword_inspiration import keyword_inspiration
+from app.services.amazon_official_evidence_service import amazon_official_evidence_service
 from app.api.v1.auth import require_owner
 from app.models.user import User
 from app.schemas.opportunity import RequestIdentity
@@ -67,6 +69,16 @@ def _body(payload):
 
 class DiscoveryJobCreate(DiscoverCatalog, RequestIdentity):
     expand_from: Optional[DiscoveryId] = None
+
+
+@router.get("/discover/inspiration")
+def discover_keyword_inspiration(
+    category: Literal["storage_organization", "recent"] = "storage_organization",
+    keyword: str = Query(default="", max_length=200), owner: User = Depends(require_owner),
+):
+    value = keyword_inspiration(opportunity_discovery_jobs.db, str(owner.id), category, keyword,
+                                feedback_loader=amazon_official_evidence_service.historical_us_topics)
+    return APIResponse(data=value, source="real")
 
 
 @router.post("/discover/jobs", status_code=202)
