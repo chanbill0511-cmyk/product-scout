@@ -15,6 +15,11 @@ type Reference = {
   scope: unknown; main_image_url?: string | null; research_result_id?: string | null; source_type?: string;
 };
 type ArchivedImage = { url: string; snapshot_id: string };
+type ReferenceOverview = {
+  catalog?: { brand?: string; class_name?: string; parents: string[]; children: string[]; observed_at: string; snapshot_id: string };
+  feedback?: { positive: string[]; negative: string[]; snippet_count: number; observed_at: string; historical: boolean; snapshot_id: string;
+    trend?: { topic: string; point: { start: string; end: string; value: number } } | null };
+};
 type SupplyMatch = { match_id: string; offer_id: string; offer_url: string; supplier_name?: string; match_status: string;
   source_evidence?: { title?: string; image_url?: string; captured_at?: string } | null;
   sales_unit?: { label: string; units_per_sale: number };
@@ -24,6 +29,7 @@ type Props = {
   references: Reference[]; images: Record<string, ArchivedImage>; scope: unknown; competitors: Decision["competitors"];
   selectedIds: string[]; comparableIds: string[]; salesUnit?: { label: string; units_per_sale: number };
   matches: SupplyMatch[]; feedback: { topic: string; family_count: number; asins: string[] }[];
+  overviews?: Record<string, ReferenceOverview>; pricingDetails?: (asin: string, snapshot: string) => string[];
   supplierHref: (asin: string) => string;
   sourcingPlans: { selectedId: string; options: { id: string; label: string }[]; onSelect: (id: string) => void };
   busy: boolean; onRole: (id: string, role: Role) => void; onUse: (id: string, selected: boolean) => void;
@@ -32,7 +38,7 @@ type Props = {
   onShowReviews: (asin: string, kickoff?: boolean) => void; renderReviews: (asin: string, productImage?: string | null) => React.ReactNode;
 };
 
-export default function OpportunityReferenceWorkspace({ references, images, scope, competitors, selectedIds, comparableIds, salesUnit, matches, feedback, supplierHref, sourcingPlans, busy, onRole, onUse, onResearch, onFindImage, onSourcing, reviewAsin, standaloneReviewHref, onShowReviews, renderReviews }: Props) {
+export default function OpportunityReferenceWorkspace({ references, images, scope, competitors, selectedIds, comparableIds, salesUnit, matches, feedback, overviews, pricingDetails, supplierHref, sourcingPlans, busy, onRole, onUse, onResearch, onFindImage, onSourcing, reviewAsin, standaloneReviewHref, onShowReviews, renderReviews }: Props) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("current");
   const [activeId, setActiveId] = useState("");
@@ -57,6 +63,8 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
   const reviewRows = allRows.filter(row => row.current && row.role !== "excluded");
   const current = reviewRows.find(row => row.asin === reviewAsin) ?? rows.find((row) => row.reference_id === activeId) ?? rows[0];
   const price = current?.offer?.price;
+  const overview = current?.current ? overviews?.[current.asin] : undefined;
+  const quoteDetails = current && price?.snapshot_id ? pricingDetails?.(current.asin, price.snapshot_id) || [] : [];
   const history = current?.offer?.price_history || [];
   const cues = current?.current ? feedback.filter((item) => item.asins.includes(current.asin)).slice(0, 2) : [];
   const link = current ? productImageUrl(current.rawImage, "amazon") : null;
@@ -161,10 +169,21 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
           </div>
         </div>
         <dl className="inspector-facts">
-          <div><dt>行情依据</dt><dd>{price ? `美国站新品报价 · ${priceLabels[price.state]} · 不含运费` : "暂无当前范围的报价对照"}{price?.snapshot_id && <button type="button" className="ml-2 text-primary-700 underline" onClick={() => onResearch(price.snapshot_id!)}>查看出处</button>}</dd></div>
-          <div><dt>评价线索</dt><dd>{cues.length ? cues.map((item) => `${item.topic} · ${item.family_count} 个商品家族`).join("；") : "暂无已归并的跨竞品线索"}</dd></div>
+          <div><dt>行情依据</dt><dd>{price ? `美国站新品报价 · ${priceLabels[price.state]} · 不含运费` : "暂无当前范围的报价对照"}{price?.snapshot_id && <button type="button" className="ml-2 text-primary-700 underline" onClick={() => onResearch(price.snapshot_id!)}>查看出处</button>}{quoteDetails.length > 0 && <p className="mt-1 text-xs text-slate-600">{quoteDetails.join(" · ")}</p>}</dd></div>
+          {overview?.feedback && <div><dt>本商品买家反馈</dt><dd>
+            <p>{overview.feedback.historical ? "历史证据" : "已归档"} · {overview.feedback.observed_at.slice(0, 10)} · {overview.feedback.snippet_count} 段不同原文</p>
+            {overview.feedback.positive.length > 0 && <p className="mt-1">正向 · {overview.feedback.positive.join("、")}</p>}
+            {overview.feedback.negative.length > 0 && <p className="mt-1">负向 · {overview.feedback.negative.join("、")}</p>}
+            {overview.feedback.trend && <p className="mt-1 text-xs text-slate-600">最新官方主题趋势 · {overview.feedback.trend.topic} · {overview.feedback.trend.point.end} · 出现占比 {overview.feedback.trend.point.value}%</p>}
+            <button type="button" className="mt-1 text-primary-700 underline" onClick={() => onShowReviews(current.asin, false)}>查看评论报告</button>
+            <button type="button" className="ml-3 text-primary-700 underline" onClick={() => onResearch(overview.feedback!.snapshot_id)}>查看研究出处</button>
+          </dd></div>}
+          {cues.length > 0 && <div><dt>跨竞品评价线索</dt><dd>{cues.map((item) => `${item.topic} · ${item.family_count} 个商品家族`).join(" · ")}</dd></div>}
           <div><dt>规格核对</dt><dd>{salesUnit && comparableIds.includes(current.reference_id) ? `已核对与本方案可比 · ${salesUnit.label}（${salesUnit.units_per_sale} 件）` : "规格和包装件数待核对"}</dd></div>
-          {!!current.imageSource && <div><dt>目录资料</dt><dd><button type="button" className="text-primary-700 underline" onClick={() => onResearch(current.imageSource!)}>查看此商品的目录记录</button></dd></div>}
+          {(overview?.catalog || current.imageSource) && <div><dt>目录资料</dt><dd>
+            {overview?.catalog && <p className="mb-1">{[overview.catalog.brand, overview.catalog.class_name, ...overview.catalog.parents.map(asin => `父 ASIN ${asin}`), overview.catalog.children.length ? `${overview.catalog.children.length} 个已确认子体` : "", overview.catalog.observed_at.slice(0, 10)].filter(Boolean).join(" · ")}</p>}
+            <button type="button" className="text-primary-700 underline" onClick={() => onResearch((overview?.catalog?.snapshot_id || current.imageSource)!)}>查看此商品的目录记录</button>
+          </dd></div>}
         </dl>
         {current.current && current.role === "direct" && <details className="border-b border-slate-200 py-3">
           <summary className="cursor-pointer text-sm font-medium">报价观察记录{history.length > 0 && ` · ${history.length}`}</summary>

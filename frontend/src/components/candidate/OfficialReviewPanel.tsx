@@ -26,6 +26,8 @@ type ReportRow = {
   trend?: { evidence_id: string; observed_at: string; points: { start: string; end: string; value: number }[] } | null;
 };
 type Report = OfficialReport & {
+  local_running?: boolean;
+  snippet_coverage?: { returned?: number | null; cloud_signals?: number; entries: { id: string; topic_id: string; status: "cited" | "read" | "waiting" | "excluded" }[] };
   snapshot_id: string; report_id: string; mode: "rules" | "ai"; model?: string; model_state?: string;
   generated_at?: string; summary: string; strengths: ReportRow[]; pain_points: ReportRow[];
   statuses: Record<string, string>; can_generate: boolean; available_topics: number;
@@ -163,17 +165,41 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
   }, [scopeKey, retry]);
   useEffect(() => () => localAI.current?.abort(), []);
 
+  const localRunning = report?.local_running;
+  useEffect(() => {
+    if (!scopeKey || !localRunning) return;
+    const abort = new AbortController();
+    const params = new URLSearchParams(JSON.parse(scopeKey));
+    let timer: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const data = await apiRequest<{ report: Report }>(`${path}?${params}`, { signal: abort.signal });
+        if (abort.signal.aborted) return;
+        setReport(data.report);
+        if (data.report?.local_running) timer = setTimeout(poll, 2600);
+        else if (data.report?.snippet_analysis?.pending) setReadError("仍有未读取的片段，可继续分析当前归档。");
+      } catch {
+        if (!abort.signal.aborted) {
+          setReport(previous => previous && { ...previous, local_running: false });
+          setReadError("暂时无法读取本地分析进度。可重读证据确认后台结果。");
+        }
+      }
+    }
+    timer = setTimeout(poll, 1500);
+    return () => { abort.abort(); clearTimeout(timer); };
+  }, [scopeKey, localRunning]);
+
   async function generate(activeReport: Report) {
-    if (!scope || localAI.current) return;
+    if (!scope || localAI.current || activeReport.local_running) return;
     if (activeReport.mode === "ai" && !activeReport.snippet_analysis?.pending) { remember(null); return; }
     const controller = new AbortController();
     localAI.current = controller;
     setGenerating(true);
     setReadError("");
     try {
-      const data = await apiRequest<Report>(`${path}/report`, {
+      const data = await apiRequest<Report>(`${path}/report?background=true`, {
         method: "POST", body: JSON.stringify({ ...scope, snapshot_id: activeReport.snapshot_id }), signal: controller.signal,
-      }, 115_000);
+      });
       if (!controller.signal.aborted) {
         setReport(data);
       }
@@ -295,8 +321,8 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
           {report.model && ` · ${report.model}`}{report.model_state === "partial" && " · 已保留可核对的内容"}
         </span>}
         <div className="flex flex-wrap items-center gap-2">
-          {(report?.mode !== "ai" || report.snippet_analysis?.pending && report.can_generate) && <button type="button" className="btn-dark" disabled={busy} onClick={() => void begin()}>
-            {generating ? "正在整理本地分析…" : report?.snippet_analysis?.pending ? "用已归档片段生成本地分析" :
+          {(report?.mode !== "ai" || report.snippet_analysis?.pending && report.can_generate || localRunning) && <button type="button" className="btn-dark" disabled={busy || localRunning} onClick={() => void begin()}>
+            {generating || localRunning ? "正在整理本地分析…" : report?.snippet_analysis?.pending ? "用已归档片段生成本地分析" :
               report?.model_state === "unavailable" ? "重试 AI 分析" : "生成评论分析"}
           </button>}
           {report && <button type="button" className="review-recheck" disabled={busy} onClick={() => void begin(true)}>重新核对官方证据</button>}
@@ -307,12 +333,16 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
           {actions}
         </div>
       </div>
-      {!!report?.snippet_analysis?.available && <p className="text-xs text-slate-600">
-        官方评论片段 · {report.snippet_analysis.available} 段不同文本
-        {report.snippet_analysis.analyzed > 0 && ` · 本机分析读取 ${report.snippet_analysis.analyzed} 段`}
-      </p>}
-      {(pending || reading || generating) && <p role="status" className="text-xs text-slate-600">
-        {pending ? "后台正在核对商品评价。完成后会继续生成报告。" : generating ? "本地模型正在挑选代表片段并整理验证建议。" : "正在读取已归档证据…"}
+      {!!report?.snippet_analysis?.available && <details className="text-xs text-slate-600">
+        <summary className="cursor-pointer">评论证据覆盖 · {report.snippet_coverage?.returned != null && `官方返回 ${report.snippet_coverage.returned} 次 · `}去重 {report.snippet_analysis.available} 段 · 本机读取 {report.snippet_analysis.analyzed} 段
+          {report.snippet_coverage?.cloud_signals != null && ` · 云端预览 ${report.snippet_coverage.cloud_signals} 条线索`}</summary>
+        <ul className="mt-2 flex max-h-40 flex-wrap gap-2 overflow-auto">{report.snippet_coverage?.entries.map((entry, index) =>
+          <li key={entry.id}><button type="button" className="rounded border border-slate-200 px-2 py-1 underline" onClick={() => showEvidence([entry.topic_id], [entry.id])}>
+            片段 {index + 1} · {entry.status === "cited" ? "已引用" : entry.status === "read" ? "已读取" : entry.status === "excluded" ? "无可分析正文" : "待读取"}
+          </button></li>)}</ul>
+      </details>}
+      {(pending || reading || generating || localRunning) && <p role="status" className="text-xs text-slate-600">
+        {pending ? "后台正在核对商品评价。完成后会继续生成报告。" : generating || localRunning ? "本地模型正在分批读取评论片段。离开页面后仍会继续。" : "正在读取已归档证据…"}
       </p>}
       {actionError && <p role="alert" className="text-xs text-amber-800">{actionError}</p>}
       {exportError && <p role="alert" className="text-xs text-amber-800">{exportError}</p>}

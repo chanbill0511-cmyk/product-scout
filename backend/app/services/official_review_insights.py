@@ -151,7 +151,17 @@ def deeper_findings(positives, negatives, disagreements, rows):
     return {"issues": issues[:4], "contexts": list(by_stage.values())[:5], "combined": combined}
 
 
-def cloud_input(report, *, legacy=False, version=None):
+_EXPERIENCE_TAGS = tuple((label, re.compile(pattern, re.I)) for label, pattern in (
+    ("拉出或取用", r"\b(?:pull(?:ed|ing)?|slide(?:s|d)?|take out)\b"),
+    ("限位或脱落", r"\b(?:stopper|fell|falls?|falling|tip(?:ped)? over|drop(?:ped)?)\b"),
+    ("粘贴或固定", r"\b(?:adhesive|tape|stick(?:y|ing)?|mount(?:ed|ing)?)\b"),
+    ("带纹理表面", r"\b(?:textured?|rough)\b"),
+    ("遇水或潮湿", r"\b(?:wet|moist|damp)\b"),
+    ("承载或负重", r"\b(?:heavy|weight|load(?:ed|ing)?|full)\b"),
+))
+
+
+def cloud_input(report, *, legacy=False, version=None, include_context=True):
     """Allowlisted, locally synthesized cues. Never copy official rows or metrics."""
     groups = []
     rows = [*report["strengths"], *report["pain_points"]] if legacy else sorted(
@@ -175,15 +185,22 @@ def cloud_input(report, *, legacy=False, version=None):
         # Keep negative evidence available for the cause section when positive themes dominate by volume.
         groups.sort(key=lambda item: item[1] not in _NEGATIVE_CUES)
     refs, signals, used = {}, [], set()
+    topics = {row["id"]: row for row in rows} if not legacy and include_context and (version or VERSION) >= 3 else {}
     for dimension, cue, ids in groups:
         if (dimension, cue) in used:
             continue
         if not legacy and len(signals) == 15:
             break
-        used.add((dimension, cue))
         token = f"S{len(signals) + 1}"
+        used.add((dimension, cue))
         signals.append({"id": token, "dimension": DIMENSIONS[dimension][0], "cue": cue})
-        refs[token] = ids
+        refs[token] = list(ids)
+    for signal in signals if topics else ():
+        texts = [clip["text"] for ref in refs[signal["id"]] for source in topics.get(ref, {}).get("sources", ())
+                 if not source.get("historical") for clip in source.get("review_snippets", ())]
+        context = [label for label, pattern in _EXPERIENCE_TAGS if any(pattern.search(text) for text in texts)]
+        if context:
+            signal["experience_tags"] = context
     payload = {"signals": signals}
     if not legacy:
         product = report.get("product") or {}
@@ -211,8 +228,8 @@ class OfficialCloudError(Exception):
         super().__init__(code)
 
 
-def cloud_identity(report, config, *, legacy=False, version=None):
-    payload, _ = cloud_input(report, legacy=legacy, version=version)
+def cloud_identity(report, config, *, legacy=False, version=None, include_context=True):
+    payload, _ = cloud_input(report, legacy=legacy, version=version, include_context=include_context)
     return digest([1 if legacy else version or VERSION, report["report_id"], config.model, config.api_base, payload])
 
 
@@ -222,6 +239,9 @@ def read_cloud(db, report, config, *, include_legacy=True):
         if row:
             return row.payload
         if include_legacy:
+            previous_context = tx.get(NAMESPACE, cloud_identity(report, config, include_context=False))
+            if previous_context:
+                return previous_context.payload
             previous = tx.get(NAMESPACE, cloud_identity(report, config, version=2))
             if previous:
                 return previous.payload
@@ -234,7 +254,7 @@ async def _call_cloud(config, payload, refs):
     provider = DeepSeekProvider(replace(config, max_tokens=4200, temperature=0.2))
     prompt = (
         "你是选品研究员。根据匿名体验线索，用简体中文分别分析三个章节。每章一到两条，每字段尽量一句话；"
-        "证据不足则返回空数组。反馈排行、提及量等统计由本机计算。"
+        "证据不足则返回空数组。experience_tags 是固定词表的观察方向，不表示标签之间必然存在因果。反馈排行、提及量等统计由本机计算。"
         "causes 分析常见差评问题和可能原因：只从负向或正负分歧线索出发，写出问题、可能触发的条件和复现办法。"
         "scenarios 分析待核验的使用情境：scenario 写具体环境或使用环节，task 写用户此时要完成的操作与目标，"
         "再写可能受影响的体验和验样动作。情境是用于验证的推演，不能声称已识别买家群体或某场景的频率。"
@@ -468,6 +488,7 @@ async def generate_cloud(db, report, config, still_current):
         still_current()
         stamp = datetime.now(timezone.utc).isoformat()
         value = {"version": VERSION, "model": config.model, "generated_at": stamp, "sections": sections,
+                 "has_experience_tags": any(signal.get("experience_tags") for signal in payload["signals"]),
                  "findings": [item for name in ("synthesis", "causes", "scenarios") for item in sections[name]],
                  "partial": partial, "rejections": rejections, "omissions": omissions}
         with db.write() as tx:

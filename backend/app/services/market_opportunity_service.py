@@ -217,6 +217,8 @@ def opportunity_from_document(document, *, include_decision=True, include_next_s
         value["profit_screen_views"] = {key: profit_screen_summary(active_profit_screen(value, None if key == "draft" else key))
                                        for key in value.get("profit_screens", {})}
         value["presentation"]["reference_images"] = images
+        from app.services.opportunity_review_insights import reference_feedback_overviews
+        value["presentation"]["reference_overviews"] = reference_feedback_overviews(value, now)
         value["decision_analysis"] = decision
         value["decision_analysis"]["feedback_hypotheses"] = build_feedback_hypotheses(value, now=now)
     return value

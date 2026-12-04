@@ -72,12 +72,12 @@ class OfficialSummaryRequest(BaseModel):
 
 
 @router.post("/official/report")
-async def official_review_report(req: OfficialSummaryRequest, owner=Depends(require_owner)):
+async def official_review_report(req: OfficialSummaryRequest, owner=Depends(require_owner), background: bool = False):
     authority = _authority()
     review = _official_review(owner, req.asin.upper(), req.opportunity_id, req.catalog_job_id, req.job_id)
     if not review or review["snapshot_id"] != req.snapshot_id:
         raise HTTPException(409, detail={"code": "REVIEW_EVIDENCE_CHANGED"})
-    report = await generate_report(opportunity_discovery_jobs.db, str(owner.id), authority, review)
+    report = await generate_report(opportunity_discovery_jobs.db, str(owner.id), authority, review, background=background)
     if authority != _authority():
         raise HTTPException(409, detail={"code": "CREDENTIAL_SCOPE_CHANGED"})
     current = _official_review(owner, req.asin.upper(), req.opportunity_id, req.catalog_job_id, req.job_id)

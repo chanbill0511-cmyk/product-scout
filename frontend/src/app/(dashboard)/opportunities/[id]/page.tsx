@@ -1,4 +1,5 @@
 "use client";
+import { buildOfficialResearchDigest } from "@/lib/officialResearchDigest";
 import type { FindingSelection } from "@/components/candidate/CloudReviewReportView";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
@@ -750,6 +751,12 @@ export default function OpportunityDetail() {
             salesUnit={selected?.sales_unit}
             matches={selected ? matches.filter((item: any) => item.concept_version_id === selected.version_id && item.match_status !== "rejected" && sameOpportunityScope(item.scope, o.research_scope)) : []}
             feedback={o.decision_analysis?.feedback_hypotheses || []}
+            overviews={o.presentation?.reference_overviews}
+            pricingDetails={(asin, snapshot) => {
+              const record = (o.research_results || []).find((item: any) => item.snapshot_id === snapshot
+                && item.operation === "pricing" && sameOpportunityScope(item.scope, o.research_scope));
+              return record ? buildOfficialResearchDigest(record, { asins: [asin] })?.rows.find(row => row.asin === asin)?.details || [] : [];
+            }}
             busy={busy || reuseBusy}
             onRole={async (referenceId, next) => {
               const saved = await write(`/references/${referenceId}`, {role: next}, "PATCH");

@@ -6,7 +6,7 @@ import { ApiError, apiRequest } from "@/lib/api";
 import type { CloudInsights } from "./OfficialReviewDetails";
 
 type Preview = { preview_id: string; model: string; enabled: boolean; configured: boolean; context?: string;
-  signals: { id: string; dimension: string; cue: string }[] };
+  signals: { id: string; dimension: string; cue: string; experience_tags?: string[] }[] };
 const base = "/api/v1/review-analyzer/official/insights";
 const rejectionLabels: Record<string, string> = {
   field_shape: "分析字段缺失或格式错误", missing_reference: "未填写线索编号",
@@ -84,6 +84,7 @@ export default function OfficialReviewCloud({ scope, snapshot, cloud, onResult, 
     <summary className="cursor-pointer text-sm font-semibold text-teal-800">{analyzed ? "DeepSeek 多维评论报告已生成" : "生成 DeepSeek 多维评论报告"}</summary>
     <p className="mt-2 text-xs leading-relaxed text-slate-600">DeepSeek 结合下列通用体验线索分别分析差评原因、使用情境和综合取舍。商品 ASIN、官方主题原始名称、数值、原文与证据编号留在本机。</p>
     {analyzed && <p className="mt-2 text-sm">{cloud.partial ? "已归档部分有依据的判断" : "已归档"} · {cloud.model} · {cloud.generated_at.slice(0, 10)}，可在「验证建议与洞察」查看。</p>}
+    {analyzed && !preview && <button type="button" className="mt-2 text-sm text-teal-800 underline" onClick={load}>重新预览当前线索</button>}
     {analyzed && !!omittedFields && <p className="mt-2 text-xs text-slate-600">已保留可核对内容 · 省略字段 · {omittedFields}</p>}
     {analyzed && !!rejectedFindings && <p className="mt-2 text-xs text-slate-600">未收录的判断 · {rejectedFindings}</p>}
     {cloud && !analyzed && <p className="mt-2 text-sm">已保留旧版云端报告。可用同一份证据生成多维报告。</p>}
@@ -91,14 +92,14 @@ export default function OfficialReviewCloud({ scope, snapshot, cloud, onResult, 
     {error && <p role="alert" className="mt-2 text-sm text-amber-800">{error}{" "}
       {!preview && <button type="button" className="underline" onClick={load}>重新预览</button>}{" "}
       <button type="button" className="underline" onClick={onLocal}>查看本机判断</button></p>}
-    {preview && !analyzed && <>
+    {preview && <>
       {!preview.enabled ? <p className="mt-2 text-sm">当前环境已关闭云端调用。</p> :
         !preview.configured ? <Link className="mt-2 inline-block text-sm underline" href="/settings">在设置中配置 DeepSeek</Link> :
         !preview.signals.length ? <p className="mt-2 text-sm">当前可用证据不足以提炼云端验样线索。</p> : <>
           <p className="mt-2 text-xs text-slate-600">发送预览 · DeepSeek / {preview.model}</p>
           {preview.context && <p className="mt-2 text-xs">通用使用情境 · {preview.context}</p>}
           <ul className="my-2 flex flex-wrap gap-2 text-xs">{preview.signals.map(item =>
-            <li className="rounded bg-slate-50 px-2 py-1" key={item.id}>{item.id} · {item.dimension} · {item.cue}</li>)}</ul>
+            <li className="rounded bg-slate-50 px-2 py-1" key={item.id}>{[item.id, item.dimension, item.cue, ...(item.experience_tags || [])].join(" · ")}</li>)}</ul>
           <button className="btn-dark" type="button" disabled={!!busy} onClick={() => run("正在生成差评原因、使用情境和综合洞察…", async signal => {
             const data = await apiRequest<CloudInsights>(base, { method: "POST", signal, body: JSON.stringify({
               ...subject, preview_id: preview.preview_id, expected_model: preview.model, confirmed: true,

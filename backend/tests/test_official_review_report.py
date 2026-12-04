@@ -140,6 +140,36 @@ def test_local_context_shares_space_between_positive_and_negative_topics():
     assert len(positive["snippets"]) > 1 and allowed[negative["id"]] == {"R2": "negative"}
 
 
+@pytest.mark.asyncio
+async def test_full_review_batches_preserve_coverage_and_resume_failed_inputs(monkeypatch, tmp_path):
+    review = feedback("batch")
+    review["returned_snippets"] = 21
+    review["topics"][0]["review_snippets"] = [
+        {"id": f"clip-{i}", "text": f"It holds my bottle in example {i}.", "subtopic": ""} for i in range(16)
+    ]
+    calls = []
+
+    async def interpret(facts):
+        clips = [clip for row in facts for clip in row["snippets"]]
+        calls.append([clip["id"] for clip in clips])
+        if len(calls) == 2:
+            raise ValueError("invalid batch")
+        return {"items": [], "summary": {"positive": [clips[0]["id"]]}}
+
+    monkeypatch.setattr(reports, "external_calls_disabled", lambda: False)
+    monkeypatch.setattr(reports, "local_interpret", interpret)
+    db = SelectionDB(tmp_path / "batch.sqlite3")
+    first = await reports.generate_report(db, "owner", ["credential", {}], review)
+    assert first["snippet_analysis"] == {"available": 16, "analyzed": 12, "pending": True}
+    assert first["snippet_coverage"]["returned"] == 21
+    assert sum(item["status"] == "waiting" for item in first["snippet_coverage"]["entries"]) == 4
+    second = await reports.generate_report(db, "owner", ["credential", {}], review)
+    assert [len(batch) for batch in calls] == [12, 4, 4]
+    assert calls[1] == calls[2] and not set(calls[0]).intersection(calls[2])
+    assert second["snippet_analysis"] == {"available": 16, "analyzed": 16, "pending": False}
+    assert second["report_id"] == first["report_id"]
+
+
 def test_summary_preserves_original_action_object_and_condition_without_the_model():
     data = feedback()
     data["topics"][0]["review_snippets"] = [

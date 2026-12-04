@@ -64,7 +64,7 @@ def _with_opportunity_product(report, opportunity, asin):
     return report
 
 
-def _topic_details(evidence, asin):
+def _topic_details(evidence, asin, returned=None):
     raw = evidence.get("payload") or {}
     if raw.get("asin") != asin or raw.get("marketplaceId") != US_MARKETPLACE_ID:
         return {}
@@ -87,6 +87,8 @@ def _topic_details(evidence, asin):
                 if label and label not in details["subtopics"] and len(details["subtopics"]) < 8:
                     details["subtopics"].append(label)
                 snippets = item.get("reviewSnippets")
+                if returned is not None and isinstance(snippets, list):
+                    returned.append(sum(isinstance(text, str) and bool(text.strip()) for text in snippets))
                 for snippet in snippets[:30] if isinstance(snippets, list) else []:
                     if not isinstance(snippet, str) or not snippet.strip():
                         continue
@@ -108,7 +110,7 @@ def _project(record, asin, now, *, archived=False):
     bundle = ((component.get("last_success") or {}).get("payload") or {})
     if bundle and (bundle.get("asin") != asin or bundle.get("marketplace") != "US"):
         return None
-    topics, statuses, errors = [], {}, {}
+    topics, statuses, errors, returned = [], {}, {}, []
     for bucket, (endpoint, entity_type) in RANKED_ENDPOINTS.items():
         collection = "review_topics" if bucket == "review_impact" else bucket
         nested = (bundle.get("components") or {}).get(endpoint) or {}
@@ -119,7 +121,7 @@ def _project(record, asin, now, *, archived=False):
         state = "unavailable"
         if entity and evidence_id and observed and observed <= now and expires:
             state = "observed" if now < expires and nested.get("status") in {"available", "empty", "partial"} else "historical"
-            details = _topic_details(evidence, asin) if entity_type == "asin" else {}
+            details = _topic_details(evidence, asin, returned) if entity_type == "asin" else {}
             rows = bundle.get(collection)
             if isinstance(rows, list):
                 rows = [(index, topic) for index, topic in enumerate(rows) if isinstance(topic, dict) and topic.get("endpoint") == endpoint]
@@ -151,7 +153,7 @@ def _project(record, asin, now, *, archived=False):
     trends = _review_trends(trend_evidence, asin, now) if trend_component.get("status") in {"available", "empty"} else []
     statuses["review_trends"] = "observed" if trends else "empty" if trend_component.get("status") == "empty" else "unavailable"
     return {"asin": asin, "snapshot_id": record.get("snapshot_id"), "component_key": key, "archived": archived,
-            "topics": topics, "trends": trends, "statuses": statuses, "errors": errors,
+            "topics": topics, "trends": trends, "statuses": statuses, "errors": errors, "returned_snippets": sum(returned),
             "product": _catalog_product(bundle, asin, now), "partial": component.get("status") == "partial"}
 
 
@@ -186,6 +188,43 @@ def _review_trends(evidence, asin, now):
                 results.append({"topic": item["topic"], "sentiment": polarity, "points": valid[-6:],
                                 "evidence_id": evidence["source_evidence_id"], "observed_at": evidence.get("observed_at")})
     return results
+
+
+def reference_feedback_overviews(opportunity, now):
+    from app.services.official_review_reports import _rows, _prioritize
+
+    scope = opportunity["research_scope"]
+    asins = {row["asin"] for row in opportunity["references"] if row.get("scope") == scope and row.get("role") != "excluded"}
+    views = {}
+    for archive in opportunity["research_results"]:
+        if archive.get("scope") != scope or archive.get("operation") != "reference_enrichment":
+            continue
+        for key in (archive.get("components") or {}):
+            asin = key.removeprefix("reference_")
+            if asin not in asins:
+                continue
+            projected = _project(archive, asin, now, archived=True)
+            if not projected:
+                continue
+            view = views.setdefault(asin, {})
+            product = projected.get("product")
+            if product and product["observed_at"] >= view.get("catalog", {}).get("observed_at", ""):
+                view["catalog"] = {key: product[key] for key in ("brand", "class_name", "parents", "children", "observed_at")}
+                view["catalog"]["snapshot_id"] = archive["snapshot_id"]
+            rows = _rows(projected)
+            if not rows:
+                continue
+            observed_at = max(source["observed_at"] for row in rows for source in row["sources"])
+            if observed_at < view.get("feedback", {}).get("observed_at", ""):
+                continue
+            clips = {clip["text"].casefold() for row in rows for source in row["sources"] for clip in source.get("review_snippets", [])}
+            trend = next((item for item in projected["trends"] if item.get("points")), None)
+            view["feedback"] = {"observed_at": observed_at, "snapshot_id": archive["snapshot_id"],
+                                "historical": all(row["historical"] for row in rows), "snippet_count": len(clips),
+                                "positive": [row["label"] for row in _prioritize(rows, "positive")[:2]],
+                                "negative": [row["label"] for row in _prioritize(rows, "negative")[:2]],
+                                "trend": {"topic": trend["topic"], "point": trend["points"][-1]} if trend else None}
+    return views
 
 
 def opportunity_feedback(queue, opportunity_id, asin, job_id=None):

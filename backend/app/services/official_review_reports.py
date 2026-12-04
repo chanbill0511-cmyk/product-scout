@@ -12,7 +12,7 @@ import httpx
 from app.integrations.ai_provider import LOCAL_OLLAMA
 from app.services.amazon_market_research_service import digest
 from app.services.review_dimensions import review_dimensions
-from app.services.official_review_insights import decorate, deeper_findings
+from app.services.official_review_insights import cloud_input, decorate, deeper_findings
 from app.services.integration_runtime_service import external_calls_disabled
 
 NAMESPACE = "official_review_reports"
@@ -108,7 +108,7 @@ def _topic_snippets(row):
 
 
 def _render(review, interpretations=(), *, mode="rules", model=None, generated_at=None, model_state=None,
-            snippet_input_count=None, buyer_feedback_ready=False, summary_selection=None):
+            snippet_input_count=None, buyer_feedback_ready=False, summary_selection=None, processed_clips=None):
     rows = _rows(review)
     interpretations = {item["id"]: item for item in interpretations}
     positives, negatives = _prioritize(rows, "positive"), _prioritize(rows, "negative")
@@ -122,8 +122,18 @@ def _render(review, interpretations=(), *, mode="rules", model=None, generated_a
         row["snippet_refs"] = linked
         if linked:
             row["feedback_label"] = interpretation["label"]
-    available = {item["text"].casefold() for group in snippets.values() for item in group.values()}
+    available = {}
+    cited = {key for row in rows for key in row["snippet_refs"]}
     buyer_summary = _buyer_summary(rows, snippets, summary_selection or {})
+    selected = set((buyer_summary or {}).get("snippet_refs", ()))
+    processed = set(processed_clips or ())
+    for row in rows:
+        for key, clip in snippets[row["id"]].items():
+            identity = _clip_identity(clip["text"])
+            entry = {"id": key, "topic_id": row["id"], "status": "cited" if key in cited or key in selected
+                     else "read" if identity in processed else "waiting" if re.search(r"\w", clip["text"]) else "excluded"}
+            if identity not in available or entry["status"] == "cited":
+                available[identity] = entry
     snippet_findings = [
         {"title": row["feedback_label"], "observation": row["insight"], "hypothesis": row["hypothesis"],
          "action": row["action"], "refs": [row["id"]], "snippet_refs": row["snippet_refs"],
@@ -150,7 +160,7 @@ def _render(review, interpretations=(), *, mode="rules", model=None, generated_a
         {**trend, "label": TRANSLATIONS.get(_topic_key(trend)[1], trend["topic"])}
         for trend in review.get("trends", [])
     ]
-    return {"schema": VERSION, "asin": review["asin"], "marketplace": "US", "snapshot_id": review["snapshot_id"],
+    report = {"schema": VERSION, "asin": review["asin"], "marketplace": "US", "snapshot_id": review["snapshot_id"],
             "mode": mode, "model": model, "model_state": model_state, "generated_at": generated_at,
             "dimensions": review_dimensions(review, rows), "topics": rows,
             "disagreements": disagreements,
@@ -158,12 +168,15 @@ def _render(review, interpretations=(), *, mode="rules", model=None, generated_a
             "buyer_summary": buyer_summary,
             "snippet_analysis": {"available": len(available), "analyzed": snippet_input_count or 0,
                                  "pending": bool(available and not buyer_feedback_ready)},
+            "snippet_coverage": {"returned": review.get("returned_snippets"), "entries": list(available.values())},
             "trends": trends, "product": review.get("product"),
             "summary": summary, "strengths": positives, "pain_points": negatives,
             "available_topics": len(rows), "statuses": review["statuses"],
             "quick_read": {"strength": primary["label"] if primary else None, "pain_point": issue["label"] if issue else None,
                            "weak_issues": weak_issues},
             "can_generate": any(not row["historical"] for row in positives + negatives)}
+    report["snippet_coverage"]["cloud_signals"] = len(cloud_input(report)[0]["signals"])
+    return report
 
 
 def _identity(owner, authority, review, *, model=None):
@@ -184,7 +197,8 @@ def read_report(db, owner, authority, review):
         for candidate in identities:
             if row:
                 break
-            row = (tx.get(NAMESPACE, _snippet_identity(candidate, version=4))
+            row = (tx.get(NAMESPACE, _snippet_identity(candidate, version=5))
+                   or tx.get(NAMESPACE, _snippet_identity(candidate, version=4))
                    or tx.get(NAMESPACE, _snippet_identity(candidate, version=3))
                    or tx.get(NAMESPACE, _snippet_identity(candidate, version=2))
                    or tx.get(NAMESPACE, _snippet_identity(candidate, version=1))
@@ -196,10 +210,12 @@ def read_report(db, owner, authority, review):
     if not current and report["snippet_analysis"]["available"]:
         report["snippet_analysis"]["pending"] = True
     # Keep existing cloud report references valid when the local model changes.
-    return {**report, "report_id": archive_identity}
+    return {**report, "report_id": archive_identity,
+            "local_running": (str(db.path), _snippet_identity(identity)) in _inflight
+            or (str(db.path), identity) in _inflight}
 
 
-def _snippet_identity(identity, version=5):
+def _snippet_identity(identity, version=6):
     return digest([f"snippet_analysis.v{version}", identity])
 
 
@@ -275,7 +291,7 @@ async def _ollama_json(instructions, inputs, schema, *, timeout, tokens):
             "model": LOCAL_OLLAMA.model, "stream": False, "format": schema, "think": False,
             "messages": [{"role": "system", "content": instructions},
                          {"role": "user", "content": json.dumps(inputs, ensure_ascii=False, separators=(",", ":"))}],
-            "options": {"temperature": 0.15, "num_ctx": 16384, "num_predict": tokens},
+            "options": {"temperature": 0.15, "num_ctx": 32768, "num_predict": tokens},
         })
         response.raise_for_status()
         return json.loads(response.json()["message"]["content"])
@@ -318,7 +334,7 @@ async def local_interpret(facts):
         "有片段时优先选用明确的片段；只有主题时，按主题做待验证解读，避免把主题名扩写成买家经历。"
         "label 用简短中文说清买家具体喜欢或抱怨什么，优先用片段里的物件加使用结果。"
         "insight 用自然中文转述买家怎么用、哪里方便或哪里不顺。细节只来自引用片段。"
-        "可以写「有买家提到」，避免推断人群、普遍性、成因或把试验建议写进反馈。"
+        "可以写「有买家提到」，避免推断人群、普遍性、成因或把试验建议写进反馈。同一段同时提到优点和问题时，保留限定条件与反例。"
         "hypothesis 写仍需验证的解释。action 另外写卖家能做的一项样品核验，包含怎么试和观察什么。"
         "使用简短中文，正文各字段不写阿拉伯数字、百分号、模拟评论、销量或星级结论。"
         "先确定主题 id，再从该行的 snippets 里复制一至三个片段 id 到 support；逐条核对片段确实来自当前行。每句尽量在六十字内。"
@@ -342,7 +358,11 @@ def _clip_score(item):
             -abs(len(text) - 100))
 
 
-def _model_input(report):
+def _clip_identity(text):
+    return digest(" ".join(text.casefold().split()))
+
+
+def _model_input(report, *, all_clips=False):
     primary = {row["id"]: row for row in [*report["strengths"], *report["pain_points"]] if not row["historical"]}
     ranked = {row["id"]: sorted(_topic_snippets(row).values(), key=_clip_score, reverse=True) for row in report["topics"]}
     with_snippets = [row for row in report["topics"] if ranked[row["id"]]]
@@ -359,13 +379,15 @@ def _model_input(report):
     clip_samples = [ranked[row_id] for row_id in rows]
     for batch in zip_longest(*clip_samples):
         for row_id, item in zip(rows, batch):
-            if not item or ordinal >= 48:
+            if not item or not all_clips and ordinal >= 48:
                 continue
-            snippet = item["text"][:360]
+            snippet = item["text"] if all_clips else item["text"][:360]
             normalized = " ".join(re.findall(r"\w+", snippet.casefold()))
-            signature = rows[row_id]["sentiment"], normalized
+            signature = rows[row_id]["sentiment"], _clip_identity(snippet) if all_clips else normalized
             size = len(snippet) + len(item["subtopic"]) + 48
-            if not normalized or signature in used or size > remaining or len(excerpts_by_topic[row_id]) >= 4:
+            if not normalized or signature in used:
+                continue
+            if not all_clips and (size > remaining or len(excerpts_by_topic[row_id]) >= 4):
                 continue
             remaining -= size
             ordinal += 1
@@ -373,7 +395,7 @@ def _model_input(report):
             excerpts_by_topic[row_id].append({"id": key, "text": snippet, "subtopic": item["subtopic"]})
             refs_by_topic[row_id][key] = item["id"]
             used.add(signature)
-        if remaining < 48 or ordinal >= 48:
+        if not all_clips and (remaining < 48 or ordinal >= 48):
             break
     facts, allowed = [], {}
     for row_id, row in rows.items():
@@ -387,44 +409,95 @@ def _model_input(report):
     return facts, allowed, len({text for _, text in used})
 
 
+def _review_batches(facts, processed):
+    # Rotate through topics and alternate polarities in the order chosen by _model_input.
+    source_rows = {row["id"]: row for row in facts}
+    rows, size, count = {}, 0, 0
+    for group in zip_longest(*(row["snippets"] for row in facts)):
+        for row, clip in zip(facts, group):
+            if not clip or _clip_identity(clip["text"]) in processed:
+                continue
+            length = len(clip["text"]) + len(clip["subtopic"]) + 90
+            if rows and (count == 12 or size + length > 4_000):
+                yield list(rows.values())
+                rows, size, count = {}, 0, 0
+            current = rows.setdefault(row["id"], {**source_rows[row["id"]], "snippets": []})
+            current["snippets"].append(clip)
+            count += 1
+            size += length
+    if rows:
+        yield list(rows.values())
+
+
 async def _generate(db, identity, report):
-    facts, allowed, snippet_count = _model_input(report)
+    facts, allowed, _ = _model_input(report, all_clips=True)
     if not facts or external_calls_disabled():
         return None
-    try:
-        result = await local_interpret(facts)
-        accepted = _interpretations(result, allowed)
-        selected = _summary_inputs(result, allowed, facts)
-    except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
+    with db.read() as tx:
+        stored = tx.get(NAMESPACE, identity)
+    previous = stored.payload["interpretation"] if stored else {}
+    processed = set(previous.get("processed_clips") or ())
+    selected = dict(previous.get("summary_selection") or {})
+    interpretations = {item["id"]: item for item in previous.get("interpretations", ())}
+    available = {_clip_identity(clip["text"]) for row in facts for clip in row["snippets"]}
+    batches = _review_batches(facts, processed) if available else iter((facts,))
+    failed, advanced = False, False
+    for index, batch in enumerate(batches):
+        if index == 6:
+            break
+        aliases = {row["id"]: {clip["id"]: allowed[row["id"]][clip["id"]] for clip in row["snippets"]}
+                   for row in batch}
+        try:
+            result = await local_interpret(batch)
+            if not isinstance(result, dict) or not isinstance(result.get("items"), list):
+                failed = True
+                continue
+            accepted = _interpretations(result, aliases)
+            selections = _summary_inputs(result, aliases, batch)
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError):
+            failed = True
+            continue
+        if not accepted and not selections:
+            failed = True
+            continue
+        advanced = True
+        processed.update(_clip_identity(clip["text"]) for row in batch for clip in row["snippets"])
+        for side, link in selections.items():
+            selected.setdefault(side, link)
+        for item in accepted:
+            interpretations.setdefault(item["id"], item)
+    if not advanced:
         return None
-    if not accepted and not selected:
-        return None
-    stamp = datetime.now(timezone.utc).isoformat()
-    target = min(sum(bool(row["snippets"]) for row in facts), SNIPPET_FINDINGS_LIMIT) if snippet_count else min(len(facts), 8)
-    complete = len(accepted) >= target
-    interpretations = {item["id"]: item for item in accepted}
     for row in report["topics"]:
         if row.get("insight"):
             interpretations.setdefault(row["id"], {
                 **{key: row[key] for key in ("id", "insight", "hypothesis", "action", "snippet_refs")},
                 "label": row.get("feedback_label", row["label"]),
             })
+    stamp = datetime.now(timezone.utc).isoformat()
+    ready = bool(available) and available <= processed
+    target = min(sum(bool(row["snippets"]) for row in facts), SNIPPET_FINDINGS_LIMIT) if available else min(len(facts), 8)
+    complete = (ready or not available) and len(interpretations) >= target
     value = {"interpretations": list(interpretations.values()), "mode": "ai", "model": LOCAL_OLLAMA.model,
-             "generated_at": stamp, "model_state": "complete" if complete else "partial",
-             "snippet_input_count": snippet_count, "buyer_feedback_ready": bool(snippet_count), "summary_selection": selected}
+             "generated_at": stamp, "model_state": "complete" if complete and not failed else "partial",
+             "snippet_input_count": len(processed), "processed_clips": sorted(processed),
+             "buyer_feedback_ready": ready, "summary_selection": selected}
+    rows = [row for row in report["topics"] if row["id"] in allowed]
+    sources = {source["evidence_id"] for row in rows for source in row["sources"] if not source["historical"]}
+    sources.update(row["trend"]["evidence_id"] for row in rows if row["trend"])
+    payload = {"interpretation": value, "sources": sorted(sources)}
     with db.write() as tx:
         old = tx.get(NAMESPACE, identity)
-        if old:
+        if old and (not stored or old.revision != stored.revision):
             return old.payload["interpretation"]
-        rows = [row for row in report["topics"] if row["id"] in allowed]
-        sources = {source["evidence_id"] for row in rows for source in row["sources"] if not source["historical"]}
-        sources.update(row["trend"]["evidence_id"] for row in rows if row["trend"])
-        tx.insert(NAMESPACE, identity, {"interpretation": value, "sources": sorted(sources)},
-                  created_at=stamp)
+        if old:
+            tx.replace(NAMESPACE, identity, payload, expected_revision=old.revision, updated_at=stamp)
+        else:
+            tx.insert(NAMESPACE, identity, payload, created_at=stamp)
     return value
 
 
-async def generate_report(db, owner, authority, review):
+async def generate_report(db, owner, authority, review, *, background=False):
     existing = read_report(db, owner, authority, review)
     needs_upgrade = existing["snippet_analysis"]["pending"]
     if (existing["mode"] == "ai" and not needs_upgrade) or not existing["can_generate"]:
@@ -437,6 +510,8 @@ async def generate_report(db, owner, authority, review):
         task = asyncio.create_task(_generate(db, identity, existing))
         _inflight[key] = task
         task.add_done_callback(lambda done: _inflight.pop(key, None))
+    if background:
+        return {**existing, "local_running": True}
     result = await asyncio.shield(task)
-    return ({"report_id": existing["report_id"], **_render(review, **result)} if result
-            else {**existing, "model_state": "unavailable"})
+    return ({"report_id": existing["report_id"], **_render(review, **result), "local_running": False} if result
+            else {**existing, "model_state": "unavailable", "local_running": False})
