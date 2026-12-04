@@ -101,6 +101,21 @@ test('the catalog shows the exact Amazon link, distinct review counts, and obser
   assert.doesNotMatch(html, /#4,000|2026-12-01|Keepa|卖家精灵/);
 });
 
+test('catalog previews can display a batch quote and keep the Amazon link inside the overview', () => {
+  const [asin] = digestAsins;
+  const html = ReactDOMServer.renderToStaticMarkup(React.createElement(CatalogPreview, {
+    row: { asin, title: 'Decoration organizer', item_count: 2 },
+    observedAt,
+    batchQuote: {state: 'historical', price_min_usd: 20, price_max_usd: 24, offer_count: 3, observed_at: observedAt},
+  }));
+  assert.match(html, /历史新品报价/);
+  assert.match(html, /\$20\.00–\$24\.00/);
+  assert.match(html, /3 个报价样本/);
+  assert.match(html, /每件 \$10\.00–\$12\.00/);
+  assert.ok(html.includes(`href="https://www.amazon.com/dp/${asin}"`));
+  assert.doesNotMatch(html, /正在查询 Amazon 报价|选入机会/);
+});
+
 test('the pricing digest separates verified comparable offers, shipping, reference prices, and missed ASINs', () => {
   const [first, second, third, fourth] = digestAsins;
   const offers = (items, condition = 'New') => ({ lowestPricedOffersInput: { itemCondition: condition, offerType: 'Consumer' }, offers: items });

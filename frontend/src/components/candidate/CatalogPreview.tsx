@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import ProductImage from "@/components/product/ProductImage";
 import CatalogObservationPanel from "@/components/candidate/CatalogObservationPanel";
 import { bilingualCatalogValue } from "@/lib/catalogLabels";
-import type { useCatalogPreviewMetrics } from "@/lib/catalogPreviewMetrics";
+import type { PreviewPrice, useCatalogPreviewMetrics } from "@/lib/catalogPreviewMetrics";
 import type { ResultRow } from "@/lib/useDiscoveryJob";
 
 const us = "ATVPDKIKX0DER";
@@ -42,16 +42,17 @@ function utcTime(value: string) {
   return <time dateTime={value}>{value.slice(0, 16).replace("T", " ")} UTC</time>;
 }
 
-function Quote({ metrics, quantity }: { metrics?: Metrics; quantity?: number | null }) {
+function Quote({ metrics, batchQuote, quantity }: { metrics?: Metrics; batchQuote?: PreviewPrice; quantity?: number | null }) {
   const state = metrics?.quote;
-  const price = state?.data;
+  const price = batchQuote ?? state?.data;
   const low = price?.price_min_usd;
   const high = price?.price_max_usd;
   return <Field label={price?.state === "historical" ? "历史新品报价" : "新品报价区间"}>
     {low != null && high != null ? <>
       <p className="font-semibold tabular-nums text-teal-900">{priceRange(low, high)}</p>
       <p className="mt-1 text-slate-600">
-        {price?.offer_count} 个报价样本 · 未含运费{price?.observed_at && <> · {utcTime(price.observed_at)}</>}
+        {price?.offer_count == null ? "报价样本" : `${price.offer_count} 个报价样本`} · 未含运费
+        {price?.observed_at && <> · {utcTime(price.observed_at)}</>}
       </p>
       {quantity != null && quantity > 1 && <p className="mt-1 tabular-nums text-slate-600">
         按目录件数折合每件 {priceRange(low / quantity, high / quantity)}
@@ -60,16 +61,17 @@ function Quote({ metrics, quantity }: { metrics?: Metrics; quantity?: number | n
       <span>{state?.error || (price?.state === "no_price" ? "暂无可用的新品报价"
         : price?.state === "parent" ? "请选择具体子体查看报价"
         : price?.error_code === "HTTP_403" ? "Amazon 账号暂无报价权限"
-        : price?.state === "unavailable" ? "报价暂不可用" : metrics ? "正在查询 Amazon 报价…" : "暂无报价")}</span>
-      {(state?.error || price?.state === "unavailable") && <button type="button" onClick={metrics?.retryQuote}
+        : price?.state === "unavailable" ? "报价暂不可用"
+        : price?.state === "unqueried" ? "本批暂未取得报价" : metrics ? "正在查询 Amazon 报价…" : "暂无报价")}</span>
+      {metrics?.retryQuote && (state?.error || price?.state === "unavailable") && <button type="button" onClick={metrics.retryQuote}
         className="text-primary-700 underline">重试</button>}
     </div>}
   </Field>;
 }
 
-export default function CatalogPreview({ row, observedAt, selected, onSelect, onReviews, metrics }: {
-  row: ResultRow; observedAt: string; selected: boolean; onSelect: () => void; onReviews?: () => void;
-  metrics?: Metrics;
+export default function CatalogPreview({ row, observedAt, selected, onSelect, onReviews, metrics, batchQuote }: {
+  row: ResultRow; observedAt: string; selected?: boolean; onSelect?: () => void; onReviews?: () => void;
+  metrics?: Metrics; batchQuote?: PreviewPrice;
 }) {
   const dimensions = row.dimensions?.find(item => item?.marketplaceId === us);
   const classification = row.catalog_classification?.displayName ||
@@ -100,7 +102,7 @@ export default function CatalogPreview({ row, observedAt, selected, onSelect, on
       </div>
     </div>
     <dl className="mt-3 divide-y divide-slate-100 border-y border-slate-100 text-xs">
-      <Quote metrics={metrics} quantity={row.item_count} />
+      <Quote metrics={metrics} batchQuote={batchQuote} quantity={row.item_count} />
       <Field label="类目畅销排名">{ranks.length ? <ul className="space-y-0.5">
         {ranks.map(rank => <li key={rank}>{rank}</li>)}
       </ul> : "目录未提供"}</Field>
@@ -123,9 +125,9 @@ export default function CatalogPreview({ row, observedAt, selected, onSelect, on
     </dl>
     <p className="mt-2 break-words text-xs text-slate-500">目录观察 {time ? utcTime(time) : "时间未提供"}</p>
     {row.source_evidence_id && <details className="mt-1 break-all text-xs text-slate-500"><summary className="cursor-pointer">目录证据</summary>{row.source_evidence_id}</details>}
-    <div className="mt-3 flex flex-wrap gap-2">
-      <button type="button" className={selected ? "btn-light" : "btn-dark"} onClick={onSelect}>{selected ? "取消选入" : "选入机会"}</button>
+    {(onSelect || onReviews) && <div className="mt-3 flex flex-wrap gap-2">
+      {onSelect && <button type="button" className={selected ? "btn-light" : "btn-dark"} onClick={onSelect}>{selected ? "取消选入" : "选入机会"}</button>}
       {onReviews && <button type="button" className="btn-light" onClick={onReviews}>看官方评论</button>}
-    </div>
+    </div>}
   </section>;
 }

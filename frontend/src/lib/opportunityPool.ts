@@ -14,6 +14,9 @@ export const emptyPoolFilters: PoolFilters = { min: "", max: "", repeat: false }
 export type PoolPrice = {
   state: "unqueried" | "observed" | "historical" | "no_price" | "unavailable";
   offer_points_usd?: number[];
+  price_min_usd?: number | null;
+  price_max_usd?: number | null;
+  offer_count?: number;
   observed_at?: string;
   expires_at?: string;
   source_evidence_id?: string;

@@ -3,9 +3,9 @@ import { apiRequest } from "@/lib/api";
 import { opportunityError } from "@/lib/useDiscoveryJob";
 
 export type PreviewPrice = {
-  state: "observed" | "historical" | "no_price" | "unavailable" | "parent";
-  price_min_usd?: number;
-  price_max_usd?: number;
+  state: "unqueried" | "observed" | "historical" | "no_price" | "unavailable" | "parent";
+  price_min_usd?: number | null;
+  price_max_usd?: number | null;
   offer_count?: number;
   observed_at?: string;
   error_code?: string;
@@ -38,14 +38,14 @@ export type CatalogObservations = {
 
 export type PreviewLookup<T> = { path: string; data?: T; error?: string };
 
-export function useCatalogPreviewMetrics(path: string) {
+export function useCatalogPreviewMetrics(path: string, requestPrice = true) {
   const [quote, setQuote] = useState<PreviewLookup<PreviewPrice>>();
   const [observations, setObservations] = useState<PreviewLookup<CatalogObservations> & { busy: boolean }>();
   const observationsRequest = useRef<AbortController | null>(null);
   const [quoteRetry, setQuoteRetry] = useState(0);
 
   useEffect(() => {
-    if (!path) return;
+    if (!path || !requestPrice) return;
     const controller = new AbortController();
     apiRequest<PreviewPrice>(`${path}/price`, { method: "POST", signal: controller.signal })
       .then(data => {
@@ -55,7 +55,7 @@ export function useCatalogPreviewMetrics(path: string) {
         if (!controller.signal.aborted) setQuote({ path, error: opportunityError(error, "暂时无法读取报价") });
       });
     return () => controller.abort();
-  }, [path, quoteRetry]);
+  }, [path, quoteRetry, requestPrice]);
 
   const requestObservations = useCallback(async (suffix = "", input?: PageReviewInput | { enabled: boolean }) => {
     if (!path) return false;
@@ -87,7 +87,7 @@ export function useCatalogPreviewMetrics(path: string) {
   return {
     quote: quote?.path === path ? quote : undefined,
     observations: observations?.path === path ? observations : undefined,
-    retryQuote: () => { setQuote(undefined); setQuoteRetry(value => value + 1); },
+    retryQuote: requestPrice ? () => { setQuote(undefined); setQuoteRetry(value => value + 1); } : undefined,
     reloadObservations: () => requestObservations(),
     savePageReview: (input: PageReviewInput) => requestObservations("/review", input),
     setTracking: (enabled: boolean) => requestObservations("/tracking", { enabled }),

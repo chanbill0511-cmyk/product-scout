@@ -2,9 +2,11 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
+import CatalogPreview from "@/components/candidate/CatalogPreview";
 import ProductImage from "@/components/product/ProductImage";
 import { ApiError, apiRequest } from "@/lib/api";
-import { jobPath, opportunityError, type DiscoveryJob } from "@/lib/useDiscoveryJob";
+import { jobPath, opportunityError, type Catalog, type DiscoveryJob } from "@/lib/useDiscoveryJob";
+import { useCatalogPreviewMetrics } from "@/lib/catalogPreviewMetrics";
 import { currentPrice, matchesPrice, priceBounds } from "@/lib/opportunityPool";
 import type { PoolReference, PoolResult } from "@/lib/opportunityPoolTypes";
 import { keywordList, packageTier, priceScreen } from "@/lib/multiKeywordScreen";
@@ -55,7 +57,9 @@ const references = (result: PoolResult) => [...new Map(
   result.groups.flatMap(group => group.references.filter(row => !row.is_parent).map(row => [row.asin, row] as const)),
 ).values()];
 
-export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { initialKeyword: string; onSaved?: () => void }) {
+export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onReviews }: {
+  initialKeyword: string; onSaved?: () => void; onReviews: (jobId: string, asin: string) => void;
+}) {
   const [input, setInput] = useState(initialKeyword);
   const [batches, setBatches] = useState<Batch[]>([]);
   const [min, setMin] = useState("19.90");
@@ -67,6 +71,8 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
   const [error, setError] = useState("");
   const [saved, setSaved] = useState<Record<string, string>>({});
   const [observing, setObserving] = useState("");
+  const [activeAsin, setActiveAsin] = useState("");
+  const [previewCatalog, setPreviewCatalog] = useState<{ jobId: string; catalog?: Catalog; error?: string }>();
   const controller = useRef<AbortController | null>(null);
   const saveLock = useRef(false);
   const saveBodies = useRef<Record<string, string>>({});
@@ -98,6 +104,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
       setError("检查售价上下限。"); return;
     }
     setError("");
+    if (!retry) setActiveAsin("");
     const abort = new AbortController();
     controller.current = abort;
     const signal = abort.signal;
@@ -244,6 +251,35 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
     ((outcome === "included" || matches.length > 0) && (!standard || tier !== "unknown") || pending && outcome !== "excluded")) : [];
   const historical = visible.filter(({price}) => price.state === "historical").length;
   const retryable = batches.some(batch => !batch.done);
+  const active = visible.find(entry => entry.row.asin === activeAsin);
+  const activeJobId = active?.batch.catalogId;
+  const previewPath = active && activeJobId ? `${jobPath}/${activeJobId}/asins/${active.row.asin}` : "";
+  const metrics = useCatalogPreviewMetrics(previewPath, false);
+
+  useEffect(() => {
+    if (!activeJobId) return;
+    const abort = new AbortController();
+    apiRequest<DiscoveryJob>(`${jobPath}/${activeJobId}`, { signal: abort.signal })
+      .then(job => {
+        if (abort.signal.aborted) return;
+        setPreviewCatalog(job.catalog ? { jobId: activeJobId, catalog: job.catalog } : {
+          jobId: activeJobId,
+          error: job.error_code === "DISCOVERY_EXPIRED" ? "原目录已过期，重新查询可查看完整目录资料。" : "完整目录资料暂不可用。",
+        });
+      })
+      .catch(failure => {
+        if (!abort.signal.aborted) setPreviewCatalog({ jobId: activeJobId, error: opportunityError(failure, "完整目录资料暂不可用。") });
+      });
+    return () => abort.abort();
+  }, [activeJobId]);
+
+  const loadedCatalog = previewCatalog?.jobId === activeJobId ? previewCatalog : undefined;
+  const preview = active && <>
+    {loadedCatalog?.error && <p className="mb-2 text-xs text-slate-600" role="status">{loadedCatalog.error}</p>}
+    <CatalogPreview row={loadedCatalog?.catalog?.products.find(row => row.asin === active.row.asin) ?? active.row}
+      observedAt={active.row.observed_at} batchQuote={active.price} metrics={previewPath ? metrics : undefined}
+      onReviews={activeJobId && !loadedCatalog?.error ? () => onReviews(activeJobId, active.row.asin) : undefined} />
+  </>;
   return <div className="space-y-4">
     <form className="space-y-3 border-b border-slate-200 pb-4" onSubmit={run}>
       <label className="block text-sm font-medium">美国市场关键词（每行一个）
@@ -275,18 +311,25 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
         <p className="text-xs text-slate-600">{visible.length}/{unique.size} 件 · 按 ASIN 去重{historical > 0 && ` · ${historical} 件历史报价待复核`}</p>
       </div>
       {visible.length === 0 && <p className="text-sm text-slate-600">当前没有满足筛选的商品。可显示待补项，查看还缺哪些依据。</p>}
-      <ul className="divide-y divide-slate-200 border-y border-slate-200">
+      <div className={`grid items-start gap-4 ${active ? "xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]" : ""}`}>
+      <ul className="min-w-0 divide-y divide-slate-200 border-y border-slate-200">
         {visible.map(({row, batch, tier, price, matches}) => {
           const values = price.offer_points_usd || [];
           const priceText = values.length ? money.format(Math.min(...values)) + (Math.min(...values) === Math.max(...values) ? "" : `–${money.format(Math.max(...values))}`) : "";
           const pack = row.spec.package_dimensions_cm;
           const size = pack?.length && pack.width && pack.height ? `${[pack.length, pack.width, pack.height].map(n => (n / 2.54).toFixed(1)).join(" × ")} in` : "尺寸未记录";
-          return <li key={row.asin} className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3">
-            <ProductImage source="amazon" url={row.main_image_url} title={row.title || row.asin} className="h-14 w-14" />
-            <div className="min-w-0 flex-1 basis-48">
-              <a className="block break-words text-sm font-medium text-primary-700 hover:underline" href={`https://www.amazon.com/dp/${row.asin}`} target="_blank" rel="noreferrer">{row.title || row.asin} ↗</a>
-              <p className="mt-1 break-words text-xs text-slate-600">{row.asin} · {batch.keyword}</p>
-            </div>
+          return <li key={row.asin} className={`min-w-0 py-3 ${activeAsin === row.asin ? "bg-teal-50" : ""}`}>
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+            <button type="button" aria-expanded={activeAsin === row.asin}
+              aria-label={`查看商品概况 ${row.title ? `${row.title} · ` : ""}${row.asin}`}
+              onClick={() => setActiveAsin(current => current === row.asin ? "" : row.asin)}
+              className="flex min-w-0 flex-1 basis-48 items-center gap-4 text-left hover:text-primary-700">
+              <ProductImage source="amazon" url={row.main_image_url} title={row.title || row.asin} className="h-14 w-14" />
+              <span className="min-w-0">
+                <span className="block break-words text-sm font-medium">{row.title || row.asin}</span>
+                <span className="mt-1 block break-words text-xs text-slate-600">{row.asin} · {batch.keyword}</span>
+              </span>
+            </button>
             <div className="min-w-28 text-xs">
               <p className="font-semibold tabular-nums">{price.state === "observed" ? priceText : errors[price.error_code || ""] || sourceLabels[price.state]}{price.state === "historical" && priceText ? ` · ${priceText}` : ""}</p>
               {!!matches.length && bounds.active && <p className="mt-1 font-medium tabular-nums">{price.state === "historical" ? "历史命中价" : "命中价"} {matches.map(value => money.format(value)).join("、")}</p>}
@@ -301,7 +344,9 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
                   disabled={!!running || !!saving || !batch.result?.catalog_snapshot.result_id || !!saveBodies.current[`${batch.catalogId}:${row.asin}`]}
                   onClick={() => setObserving(observing === row.asin ? "" : row.asin)}>补充原页观测</button>
               </div>}
-            {observing === row.asin && !saved[row.asin] && <form className="w-full rounded-lg bg-slate-50 p-3" onSubmit={event => saveObservation(event, row, batch)}>
+            </div>
+            {activeAsin === row.asin && <div className="mt-3 xl:hidden">{preview}</div>}
+            {observing === row.asin && !saved[row.asin] && <form className="mt-2 w-full rounded-lg bg-slate-50 p-3" onSubmit={event => saveObservation(event, row, batch)}>
               <p className="mb-2 text-sm">填写 Amazon 商品页上实际看到的价格或徽标。</p>
               <fieldset disabled={!!running || !!saving || !!saveBodies.current[`${batch.catalogId}:${row.asin}`]} className="grid items-end gap-2 sm:grid-cols-3 lg:grid-cols-6">
                 <label className="text-xs">观测日期<input className="field mt-1" name="date" type="date" required /></label>
@@ -315,6 +360,8 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved }: { ini
           </li>;
         })}
       </ul>
+      {preview && <aside className="sticky top-20 hidden max-h-[calc(100dvh-6rem)] min-w-0 overflow-y-auto xl:block">{preview}</aside>}
+      </div>
     </>}
   </div>;
 }

@@ -199,7 +199,9 @@ export default function OpportunityDiscovery({ initialKeyword = "", onSaved }: {
           <button key={key} type="button" disabled={!!busy || lookup.busy} aria-pressed={mode === key} className={mode === key ? "btn-dark" : "btn-light"}
             onClick={() => { setMode(key); setError(""); if (key === "multi") setMultiOpened(true); }}>{label}</button>)}
       </div>
-    {multiOpened && <div className="mt-4" hidden={mode !== "multi"}><MultiKeywordDiscovery initialKeyword={keyword} onSaved={onSaved} /></div>}
+    {multiOpened && <div className="mt-4" hidden={mode !== "multi"}>
+      <MultiKeywordDiscovery initialKeyword={keyword} onSaved={onSaved} onReviews={(jobId, asin) => setReview({ jobId, asin })} />
+    </div>}
     <div hidden={mode === "multi"}>
     <form className="border-b border-slate-200 pb-5" onSubmit={search}>
       <div className="mt-4 flex flex-wrap items-end gap-3">
@@ -270,12 +272,6 @@ export default function OpportunityDiscovery({ initialKeyword = "", onSaved }: {
         {preview && <aside className="sticky top-20 hidden max-h-[calc(100dvh-6rem)] min-w-0 overflow-y-auto lg:block">{preview}</aside>}
       </div>}
     </>}
-    {review && <dialog ref={reviewDialog} aria-label="商品评论研究"
-      className="max-h-[90dvh] w-[min(95vw,42rem)] overflow-y-auto rounded-xl bg-white p-0 shadow-xl backdrop:bg-slate-950/35"
-      onCancel={event => { event.preventDefault(); setReview(undefined); }}>
-      <CatalogOfficialReview key={`${review.jobId}:${review.asin}`} catalogJob={review.jobId} asin={review.asin} onClose={() => setReview(undefined)} />
-    </dialog>}
-
     {reportBatch && <section className="mt-4 border-b border-slate-200">
       <h2 className="text-lg font-semibold">匹配的市场报告</h2>
       <p className="mb-2 break-words text-xs text-slate-600">{reportBatch.keyword}</p>
@@ -303,5 +299,10 @@ export default function OpportunityDiscovery({ initialKeyword = "", onSaved }: {
       hiddenCount={hiddenCount} fromOtherBatch={fromOtherBatch} busy={!!busy || lookup.busy}
       onRemove={removeFromDraft} onClear={() => { setDraft(null); setError(""); }} onSave={save} />}
     </div>
+    {review && <dialog ref={reviewDialog} aria-label="商品评论研究"
+      className="max-h-[90dvh] w-[min(95vw,42rem)] overflow-y-auto rounded-xl bg-white p-0 shadow-xl backdrop:bg-slate-950/35"
+      onCancel={event => { event.preventDefault(); setReview(undefined); }}>
+      <CatalogOfficialReview key={`${review.jobId}:${review.asin}`} catalogJob={review.jobId} asin={review.asin} onClose={() => setReview(undefined)} />
+    </dialog>}
   </section>;
 }
