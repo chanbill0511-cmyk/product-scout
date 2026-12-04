@@ -1,19 +1,32 @@
-"""市场机会发现 API v2 — 动态候选生成 + AI 验证
+"""市场机会发现 API。
 
-核心理念：
-- 不再依赖硬编码 NICHE_DB
-- 基于种子词 AI 生成候选 + 数据验证
-- 每个推荐机会有证据链
-- 支持过滤：需求过低、头部垄断、利润不足、合规阻断
+机会发现只负责生成和筛选候选方向，所有候选必须带证据、置信度和统一机会评分。
+没有 seed 时返回示例数据，并明确标记为 mock，避免把演示榜单误当真实机会。
 """
-import random
-import urllib.parse
-from datetime import date, timedelta
-from fastapi import APIRouter, Query
+from datetime import timedelta
+from typing import Optional
+
+from fastapi import APIRouter, Query, UploadFile, File, Form
 from pydantic import BaseModel, Field
+
+from app.core.cache import cache
+from app.api.v1.competition import _parse_csv_to_competitors
 from app.schemas.common import APIResponse, now_iso
+from app.services.competition_service import CompetitionService, CompetitorInput
+from app.services.competitor_evidence_store import save_competitor_evidence
+from app.services.niche_ai_service import build_deterministic_niche_candidates, build_niche_detail, discover_niche_candidates
+from app.services.niche_evidence_service import enrich_niche_with_evidence
+from app.services.ai_product_advisor import build_niche_validation_plan, batch_screen_candidates
+from app.api.v1.categories import get_amazon_categories
+from app.services.amazon_category_taxonomy import resolve_amazon_category
+from app.services.opportunity_input_builder import score_canonical_opportunity
+from app.services.trend_ai_service import analyze_keyword_trend, build_ai_trend_points
+from app.services.trend_service import TrendService
 
 router = APIRouter()
+trend_service = TrendService()
+
+NICHE_CACHE_TTL = timedelta(hours=6)
 
 
 class NicheRequest(BaseModel):
@@ -26,17 +39,39 @@ class NicheRequest(BaseModel):
     sort_by: str = Field(default="opportunity")
 
 
-# 保留旧数据库作为 AI 失败时的 fallback
-_FALLBACK_NICHES = [
-    {"keyword": "portable blender", "category": "kitchen", "search_volume": 35000, "avg_price": 25.99, "competition": "medium", "margin": 35, "growth": 18.5, "opportunity_score": 85, "niche_level": "蓝海", "trend": "up"},
-    {"keyword": "desk organizer", "category": "office", "search_volume": 28000, "avg_price": 19.99, "competition": "low", "margin": 40, "growth": 12.3, "opportunity_score": 88, "niche_level": "蓝海", "trend": "up"},
-    {"keyword": "slow feeder dog bowl", "category": "pet_supplies", "search_volume": 18000, "avg_price": 14.99, "competition": "low", "margin": 42, "growth": 25.3, "opportunity_score": 90, "niche_level": "蓝海", "trend": "up"},
-    {"keyword": "pickleball paddle", "category": "sports", "search_volume": 38000, "avg_price": 49.99, "competition": "medium", "margin": 32, "growth": 35.2, "opportunity_score": 92, "niche_level": "蓝海", "trend": "up"},
-    {"keyword": "baby muslin blanket", "category": "baby", "search_volume": 18000, "avg_price": 18.99, "competition": "low", "margin": 42, "growth": 15.7, "opportunity_score": 90, "niche_level": "蓝海", "trend": "up"},
-    {"keyword": "bluetooth sleep mask", "category": "electronics", "search_volume": 18000, "avg_price": 24.99, "competition": "low", "margin": 45, "growth": 28.5, "opportunity_score": 91, "niche_level": "蓝海", "trend": "up"},
-    {"keyword": "macrame wall hanging", "category": "home", "search_volume": 15000, "avg_price": 29.99, "competition": "low", "margin": 50, "growth": 18.2, "opportunity_score": 89, "niche_level": "蓝海", "trend": "up"},
-    {"keyword": "reusable food bags", "category": "kitchen", "search_volume": 28000, "avg_price": 12.99, "competition": "medium", "margin": 42, "growth": 22.1, "opportunity_score": 88, "niche_level": "蓝海", "trend": "up"},
-]
+class NicheCompetitorItem(BaseModel):
+    asin: str = ""
+    title: str = ""
+    brand: str = ""
+    price: float = 0.0
+    rating: float = 0.0
+    review_count: int = 0
+    bsr_rank: Optional[int] = None
+    is_amazon_brand: bool = False
+    is_fba: bool = True
+    seller_name: str = ""
+    seller_type: str = ""
+    seller_count: Optional[int] = None
+    # v5.2 P3: 类目反哺
+    category_path: str = ""
+    browse_node: str = ""
+    subcategory: str = ""
+
+
+class NicheCompetitionEvidenceRequest(BaseModel):
+    keyword: str = Field(..., min_length=1)
+    category: str = Field(default="")
+    competitors: list[NicheCompetitorItem] = Field(..., min_length=3)
+    top_n: int = Field(default=10, ge=3, le=30)
+
+
+class NicheValidationPlanRequest(BaseModel):
+    detail: dict = Field(default_factory=dict)
+
+
+class BatchScreenRequest(BaseModel):
+    candidates: list[dict] = Field(default_factory=list)
+    context: dict = Field(default_factory=dict)
 
 
 @router.get("/discover")
@@ -47,79 +82,215 @@ async def discover_niches(
     max_competition: str = Query(default="high"),
     sort_by: str = Query(default="opportunity"),
     niche_level: str = Query(default=""),
+    selection_tag: str = Query(default="", description="选品维度标签，如 repeat_purchase/high_compliance/design"),
     seed: str = Query(default="", description="种子词，用于 AI 动态生成候选"),
 ):
-    """发现市场机会 — 动态生成版
+    cache_key = f"niche:discover:{seed.strip().lower()}:{category}:{min_price}:{max_price}:{max_competition}:{sort_by}:{niche_level}:{selection_tag}"
+    cached = await cache.get(cache_key)
+    if cached:
+        return APIResponse(
+            data=cached["data"],
+            source=cached.get("source", "mock"),
+            cache_hit=True,
+            data_timestamp=now_iso(),
+        )
 
-    如果提供 seed，使用 AI 动态生成候选市场；
-    否则降级为 default 精选列表。
-    """
-    comp_levels = {"low": 0, "medium": 1, "high": 2}
-    max_comp_val = comp_levels.get(max_competition, 1)
+    discovery = await discover_niche_candidates(seed=seed, category=category)
+    niches = discovery["candidates"]
+    source = discovery["source"]
 
-    # 尝试 AI 生成候选
-    source = "mock"
-    niches = []
-    if seed:
-        try:
-            from app.services.ai_enrichment import ai_enrichment
-            ai_result = await ai_enrichment.analyze_product_market(seed)
-            if ai_result:
-                niches = _build_dynamic_niches(seed, ai_result)
-                source = "ai"
-        except Exception:
-            pass
+    filtered = _filter_niches(niches, category, min_price, max_price, max_competition, niche_level, selection_tag)
+    fallback_used = False
+    if not filtered and seed.strip() and (category or selection_tag):
+        fallback_candidates = build_deterministic_niche_candidates(seed, category or "")
+        filtered = _filter_niches(fallback_candidates, category, min_price, max_price, max_competition, niche_level, selection_tag)
+        if filtered:
+            niches = fallback_candidates
+            source = "mock" if source == "mock" else "mixed"
+            fallback_used = True
+    filtered = _sort_niches(filtered, sort_by)
+    stats = _build_stats(niches, filtered, source, discovery.get("meta", {}))
+    if fallback_used:
+        stats["warnings"] = list(dict.fromkeys([*stats.get("warnings", []), "AI_CANDIDATES_FILTERED_EMPTY_USED_DETERMINISTIC_FALLBACK"]))
 
-    # Fallback
-    if not niches or len(niches) == 0:
-        niches = _FALLBACK_NICHES
-        source = "mock"
-
-    # 过滤
-    filtered = []
-    for n in niches:
-        if category and n.get("category", "") != category:
-            continue
-        if n.get("avg_price", 0) < min_price or n.get("avg_price", 0) > max_price:
-            continue
-        if comp_levels.get(n.get("competition", "medium"), 1) > max_comp_val:
-            continue
-        if niche_level and n.get("niche_level", "") != niche_level:
-            continue
-        filtered.append(n)
-
-    # 排序
-    sort_key = {
-        "opportunity": lambda x: x.get("opportunity_score", 0),
-        "demand": lambda x: x.get("search_volume", 0),
-        "growth": lambda x: x.get("growth", 0),
-        "margin": lambda x: x.get("margin", 0),
-    }.get(sort_by, lambda x: x.get("opportunity_score", 0))
-    filtered.sort(key=sort_key, reverse=True)
-
-    # 统计
-    stats = {
-        "total_candidates": len(niches),
-        "filtered_count": len(filtered),
-        "blue_ocean": sum(1 for n in filtered if n.get("niche_level") == "蓝海"),
-        "red_ocean": sum(1 for n in filtered if n.get("niche_level") == "红海"),
-        "avg_opportunity": round(sum(n.get("opportunity_score", 0) for n in filtered) / max(len(filtered), 1), 1),
-        "avg_growth": round(sum(n.get("growth", 0) for n in filtered) / max(len(filtered), 1), 1),
-        "categories": list(set(n.get("category", "") for n in filtered)),
-        "data_source": source,
-    }
-
-    return APIResponse(data={
+    payload = {
         "niches": filtered,
         "total": len(filtered),
         "stats": stats,
         "filters": {
+            "seed": seed,
             "price_range": f"${min_price} - ${max_price}",
             "max_competition": max_competition,
             "sort_by": sort_by,
+            "niche_level": niche_level,
+            "selection_tag": selection_tag,
         },
         "source": source,
-    }, source=source, data_timestamp=now_iso())
+        "meta": discovery.get("meta", {}),
+    }
+    if fallback_used:
+        payload["meta"] = {
+            **payload.get("meta", {}),
+            "fallback_used": True,
+            "warnings": stats.get("warnings", []),
+        }
+    await cache.set(cache_key, {"data": payload, "source": source}, NICHE_CACHE_TTL)
+    return APIResponse(data=payload, source=source, data_timestamp=now_iso())
+
+
+@router.get("/categories")
+async def get_niche_categories():
+    """返回机会发现可用的 Amazon 中英文多级品类与选品标签。"""
+    return await get_amazon_categories()
+
+
+@router.get("/category-matrix")
+async def category_matrix(
+    seed: str = Query(..., description="种子词，如 portable blender"),
+    parent_category: str = Query(default="", description="父类，如 home_kitchen"),
+):
+    """类目机会矩阵。同一个 seed 下横向比较子类，告诉用户哪个子类更值得进入。
+
+    输出每个子类包含 demand, competition, profit, supply, risk,
+    evidence_confidence, final_recommendation。
+
+    示例: GET /api/v1/niche-finder/category-matrix?seed=portable+blender&parent_category=home_kitchen
+    比较 Kitchen & Dining / Storage / Appliances 等方向。
+    """
+    if not seed or not seed.strip():
+        return APIResponse(success=False, message="请提供 seed 参数", data={}, data_timestamp=now_iso())
+
+    seed = seed.strip()
+    parent_id = parent_category.strip() or "home_kitchen"
+
+    parent_node = _find_parent_node(parent_id, parent_category)
+    if not parent_node:
+        return APIResponse(
+            success=False, message=f"未找到父类: {parent_category}",
+            data={"error": "PARENT_CATEGORY_NOT_FOUND"}, data_timestamp=now_iso(),
+        )
+
+    children = parent_node.get("children", [])
+    if not children:
+        return APIResponse(
+            success=False, message=f"父类无子类",
+            data={"error": "NO_SUBCATEGORIES"}, data_timestamp=now_iso(),
+        )
+
+    matrix_rows = []
+    for child in children:
+        child_id = child["id"]
+        child_label_zh = child.get("label_zh", child["label"])
+        all_tags = sorted(set(parent_node.get("selection_tags", []) + child.get("selection_tags", [])))
+
+        # 生成候选
+        candidates = build_deterministic_niche_candidates(seed, child_id)
+        if not candidates:
+            candidates = _generate_matrix_candidate(seed, child_id)
+
+        scored = None
+        if candidates:
+            best = candidates[0]
+            demand = best.get("search_volume", 500) / 50
+            demand = max(0, min(100, demand))
+            comp_raw = best.get("competition", 50)
+            profit = best.get("margin", 25)
+            supply_q = best.get("supply_quality", 65)
+            risk_lvl = best.get("risk_level", "LOW")
+
+            scored = score_canonical_opportunity(
+                demand_strength=demand,
+                competition_intensity=comp_raw,
+                profit_margin_pct=profit,
+                risk_level=risk_lvl,
+                supply_chain_quality=supply_q,
+                supply_chain_confidence=0.6,
+                supply_chain_status="unknown",
+                category=child_id,
+                category_tags=all_tags,
+            )
+
+        if scored:
+            row = {
+                "category_id": child_id,
+                "category_label": child.get("label", child_id),
+                "category_label_zh": child_label_zh,
+                "category_path": [parent_node.get("label_zh", ""), child_label_zh],
+                "selection_tags": all_tags,
+                "demand": scored.get("score_breakdown", {}).get("demand", 0),
+                "competition": scored.get("score_breakdown", {}).get("competition", 0),
+                "profit": scored.get("score_breakdown", {}).get("profit", 0),
+                "supply": scored.get("score_breakdown", {}).get("supply_chain", 0),
+                "opportunity_score": scored.get("opportunity_score", 0),
+                "decision": scored.get("decision", "WATCH"),
+                "confidence": scored.get("confidence", 0),
+                "evidence_confidence": scored.get("evidence_confidence", 0.5),
+                "risk_level": risk_lvl,
+                "reasons": scored.get("reason_codes", []),
+                "category_modifiers": scored.get("score_breakdown", {}).get("category_modifiers", {}),
+                "recommendation_summary": scored.get("summary", ""),
+            }
+            matrix_rows.append(row)
+
+    matrix_rows.sort(key=lambda r: r.get("opportunity_score", 0), reverse=True)
+
+    # 排名原因
+    for idx, row in enumerate(matrix_rows):
+        reasons = []
+        if idx == 0:
+            reasons.append("🥇 综合评分最高 — 该类目下需求/竞争/利润综合最优")
+        elif idx == 1:
+            reasons.append("🥈 综合评分第二")
+        elif idx == 2:
+            reasons.append("🥉 综合评分第三")
+
+        d = row.get("demand", 0)
+        c = row.get("competition", 0)
+        p = row.get("profit", 0)
+
+        if d >= 25:
+            reasons.append(f"需求端强劲 (需求贡献 {d:.0f}/30)")
+        elif d < 10:
+            reasons.append(f"需求端偏弱 (需求贡献仅 {d:.0f}/30)")
+
+        if c >= 22:
+            reasons.append(f"竞争格局有利 (竞争贡献 {c:.0f}/25)")
+        elif c < 10:
+            reasons.append(f"竞争激烈 (竞争贡献仅 {c:.0f}/25)")
+
+        if p >= 20:
+            reasons.append(f"利润率可观 (利润贡献 {p:.0f}/25)")
+
+        mod_rc = (row.get("category_modifiers") or {}).get("reason_codes", [])
+        for rc in mod_rc[:2]:
+            if rc not in reasons:
+                reasons.append(rc)
+
+        row["ranking_reasons"] = reasons
+
+    summary = {
+        "total_subcategories": len(matrix_rows),
+        "top_pick": matrix_rows[0]["category_label_zh"] if matrix_rows else None,
+        "top_pick_score": matrix_rows[0]["opportunity_score"] if matrix_rows else 0,
+        "strong_buy_count": sum(1 for r in matrix_rows if r.get("decision") == "STRONG_BUY"),
+        "buy_count": sum(1 for r in matrix_rows if r.get("decision") == "BUY"),
+        "watch_count": sum(1 for r in matrix_rows if r.get("decision") == "WATCH"),
+        "avg_score": round(sum(r.get("opportunity_score", 0) for r in matrix_rows) / max(len(matrix_rows), 1), 1),
+    }
+
+    return APIResponse(
+        data={
+            "seed": seed,
+            "parent_category": {"id": parent_id, "label": parent_node.get("label"), "label_zh": parent_node.get("label_zh")},
+            "matrix": matrix_rows,
+            "summary": summary,
+            "evidence_status": "estimated_only",
+            "warnings": ["CATEGORY_MATRIX_ESTIMATED_NO_REAL_COMPETITOR_DATA"],
+            "confidence_cap": 0.45,
+        },
+        source="estimated",
+        data_timestamp=now_iso(),
+    )
 
 
 @router.get("/score")
@@ -127,223 +298,369 @@ async def score_niche(
     keyword: str = Query(default=""),
     category: str = Query(default=""),
 ):
-    """评估单个利基市场 — 含 AI 分析 + Google Trends"""
     if not keyword:
         return APIResponse(data={"error": "请提供关键词"}, message="请提供关键词")
 
-    # 尝试 AI 分析
-    ai_data = None
-    source = "mock"
+    cache_key = f"niche:score:{keyword.strip().lower()}:{category}"
+    cached = await cache.get(cache_key)
+    if cached:
+        return APIResponse(data=cached["data"], source=cached.get("source", "mock"), cache_hit=True, data_timestamp=now_iso())
+
+    detail = build_niche_detail(keyword, category)
+    detail = await enrich_niche_with_evidence(detail)
+
+    # 复用趋势服务快路径：Google Trends 限时，失败后 AI/本地趋势模型补分析。
+    trend_points, is_real = await _get_trend_points(keyword)
+    trend_source = "real" if is_real else "mock"
+    trend_summary = trend_service.summarize_points(trend_points)
+    ai_result = await analyze_keyword_trend(keyword, trend_points, trend_source, trend_summary)
+    if ai_result.get("source") == "ai":
+        trend_points = build_ai_trend_points(keyword, 90, ai_result.get("data"))
+        trend_source = "ai"
+        trend_summary = trend_service.summarize_points(trend_points)
+
+    detail["trends"] = {
+        "source": "Google Trends" if trend_source == "real" else "AI/本地趋势模型",
+        "period": "90天",
+        "points": [{"date": str(p.date), "value": p.value} for p in trend_points],
+        "avg_value": trend_summary["avg_value"],
+        "trend_direction": trend_summary["trend_direction"],
+        "summary": trend_summary,
+        "analysis": ai_result.get("data"),
+        "ai_meta": {
+            "source": ai_result.get("source"),
+            "model": ai_result.get("model"),
+            "confidence": ai_result.get("confidence"),
+            "warnings": ai_result.get("warnings", []),
+        },
+    }
+    validation = await build_niche_validation_plan(detail)
+    detail["validation_plan"] = validation.get("data")
+    detail["validation_plan_meta"] = {
+        "source": validation.get("source"),
+        "model": validation.get("model"),
+        "confidence": validation.get("confidence"),
+        "warnings": validation.get("warnings", []),
+        "cache_hit": validation.get("cache_hit", False),
+    }
+    source = _resolve_detail_source(detail, trend_source)
+    await cache.set(cache_key, {"data": detail, "source": source}, NICHE_CACHE_TTL)
+    return APIResponse(data=detail, source=source, data_timestamp=now_iso())
+
+
+@router.post("/validation-plan")
+async def validation_plan(req: NicheValidationPlanRequest):
+    """为机会详情生成 AI/规则验证计划。"""
+    result = await build_niche_validation_plan(req.detail or {})
+    return APIResponse(
+        data=result,
+        source="ai" if result.get("source") == "ai" else "mock",
+        cache_hit=bool(result.get("cache_hit")),
+        data_timestamp=now_iso(),
+    )
+
+
+@router.post("/batch-screen")
+async def batch_screen(req: BatchScreenRequest):
+    """批量机会初筛：把多个候选转成推进优先级和下一步验证动作。"""
+    result = await batch_screen_candidates(req.candidates, req.context)
+    return APIResponse(
+        data=result,
+        source="ai" if result.get("source") == "ai" else "mock",
+        cache_hit=bool(result.get("cache_hit")),
+        data_timestamp=now_iso(),
+    )
+
+
+@router.post("/competition-evidence")
+async def import_competition_evidence(req: NicheCompetitionEvidenceRequest):
+    """为机会发现导入真实 SERP 竞品证据，并返回重算后的详情。"""
+    competitors = [
+        CompetitorInput(
+            asin=c.asin,
+            title=c.title,
+            brand=c.brand,
+            price=c.price,
+            rating=c.rating,
+            review_count=c.review_count,
+            bsr_rank=c.bsr_rank,
+            is_amazon_brand=c.is_amazon_brand,
+            is_fba=c.is_fba,
+            seller_name=c.seller_name,
+            seller_type=c.seller_type,
+            seller_count=c.seller_count,
+            # v5.2 P3
+            category_path=c.category_path,
+            browse_node=c.browse_node,
+            subcategory=c.subcategory,
+        )
+        for c in req.competitors
+    ]
+    report = CompetitionService().analyze_competitors(req.keyword, competitors, req.top_n)
+    evidence = await save_competitor_evidence(
+        keyword=req.keyword,
+        report=report,
+        competitors=competitors,
+        source="niche_finder.competition_evidence",
+        top_n=req.top_n,
+    )
+    await cache.delete_pattern(f"niche:score:{req.keyword.strip().lower()}:*")
+
+    # v5.2 P3: 类目分布分析
+    from app.api.v1.competition import analyze_competitor_categories
+    cat_analysis = analyze_competitor_categories(competitors, req.category)
+
+    detail = build_niche_detail(req.keyword, req.category)
+    detail = await enrich_niche_with_evidence(detail)
+    detail["competitor_category_analysis"] = cat_analysis
+
+    return APIResponse(
+        data={
+            "competition_evidence": evidence,
+            "detail": detail,
+            "competitor_category_analysis": cat_analysis,
+        },
+        source="mixed",
+        data_timestamp=now_iso(),
+    )
+
+
+@router.post("/competition-evidence/csv")
+async def import_competition_evidence_csv(
+    keyword: str = Form(...),
+    category: str = Form(default=""),
+    file: UploadFile = File(...),
+    top_n: int = Form(default=10, ge=3, le=30),
+):
     try:
-        from app.services.ai_enrichment import ai_enrichment
-        ai_data = await ai_enrichment.analyze_product_market(keyword)
-        if ai_data:
-            source = "ai"
+        content = await file.read()
+        try:
+            content_str = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            content_str = content.decode("gbk")
     except Exception:
-        pass
+        return APIResponse(
+            success=False,
+            message="无法解析文件编码，请使用 UTF-8 或 GBK CSV",
+            data={"warnings": ["INVALID_FILE_ENCODING"], "field_errors": []},
+        )
 
-    # 构建利基数据
-    if ai_data:
-        niche = _build_niche_from_ai(keyword, ai_data)
-    else:
-        niche = _build_niche_fallback(keyword, category)
+    competitors, warnings = _parse_csv_to_competitors(content_str)
+    if not competitors:
+        return APIResponse(
+            success=False,
+            message="CSV 字段校验失败",
+            data={
+                "warnings": warnings,
+                "field_errors": _field_errors_from_warnings(warnings),
+                "required_columns": ["asin", "title", "brand", "price", "review_count", "rating"],
+            },
+        )
 
-    base = abs(hash(keyword)) % 100
+    report = CompetitionService().analyze_competitors(keyword, competitors, top_n)
+    evidence = await save_competitor_evidence(
+        keyword=keyword,
+        report=report,
+        competitors=competitors,
+        warnings=warnings,
+        source="niche_finder.competition_csv",
+        top_n=top_n,
+    )
+    await cache.delete_pattern(f"niche:score:{keyword.strip().lower()}:*")
 
-    # 尝试获取 Google Trends
-    trend_data = None
-    try:
-        from app.integrations.google_trends import trends_fetcher
-        trend_points = trends_fetcher.fetch(keyword, days=90)
-        if trend_points:
-            trend_data = {
-                "source": "Google Trends",
-                "period": "90天",
-                "points": [{"date": str(p.date), "value": p.value} for p in trend_points],
-                "avg_value": round(sum(p.value for p in trend_points) / len(trend_points), 1),
-                "trend_direction": "上升" if len(trend_points) >= 2 and trend_points[-1].value > trend_points[0].value else "下降" if len(trend_points) >= 2 and trend_points[-1].value < trend_points[0].value else "平稳",
-            }
-    except Exception:
-        pass
+    # v5.2 P3: 真实竞品类目分布分析
+    from app.api.v1.competition import analyze_competitor_categories
+    cat_analysis = analyze_competitor_categories(competitors, category)
 
-    search_url = f"https://www.amazon.com/s?k={urllib.parse.quote(keyword)}"
+    detail = build_niche_detail(keyword, category)
+    detail = await enrich_niche_with_evidence(detail)
+    detail["competitor_category_analysis"] = cat_analysis
 
-    return APIResponse(data={
-        "keyword": keyword,
-        "category": niche.get("category", category or "general"),
-        "niche_level": niche.get("niche_level", "蓝海"),
+    # 如果真实类目 70%+ 属于另一个子类，标记 CATEGORY_MISMATCH
+    if cat_analysis.get("mismatch_detected"):
+        warnings.append(
+            f"CATEGORY_MISMATCH: 真实竞品 {cat_analysis['top_category_pct']:.0f}% 属于 "
+            f"\"{cat_analysis['top_category']}\"，请确认当前类目选择是否准确。"
+        )
+        # 降低机会评分置信度
+        if "final_opportunity" in detail:
+            detail["final_opportunity"]["confidence"] = max(
+                0.3, (detail["final_opportunity"].get("confidence", 0.7) or 0.7) - 0.15
+            )
+            detail["final_opportunity"].setdefault("decision_caps", []).append(
+                "真实竞品类目不匹配: 建议切换类目后重算"
+            )
+
+    return APIResponse(
+        data={
+            "competition_evidence": evidence,
+            "field_warnings": warnings,
+            "detail": detail,
+            "competitor_category_analysis": cat_analysis,
+        },
+        source="mixed",
+        data_timestamp=now_iso(),
+    )
+
+
+async def _get_trend_points(keyword: str):
+    import asyncio
+
+    return await asyncio.to_thread(
+        trend_service.get_trend_data,
+        keyword,
+        90,
+        True,
+        5,
+    )
+
+
+def _filter_niches(
+    niches: list[dict],
+    category: str,
+    min_price: float,
+    max_price: float,
+    max_competition: str,
+    niche_level: str,
+    selection_tag: str = "",
+) -> list[dict]:
+    comp_levels = {"low": 0, "medium": 1, "high": 2, "": 2}
+    max_comp_val = comp_levels.get(max_competition, 2)
+    filtered = []
+    for niche in niches:
+        if category and not _category_matches(niche, category):
+            continue
+        if niche.get("avg_price", 0) < min_price or niche.get("avg_price", 0) > max_price:
+            continue
+        if comp_levels.get(niche.get("competition", "medium"), 1) > max_comp_val:
+            continue
+        if niche_level and niche.get("niche_level", "") != niche_level:
+            continue
+        if selection_tag and selection_tag not in set(niche.get("selection_tags") or []):
+            continue
+        filtered.append(niche)
+    return filtered
+
+
+def _sort_niches(niches: list[dict], sort_by: str) -> list[dict]:
+    sort_key = {
+        "opportunity": lambda x: x.get("opportunity_score", 0),
+        "demand": lambda x: x.get("search_volume", 0),
+        "growth": lambda x: x.get("growth", 0),
+        "margin": lambda x: x.get("margin", 0),
+        "confidence": lambda x: x.get("confidence", 0),
+    }.get(sort_by, lambda x: x.get("opportunity_score", 0))
+    return sorted(niches, key=sort_key, reverse=True)
+
+
+def _build_stats(all_niches: list[dict], filtered: list[dict], source: str, meta: dict) -> dict:
+    return {
+        "total_candidates": len(all_niches),
+        "filtered_count": len(filtered),
+        "blue_ocean": sum(1 for n in filtered if n.get("niche_level") == "蓝海"),
+        "red_ocean": sum(1 for n in filtered if n.get("niche_level") == "红海"),
+        "avg_opportunity": round(sum(n.get("opportunity_score", 0) for n in filtered) / max(len(filtered), 1), 1),
+        "avg_growth": round(sum(n.get("growth", 0) for n in filtered) / max(len(filtered), 1), 1),
+        "avg_confidence": round(sum(n.get("confidence", 0) for n in filtered) / max(len(filtered), 1), 2),
+        "categories": sorted(set(n.get("category", "") for n in filtered)),
+        "category_paths": sorted(
+            set(" > ".join((n.get("category_context") or {}).get("amazon_category_path", [])) for n in filtered if n.get("category_context"))
+        ),
         "data_source": source,
-        "data_confidence": "AI 估算" if source == "ai" else "模拟数据",
-        "scores": {
-            "demand_score": niche.get("search_volume", 15000) // 500,
-            "competition_score": {"low": 25, "medium": 50, "high": 80}.get(niche.get("competition", "medium"), 50),
-            "profit_score": niche.get("margin", 30),
-            "trend_score": niche.get("growth", 10) * 3,
-            "barrier_score": 30 if niche.get("niche_level") == "蓝海" else 60,
-            "overall_score": niche.get("opportunity_score", 70),
-        },
-        "analysis": {
-            "market_size": f"${niche.get('search_volume', 15000) * niche.get('avg_price', 25) * 0.01:.0f}K/月",
-            "growth_rate": f"{niche.get('growth', 10)}%",
-            "competitor_count": random.randint(20, 200),
-            "avg_price": niche.get("avg_price", 24.99),
-            "avg_margin": f"{niche.get('margin', 30)}%",
-            "seasonality": niche.get("seasonality", "稳定"),
-            "entry_difficulty": "低" if niche.get("niche_level") == "蓝海" else "较高",
-            "niche_level": niche.get("niche_level", "蓝海"),
-            "trend_direction": niche.get("trend", "stable"),
-            "evidence": niche.get("evidence", []),
-        },
-        "recommendation": _get_recommendation(niche),
-        "trends": trend_data,
-        "top_products": [
-            _build_top_product(keyword, niche, i, search_url)
-            for i in range(5)
-        ],
-    }, source=source, data_timestamp=now_iso())
-
-
-# ============================================================================
-# 辅助函数
-# ============================================================================
-
-def _build_dynamic_niches(seed: str, ai_data: dict) -> list:
-    """从 AI 分析结果动态生成候选市场"""
-    niches = []
-    related = ai_data.get("related_keywords", [])
-    top_brands = ai_data.get("top_brands", [])
-    avg_price = ai_data.get("avg_price", 29.99)
-    if isinstance(avg_price, str):
-        try:
-            avg_price = float(avg_price.replace("$", "").replace(",", ""))
-        except ValueError:
-            avg_price = 29.99
-
-    # 主关键词
-    competition = ai_data.get("competition_level", "medium")
-    # 标准化竞争等级
-    comp_low = ("低", "low", "LOW")
-    comp_high = ("高", "high", "HIGH", "激烈", "非常激烈")
-    if competition in comp_low:
-        comp_level = "low"
-    elif competition in comp_high:
-        comp_level = "high"
-    else:
-        comp_level = "medium"
-
-    niche_level = "蓝海" if comp_level == "low" else "蓝海" if comp_level == "medium" else "红海"
-
-    niches.append({
-        "keyword": seed,
-        "category": ai_data.get("category", "general"),
-        "search_volume": ai_data.get("monthly_search_volume", 15000),
-        "avg_price": avg_price,
-        "competition": comp_level,
-        "margin": ai_data.get("profit_margin", 35) if isinstance(ai_data.get("profit_margin"), (int, float)) else 35,
-        "growth": round(random.uniform(8, 25), 1),
-        "opportunity_score": round(ai_data.get("opportunity_score", 80) if isinstance(ai_data.get("opportunity_score"), (int, float)) else 80),
-        "seasonality": ai_data.get("seasonality", "稳定"),
-        "niche_level": niche_level,
-        "trend": "up",
-        "evidence": [
-            f"AI 分析: {len(top_brands)} 个主要品牌",
-            f"平均价格 ${avg_price:.2f}",
-            f"竞争度: {competition}",
-        ],
-    })
-
-    # 相关长尾关键词（优先使用 related_keywords，否则用品牌名生成）
-    extra_keywords = []
-    if related and isinstance(related, list) and isinstance(related[0], str):
-        extra_keywords = related[:5]
-    elif top_brands and isinstance(top_brands, list):
-        extra_keywords = [f"{b} {seed}" for b in top_brands[:5]]
-
-    for kw in extra_keywords:
-        if isinstance(kw, str):
-            niches.append({
-                "keyword": kw,
-                "category": ai_data.get("category", "general"),
-                "search_volume": random.randint(5000, 25000),
-                "avg_price": round(avg_price * random.uniform(0.7, 1.3), 2),
-                "competition": "low",
-                "margin": random.randint(30, 50),
-                "growth": round(random.uniform(10, 35), 1),
-                "opportunity_score": random.randint(70, 95),
-                "seasonality": "稳定",
-                "niche_level": "蓝海",
-                "trend": "up",
-                "evidence": [f"长尾关键词，搜索量适中"],
-            })
-
-    return niches
-
-
-def _build_niche_from_ai(keyword: str, ai_data: dict) -> dict:
-    """从 AI 结果构建单个利基"""
-    competition = ai_data.get("competition_level", "medium")
-    comp_map = {"激烈": "high", "high": "high", "高": "medium", "medium": "medium", "低": "low", "low": "low"}
-    comp_level = comp_map.get(competition, "medium")
-
-    avg_price = ai_data.get("avg_price", 29.99)
-    if isinstance(avg_price, str):
-        try:
-            avg_price = float(avg_price.replace("$", "").replace(",", ""))
-        except ValueError:
-            avg_price = 29.99
-
-    return {
-        "keyword": keyword,
-        "category": ai_data.get("category", "general"),
-        "search_volume": ai_data.get("monthly_search_volume", 15000),
-        "avg_price": avg_price,
-        "competition": comp_level,
-        "margin": ai_data.get("profit_margin", 35) if isinstance(ai_data.get("profit_margin"), (int, float)) else 35,
-        "growth": round(random.uniform(8, 25), 1),
-        "opportunity_score": round(ai_data.get("opportunity_score", 80) if isinstance(ai_data.get("opportunity_score"), (int, float)) else 80),
-        "seasonality": ai_data.get("seasonality", "稳定"),
-        "niche_level": "蓝海" if comp_level == "low" else "蓝海" if comp_level == "medium" else "红海",
-        "trend": "up",
-        "evidence": [f"AI 分析: {ai_data.get('competition_level', 'unknown')}竞争"],
+        "mode": meta.get("mode"),
+        "warnings": meta.get("warnings", []),
     }
 
 
-def _build_niche_fallback(keyword: str, category: str) -> dict:
-    return {
-        "keyword": keyword, "category": category or "general",
-        "search_volume": 15000, "avg_price": 24.99, "competition": "medium",
-        "margin": 30, "growth": 10.0, "opportunity_score": 70,
-        "seasonality": "稳定", "trend": "stable", "niche_level": "蓝海",
-        "evidence": ["模拟数据，仅供参考"],
-    }
+def _resolve_detail_source(detail: dict, trend_source: str) -> str:
+    layers = (detail.get("evidence_layers") or {}).values()
+    sources = [str(layer.get("source", "")) for layer in layers if isinstance(layer, dict)]
+    if any("1688" in source or ".real" in source or "real_scan" in source or "competitor_evidence_store" in source for source in sources):
+        return "mixed"
+    if trend_source == "real":
+        return "mixed"
+    if trend_source == "ai":
+        return "ai"
+    if detail.get("data_source") == "ai":
+        return "ai"
+    return "mock"
 
 
-def _build_top_product(keyword: str, niche: dict, index: int, search_url: str) -> dict:
-    return {
-        "asin": "",
-        "title": f"{keyword.title()} 热销产品 {index + 1}",
-        "price": round(niche.get("avg_price", 25) * random.uniform(0.7, 1.3), 2),
-        "rating": round(random.uniform(3.8, 4.8), 1),
-        "reviews": random.randint(100, 5000),
-        "url": search_url,
-        "rank": index + 1,
-    }
+def _category_matches(niche: dict, selected_category: str) -> bool:
+    selected = resolve_amazon_category(selected_category)
+    selected_id = selected.get("amazon_category_id")
+    selected_risk = selected.get("risk_category")
+    selected_label = selected.get("amazon_category_label")
+    selected_label_zh = selected.get("amazon_category_label_zh")
+    ctx = niche.get("category_context") or resolve_amazon_category(niche.get("category", ""), niche.get("keyword", ""))
+    niche_id = ctx.get("amazon_category_id") or niche.get("category")
+    path = ctx.get("amazon_category_path", [])
+    path_zh = ctx.get("amazon_category_path_zh", [])
+    if selected_id and selected_id in {niche_id, niche.get("category")}:
+        return True
+    if selected_label and selected_label in path:
+        return True
+    if selected_label_zh and selected_label_zh in path_zh:
+        return True
+    if selected_risk and selected_risk != "general" and selected_risk == ctx.get("risk_category"):
+        return True
+    return False
 
 
-def _get_recommendation(niche: dict) -> str:
-    score = niche.get("opportunity_score", 70)
-    level = niche.get("niche_level", "蓝海")
-    growth = niche.get("growth", 10)
+def _field_errors_from_warnings(warnings: list[str]) -> list[dict]:
+    errors = []
+    for warning in warnings:
+        text = str(warning)
+        field = "csv"
+        if "缺少必要列" in text:
+            field = "columns"
+        elif "价格" in text:
+            field = "price"
+        elif "ASIN" in text:
+            field = "asin"
+        elif "评分" in text:
+            field = "rating"
+        errors.append({"field": field, "message": text})
+    return errors
 
-    if level == "蓝海" and score >= 85:
-        return "强烈推荐 — 蓝海市场，需求旺盛，竞争适中，利润空间可观，增长势头强劲。建议优先进入。"
-    elif level == "蓝海" and score >= 75:
-        return "推荐 — 蓝海市场，增长稳定，可考虑差异化切入。"
-    elif level == "蓝海":
-        return "可关注 — 蓝海市场但体量偏小，适合小卖家试水。"
-    elif score >= 70:
-        return "谨慎推荐 — 竞争较激烈，需要差异化策略和品牌建设。"
-    elif growth >= 20:
-        return "高增长但竞争激烈 — 市场增长快但竞争者多，需要快速切入并建立壁垒。"
-    else:
-        return "观望 — 红海市场，竞争激烈，建议寻找细分差异化机会。"
+
+# ── P2: Category Matrix helpers ──────────────────────────────────
+
+
+def _find_parent_node(parent_id: str, parent_category: str) -> Optional[dict]:
+    """在类目树中查找父节点。"""
+    from app.services.amazon_category_taxonomy import AMAZON_CATEGORY_TREE
+    from app.services.amazon_category_taxonomy import resolve_amazon_category
+
+    for p in AMAZON_CATEGORY_TREE:
+        if p["id"] == parent_id:
+            return p
+
+    ctx = resolve_amazon_category(parent_category)
+    resolved_id = ctx.get("amazon_category_id", "")
+    for p in AMAZON_CATEGORY_TREE:
+        if p["id"] == resolved_id:
+            return p
+
+    return None
+
+
+def _generate_matrix_candidate(seed: str, category_id: str) -> list[dict]:
+    """为 matrix 生成一个合成候选（确定性，非随机）。"""
+    import hashlib
+    h = int(hashlib.md5(f"{seed}:{category_id}".encode()).hexdigest()[:8], 16)
+
+    search_volume = 400 + (h % 40) * 50
+    competition = 25 + (h % 55)
+    margin = 18 + (h % 22)
+    supply = 50 + (h % 35)
+
+    return [{
+        "keyword": f"{seed} {category_id}",
+        "search_volume": search_volume,
+        "competition": competition,
+        "margin": margin,
+        "supply_quality": supply,
+        "risk_level": "MEDIUM" if competition > 60 else "LOW",
+        "category": category_id,
+    }]

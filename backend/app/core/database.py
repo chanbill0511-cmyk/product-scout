@@ -80,24 +80,54 @@ async def _migrate_product_scores(conn):
             logger.info(f"Migration: 已添加 product_scores.{col} 列")
 
 
+async def _migrate_users(conn):
+    if conn.dialect.name != "sqlite":
+        return
+    result = await conn.execute(text("PRAGMA table_info('users')"))
+    columns = {row[1] for row in result.fetchall()}
+    for name, statement in {
+        'is_owner': "ALTER TABLE users ADD COLUMN is_owner BOOLEAN NOT NULL DEFAULT 0",
+        'token_version': "ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0",
+    }.items():
+        if name not in columns:
+            await conn.execute(text(statement))
+    # Existing installations designate one original owner without changing hashes.
+    eligible = "NOT (id='local' AND email='legacy-local@productscout.invalid' AND is_active=0 AND is_owner=0)" if 'is_active' in columns else "1=1"
+    await conn.execute(text(f"UPDATE users SET is_owner=1 WHERE id=(SELECT id FROM users WHERE {eligible} ORDER BY created_at,id LIMIT 1) AND NOT EXISTS(SELECT 1 FROM users WHERE is_owner=1)"))
+
+
+async def _migrate_legacy_local_chats(conn):
+    """Retain known pre-auth local history under a disabled archive principal.
+
+    Never infer ownership for an arbitrary orphan, rewrite a chat, or promote
+    this principal to owner. All changes share the startup schema transaction.
+    """
+    if conn.dialect.name != "sqlite":
+        return
+    table = await conn.execute(text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_history'"))
+    if not table.first():
+        return
+    orphan = await conn.execute(text("SELECT 1 FROM chat_history WHERE user_id='local' AND NOT EXISTS(SELECT 1 FROM users WHERE id='local') LIMIT 1"))
+    if not orphan.first():
+        return
+    import secrets
+    from app.models.user import User
+    from app.core.security import hash_password
+    await conn.execute(User.__table__.insert().values(
+        id='local', email='legacy-local@productscout.invalid',
+        display_name='Legacy local archive (disabled)',
+        password_hash=hash_password(secrets.token_urlsafe(48)),
+        is_active=False, is_owner=False, token_version=0,
+    ))
+
+
 async def init_db():
-    """创建所有表，若无用户则自动创建默认管理员账号"""
-    import app.models  # noqa: F401 — 确保所有模型已注册
+    """Initialize schema and owner metadata; never create a known-password user."""
+    import app.models  # noqa: F401
+    from app.core.security import get_jwt_secret
+    get_jwt_secret()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await _migrate_product_scores(conn)
-
-    # 自动创建默认管理员账号（仅当用户表为空时）
-    from sqlalchemy import select
-    from app.models.user import User
-    from app.core.security import hash_password
-    async with AsyncSessionLocal() as session:
-        result = await session.execute(select(User).limit(1))
-        if not result.scalar_one_or_none():
-            user = User(
-                email="admin@productscout.com",
-                password_hash=hash_password("admin123"),
-                display_name="管理员",
-            )
-            session.add(user)
-            await session.commit()
+        await _migrate_users(conn)
+        await _migrate_legacy_local_chats(conn)

@@ -1,0 +1,16 @@
+{
+  "name": "全部高 MOQ 不得强行选择",
+  "case_type": "supplier_selection",
+  "input": {
+    "suppliers": [
+      {"name": "HighMOQ1", "price_rmb": 10, "price_range_rmb": [9, 11], "moq": 8000, "rating": 4.8, "monthly_sales": 8000, "years": 8, "supports_oem": true, "supports_sample": true},
+      {"name": "HighMOQ2", "price_rmb": 11, "price_range_rmb": [10, 12], "moq": 9000, "rating": 4.7, "monthly_sales": 7000, "years": 7, "supports_oem": true, "supports_sample": true}
+    ]
+  },
+  "expected": {
+    "selected": null,
+    "selection_status": "NO_ELIGIBLE_SUPPLIER",
+    "required_reason_keywords": ["阻断性风险"],
+    "all_risk_flags_include": ["HIGH_MOQ"]
+  }
+}

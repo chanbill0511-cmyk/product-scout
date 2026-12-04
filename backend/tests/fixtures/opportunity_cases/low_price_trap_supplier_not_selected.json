@@ -1,0 +1,22 @@
+{
+  "name": "异常低价供应商不能入选",
+  "case_type": "supplier_selection",
+  "input": {
+    "suppliers": [
+      {"name": "FakeCheap", "price_rmb": 1, "price_range_rmb": [1, 1.2], "moq": 100, "rating": 4.9, "monthly_sales": 9000, "years": 8, "supports_oem": true, "supports_sample": true},
+      {"name": "NormalA", "price_rmb": 10, "price_range_rmb": [9, 11], "moq": 200, "rating": 4.6, "monthly_sales": 4000, "years": 5, "supports_oem": true, "supports_sample": true},
+      {"name": "NormalB", "price_rmb": 11, "price_range_rmb": [10, 12], "moq": 200, "rating": 4.7, "monthly_sales": 5000, "years": 6, "supports_oem": true, "supports_sample": true},
+      {"name": "NormalC", "price_rmb": 12, "price_range_rmb": [11, 13], "moq": 200, "rating": 4.5, "monthly_sales": 3000, "years": 4, "supports_oem": true, "supports_sample": true}
+    ]
+  },
+  "expected": {
+    "selected_not": ["FakeCheap"],
+    "selection_status_in": ["SELECTED", "LOW_CONFIDENCE_ONLY"],
+    "required_scored": {
+      "FakeCheap": {
+        "risk_flags_include": ["PRICE_TOO_LOW_OUTLIER"],
+        "excluded_reason_contains": "异常偏低"
+      }
+    }
+  }
+}

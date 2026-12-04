@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useRef, useEffect, useCallback } from "react";
+import { apiFetch as fetch } from "@/lib/api";
 import { Bot, Send, Loader2, User, Cpu, ChevronDown, Check, Zap, Globe, Server, History, Plus, Trash2, MessageSquare, Save } from "lucide-react";
 import Tag from "@/components/ui/Tag";
 

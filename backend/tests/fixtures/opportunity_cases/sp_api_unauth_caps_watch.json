@@ -1,0 +1,29 @@
+{
+  "name": "SP-API 未认证时最高 WATCH",
+  "case_type": "canonical_opportunity",
+  "input": {
+    "demand_strength": 95,
+    "competition_intensity": 8,
+    "profit_margin_pct": 45,
+    "risk_level": "LOW",
+    "supply_chain_status": "unknown",
+    "source_context": {
+      "demand_strength": {"source": "manual_keyword_snapshot", "confidence": 0.45, "freshness": "stale_cache"},
+      "competition_intensity": {"source": "manual_serp_snapshot", "confidence": 0.45, "freshness": "stale_cache"},
+      "profit_margin_pct": {"source": "cost_engine", "confidence": 0.85, "freshness": "runtime_cost_model"},
+      "risk_level": {"source": "risk_service", "confidence": 0.75, "freshness": "runtime"},
+      "supplier_availability": {"source": "amazon_sp_api", "confidence": 0, "freshness": "unavailable", "missing_reason": "SP-API 身份验证未完成"}
+    }
+  },
+  "expected": {
+    "decision": "WATCH",
+    "forbidden_decisions": ["BUY", "STRONG_BUY"],
+    "score_range": [60, 100],
+    "required_reason_keywords": ["供应链证据缺失"],
+    "required_missing_reasons": ["SP-API 身份验证未完成"],
+    "required_evidence": {
+      "supplier_availability.status": "unknown",
+      "supplier_availability.missing_reason": "SP-API 身份验证未完成"
+    }
+  }
+}

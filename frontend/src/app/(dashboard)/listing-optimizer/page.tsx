@@ -1,9 +1,14 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
+import { useSearchParams } from "next/navigation";
+import { sameOpportunityScope } from "@/lib/opportunityScope";
+import OpportunityToolContext from "@/components/research/OpportunityToolContext";
+import { apiFetch as fetch, apiRequest } from "@/lib/api";
 import { FileText, Sparkles, CheckCircle, XCircle, Target, Search, Zap, Star } from "lucide-react";
 import Tag from "@/components/ui/Tag";
 import LoadingState from "@/components/ui/LoadingState";
+import AmazonCategorySelect from "@/components/ui/AmazonCategorySelect";
 
 interface TitleAnalysis {
   length: string;
@@ -46,19 +51,6 @@ interface FormData {
   target_audience: string;
 }
 
-const CATEGORIES = [
-  { value: "general", label: "通用" },
-  { value: "electronics", label: "电子产品" },
-  { value: "beauty", label: "美妆" },
-  { value: "clothing", label: "服装" },
-  { value: "home", label: "家居" },
-  { value: "sports", label: "运动" },
-  { value: "baby", label: "母婴" },
-  { value: "kitchen", label: "厨房" },
-  { value: "pet", label: "宠物" },
-  { value: "office", label: "办公" },
-];
-
 const INITIAL_FORM: FormData = {
   title: "",
   bullet_points: ["", "", "", "", ""],
@@ -84,6 +76,24 @@ function getGradeBg(grade: string): string {
 
 export default function ListingOptimizerPage() {
   const [form, setForm] = useState<FormData>(INITIAL_FORM);
+  const [opportunityVersionNotice,setOpportunityVersionNotice]=useState("");
+  const toolQuery=useSearchParams();
+  useEffect(()=>{
+    const keyword=toolQuery.get("keyword"),opportunityId=toolQuery.get("opportunity_id"),versionId=toolQuery.get("concept_version_id");
+    if(keyword)setForm(current=>current.keywords ? current : {...current,keywords:keyword});
+    if(!opportunityId || !versionId)return;
+    let active=true;
+    void apiRequest<any>(`/api/v1/opportunities/${encodeURIComponent(opportunityId)}`).then((response)=>{
+      if(!active)return;
+      const opportunity=response.opportunity;
+      const concept=opportunity?.concepts?.find((item:any)=>item.versions?.some((version:any)=>version.version_id===versionId && version.version_id===item.current_version_id));
+      const version=concept?.versions?.find((item:any)=>item.version_id===versionId);
+      if(!version || !sameOpportunityScope(version.scope,opportunity.research_scope)){setOpportunityVersionNotice("指定方案版本已过期或不属于当前研究范围；未填入旧版本内容，请回机会工作区重新选择当前范围的已保存版本。");return;}
+      setForm(current=>({...current,title:current.title || concept.name || "",description:current.description || version.differentiation || ""}));
+      setOpportunityVersionNotice(`已预填机会中仍为当前的已保存版本 ${version.version ?? "未知"}；编辑草稿不会从此处带入。`);
+    }).catch(()=>{if(active)setOpportunityVersionNotice("机会方案读取失败；未填入旧版本内容，可返回机会工作区重试。");});
+    return ()=>{active=false;};
+  },[toolQuery]);
   const [activeTab, setActiveTab] = useState<"optimize" | "score">("optimize");
   const [optimizeLoading, setOptimizeLoading] = useState(false);
   const [scoreLoading, setScoreLoading] = useState(false);
@@ -333,6 +343,8 @@ export default function ListingOptimizerPage() {
 
   return (
     <div className="max-w-6xl mx-auto">
+      <OpportunityToolContext />
+      {opportunityVersionNotice && <p role="status" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{opportunityVersionNotice}</p>}
       <h2 className="text-3xl font-bold text-slate-900 mb-3">Listing 优化</h2>
       <p className="text-slate-500 mb-8">AI 驱动的亚马逊 Listing 优化，提升搜索排名和转化率</p>
 
@@ -411,15 +423,14 @@ export default function ListingOptimizerPage() {
               <label className="block text-sm font-medium text-slate-700 mb-1.5">
                 品类
               </label>
-              <select
+              <AmazonCategorySelect
                 value={form.category}
-                onChange={e => setForm({ ...form, category: e.target.value })}
+                onChange={value => setForm({ ...form, category: value })}
+                includeAll
+                allValue="general"
+                allLabel="通用商品 / General Merchandise"
                 className="w-full px-4 py-2.5 rounded-lg border border-slate-200 focus:outline-none focus:ring-2 focus:ring-primary/20 text-slate-900 bg-white"
-              >
-                {CATEGORIES.map(cat => (
-                  <option key={cat.value} value={cat.value}>{cat.label}</option>
-                ))}
-              </select>
+              />
             </div>
             <div>
               <label className="block text-sm font-medium text-slate-700 mb-1.5">

@@ -1,13 +1,22 @@
 """1688 / 阿里国际站供应链采集框架
 
 模块化设计：
-- supplier_fetcher.py: 供应商数据获取（模拟 + Bright Data 真实接口）
+- supplier_fetcher.py: 供应商数据获取（真实爬虫 + 模拟数据降级）
+- scraper_1688_client.py: 独立爬虫服务 API 客户端
 - alibaba_fetcher.py: 阿里国际站数据获取
+
+v2.0: 支持连接独立 1688 Scraper 微服务获取真实数据，
+      正式查询返回采集状态，内置样例保留在同步演示入口。
 """
 import json
+import logging
+import math
+import unicodedata
 from dataclasses import dataclass, field
 from typing import List, Optional
 from enum import Enum
+
+logger = logging.getLogger(__name__)
 
 
 class Platform(str, Enum):
@@ -20,19 +29,34 @@ class SupplierResult:
     """供应商搜索结果"""
     platform: str
     name: str
-    price_min: float       # 最低批发价 (RMB)
-    price_max: float       # 最高批发价 (RMB)
+    price_min: Optional[float]       # 最低批发价 (RMB)
+    price_max: Optional[float]       # 最高批发价 (RMB)
     price_unit: str = ""   # 计价单位
-    moq: int = 0           # 最小起订量
+    moq: Optional[int] = 0           # 最小起订量
     rating: float = 0.0    # 评分
-    monthly_sales: int = 0 # 月成交量
+    monthly_sales: Optional[int] = 0 # 月成交量
+    sales_amount: float = 0.0  # v5.2: 30天成交额 (RMB)
+    repurchase_rate: float = 0.0  # v5.2: 复购率
     location: str = ""     # 所在地
-    years_in_business: int = 0  # 经营年限
+    years_in_business: Optional[int] = None  # 未取得与明确0分开
+    certifications: list = field(default_factory=list)  # v5.2: 认证列表
     supports_oem: bool = False
     supports_sample: bool = False
+    is_gold_supplier: bool = False  # v5.2: 实力商家
+    is_verified: bool = False  # v5.2: 认证企业
+    is_factory: bool = False  # v5.2: 是否工厂
     product_url: str = ""
     image_url: str = ""
+    supplier_store_url: str = ""  # v5.4: 供应商店铺直达链接
     description: str = ""
+    detail_images: list = field(default_factory=list)
+    price_tiers: list = field(default_factory=list)
+    specs: list = field(default_factory=list)
+    stock: Optional[int] = None
+    detail_enrichment: dict = field(default_factory=dict)
+    offer_id: Optional[str] = None
+    sales_volume: Optional[int] = None
+    years_evidence: Optional[dict] = None
 
 
 @dataclass
@@ -40,12 +64,16 @@ class SupplySearchResult:
     """供应链搜索结果"""
     keyword: str
     platform: str
-    total_results: int
+    total_results: Optional[int]
     suppliers: List[SupplierResult]
     price_range: tuple = (0, 0)  # (min, max) RMB
-    avg_price: float = 0.0
-    avg_moq: float = 0.0
+    avg_price: Optional[float] = 0.0
+    avg_moq: Optional[float] = 0.0
     avg_rating: float = 0.0
+    data_quality: dict = field(default_factory=dict)
+    crawl_status: dict = field(default_factory=dict)
+    pages_fetched: int = 1
+    snapshot_diff: dict = field(default_factory=dict)
 
 
 # 增强版模拟数据（覆盖更多品类）
@@ -163,25 +191,124 @@ _MOCK_1688_DATA = {
 
 
 class SupplierFetcher:
-    """1688 供应商数据获取器"""
+    """1688 供应商数据获取器
+
+    v2.0: 优先使用独立爬虫服务获取真实数据，不可用时降级到模拟数据。
+    """
+
+    async def search_async(self, keyword: str, platform: str = "1688", filters: dict = None, force_refresh: bool = False) -> SupplySearchResult:
+        """正式搜索，保留真实采集状态及空结果。"""
+        from app.integrations.scraper_1688_client import scraper_1688
+        from app.services.integration_runtime_service import SCRAPER_1688, RuntimeDenied, integration_runtime
+
+        try:
+            integration_runtime.check_enabled(SCRAPER_1688)
+            if not await scraper_1688.is_available():
+                reason = "SCRAPER_UNAVAILABLE"
+            else:
+                data = await scraper_1688.search(keyword, filters=filters or {}, force_refresh=force_refresh)
+                if data and data.get("products"):
+                    return self._convert_scraper_result(keyword, data)
+                reason = "SCRAPER_EMPTY_RESULT" if data else "SCRAPER_ERROR"
+        except RuntimeDenied as exc:
+            reason = exc.code
+        except Exception:
+            logger.warning("1688 scraper search failed")
+            reason = "SCRAPER_ERROR"
+
+        return SupplySearchResult(
+            keyword=keyword, platform=platform, total_results=None, suppliers=[],
+            price_range=(None, None), avg_price=None, avg_moq=None,
+            data_quality={"warnings": [reason], "usable_for_recommendation": False},
+            crawl_status={"status": "empty" if reason == "SCRAPER_EMPTY_RESULT" else "failed",
+                          "source": "missing", "error": reason},
+        )
 
     def search(self, keyword: str, platform: str = "1688") -> SupplySearchResult:
-        """搜索供应商
+        """同步搜索供应商（模拟数据降级）
 
-        Phase 1: 模拟数据（覆盖 10+ 品类）
-        Phase 2: 接入 Bright Data 爬虫获取真实数据
+        当异步爬虫不可用时的兜底方案。
         """
         # 精确匹配
         if keyword.lower() in _MOCK_1688_DATA:
-            return _MOCK_1688_DATA[keyword.lower()]
+            return self._with_mock_quality(_MOCK_1688_DATA[keyword.lower()])
 
         # 模糊匹配
         for k, v in _MOCK_1688_DATA.items():
             if k in keyword.lower() or keyword.lower() in k:
-                return v
+                return self._with_mock_quality(v)
 
         # 生成默认结果
         return self._generate_mock(keyword)
+
+    def _convert_scraper_result(self, keyword: str, data: dict) -> SupplySearchResult:
+        """将爬虫服务返回的 JSON 转换为 SupplierResult 列表"""
+        products = data.get("products", [])
+        suppliers = []
+        prices = []
+
+        for p in products:
+            price_range = p.get("price_range") or {}
+            price_min = _optional_number(price_range.get("min"), positive=True)
+            price_max = _optional_number(price_range.get("max"), positive=True)
+            moq = _optional_number(p.get("moq"), positive=True)
+            sales_volume = _optional_number(p.get("sales_volume"))
+            if price_min:
+                prices.append(price_min)
+
+            supplier = p.get("supplier", {})
+            suppliers.append(SupplierResult(
+                platform="1688",
+                name=supplier.get("name", ""),
+                price_min=price_min,
+                price_max=price_max,
+                price_unit="元",
+                moq=int(moq) if moq is not None else None,
+                rating=supplier.get("rating") or 0,
+                monthly_sales=None,
+                sales_volume=int(sales_volume) if sales_volume is not None else None,
+                offer_id=str(p["offer_id"]) if p.get("offer_id") is not None else None,
+                sales_amount=p.get("sales_amount") or 0.0,
+                repurchase_rate=p.get("repurchase_rate") or 0.0,
+                location=p.get("location") or supplier.get("location", ""),
+                years_in_business=_supplier_years(supplier),
+                years_evidence=supplier.get("years_evidence"),
+                certifications=supplier.get("certifications") or [],
+                supports_oem=False,
+                supports_sample=False,
+                is_gold_supplier=p.get("is_gold_supplier") or False,
+                is_verified=p.get("is_verified") or supplier.get("is_verified") or False,
+                is_factory=p.get("is_factory") or supplier.get("is_factory") or False,
+                product_url=p.get("product_url", ""),
+                image_url=p.get("image_url", ""),
+                detail_images=p.get("detail_images") or [],
+                price_tiers=p.get("price_tiers") or [],
+                specs=_product_specs(p.get("specs")),
+                stock=p.get("stock"),
+                detail_enrichment=p.get("detail_enrichment") or {},
+                supplier_store_url=p.get("supplier_store_url", ""),
+                description=p.get("title", ""),
+            ))
+
+        quality = data.get("quality") or {}
+        total = _optional_number(data.get("total_results")) if quality.get("total_source") in {"offer", "dom"} else None
+        moqs = [s.moq for s in suppliers if s.moq is not None]
+        status = build_crawl_status(keyword, data, source="1688_scraper")
+        status["total_results"] = int(total) if total is not None else None
+        return SupplySearchResult(
+            keyword=keyword,
+            platform="1688",
+            total_results=status["total_results"],
+            suppliers=suppliers,
+            price_range=(min(prices), max(prices)) if prices else (None, None),
+            avg_price=round(sum(prices) / len(prices), 2) if prices else None,
+            avg_moq=sum(moqs) / len(moqs) if moqs else None,
+            avg_rating=sum(s.rating for s in suppliers) / len(suppliers) if suppliers else 0,
+            data_quality=quality,
+            crawl_status=status,
+            pages_fetched=data.get("pages_fetched") or 1,
+            snapshot_diff=data.get("snapshot_diff") or {},
+        )
 
     def _generate_mock(self, keyword: str) -> SupplySearchResult:
         """生成默认模拟数据"""
@@ -190,18 +317,39 @@ class SupplierFetcher:
 
         total = 500 + seed * 20
         avg_price = 10 + seed * 0.5
+        search_url = f"https://s.1688.com/selloffer/offer_search.htm?keywords={keyword}"
         suppliers = [
             SupplierResult(
                 "1688", f"{keyword}供应商A", avg_price * 0.9, avg_price * 1.1,
                 "个", 300 + seed * 10, 4.0 + seed / 100, 1000 + seed * 50,
-                "深圳" if seed % 2 == 0 else "义乌", 5 + seed % 10,
-                seed % 3 == 0, True, "", "", f"优质{keyword}批发"
+                location="深圳" if seed % 2 == 0 else "义乌",
+                years_in_business=5 + seed % 10,
+                supports_oem=seed % 3 == 0,
+                supports_sample=True,
+                is_gold_supplier=seed % 3 == 0,
+                is_verified=True,
+                is_factory=seed % 2 == 0,
+                certifications=["ISO9001"] if seed % 3 == 0 else [],
+                product_url=search_url,
+                image_url="",
+                supplier_store_url=search_url,
+                description=f"优质{keyword}批发"
             ),
             SupplierResult(
                 "1688", f"{keyword}供应商B", avg_price * 0.8, avg_price * 1.0,
                 "个", 500 + seed * 10, 3.8 + seed / 120, 800 + seed * 30,
-                "广州" if seed % 2 == 0 else "宁波", 3 + seed % 8,
-                seed % 2 == 0, True, "", "", f"厂家直销{keyword}"
+                location="广州" if seed % 2 == 0 else "宁波",
+                years_in_business=3 + seed % 8,
+                supports_oem=seed % 2 == 0,
+                supports_sample=True,
+                is_gold_supplier=seed % 2 == 0,
+                is_verified=True,
+                is_factory=True,
+                certifications=["CE"] if seed % 2 == 0 else [],
+                product_url=search_url,
+                image_url="",
+                supplier_store_url=search_url,
+                description=f"厂家直销{keyword}"
             ),
         ]
 
@@ -209,7 +357,24 @@ class SupplierFetcher:
             keyword=keyword, platform="1688", total_results=total,
             suppliers=suppliers, price_range=(avg_price * 0.7, avg_price * 1.5),
             avg_price=avg_price, avg_moq=400 + seed * 10, avg_rating=4.0 + seed / 200,
+            data_quality=_mock_data_quality(),
+            crawl_status=mock_crawl_status(keyword),
         )
+
+    def _with_mock_quality(
+        self,
+        result: SupplySearchResult,
+        reason: str = "MOCK_DATA",
+        error: str = "使用内置模拟供应商数据",
+    ) -> SupplySearchResult:
+        """给静态 mock 结果补低置信数据质量，避免进入生产推荐。"""
+        for supplier in result.suppliers:
+            repair_legacy_mock_supplier(supplier)
+        result.data_quality = _mock_data_quality()
+        result.crawl_status = mock_crawl_status(result.keyword, reason=reason, error=error)
+        result.crawl_status["result_count"] = len(result.suppliers)
+        result.crawl_status["total_results"] = result.total_results
+        return result
 
 
 class AlibabaFetcher:
@@ -233,3 +398,170 @@ class AlibabaFetcher:
 # 全局实例
 supplier_fetcher = SupplierFetcher()
 alibaba_fetcher = AlibabaFetcher()
+
+
+def _product_specs(specs) -> list:
+    """Hide known platform boilerplate in legacy snapshots without rewriting them.
+
+    Keep this predicate aligned with scraper.product._product_spec; actual long
+    specifications and merchant '同款' attributes remain available.
+    """
+    if isinstance(specs, dict):
+        specs = [{"name": name, "value": value} for name, value in specs.items()]
+    if not isinstance(specs, list):
+        return []
+    clean = []
+    for spec in specs:
+        if not isinstance(spec, dict):
+            continue
+        name, value = spec.get("name"), spec.get("value")
+        if not isinstance(name, str) or not isinstance(value, str) or not name.strip() or not value.strip():
+            continue
+        key = "".join(unicodedata.normalize("NFKC", name).split()).strip(":")
+        text = "".join(unicodedata.normalize("NFKC", value).split())
+        if key in {"划线价格", "未划线价格", "划线价", "未划线价"}:
+            continue
+        if key == "同款" and "具有高度的相似性" in text and "不视为" in text:
+            continue
+        clean.append({**spec, "name": name.strip(), "value": value.strip()})
+    return clean
+
+
+def _supplier_years(supplier: dict) -> Optional[int]:
+    value = supplier.get("years")
+    proof = supplier.get("years_evidence") or {}
+    if type(value) is not int or value < 0:
+        return None
+    if value == 0 and not proof:
+        return None  # Legacy parser default, not an observed zero.
+    if proof.get("source_type") == "OBSERVED" and proof.get("basis") == "reported_years":
+        return value
+    established, as_of = proof.get("established_year"), proof.get("as_of_year")
+    if (proof.get("source_type") == "DERIVED" and proof.get("basis") == "established_year"
+            and type(established) is int and type(as_of) is int and 1800 <= established <= as_of <= 9999
+            and value == as_of - established):
+        return value
+    return value if value > 0 and not proof else None  # Retain legacy positive text as unqualified research.
+
+
+def _optional_number(value, *, positive: bool = False) -> Optional[float]:
+    try:
+        number = float(value)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(number) or number < 0 or (positive and number == 0):
+        return None
+    return number
+
+
+def _mock_data_quality() -> dict:
+    return {
+        "score": 35,
+        "total_products": 0,
+        "required_coverage": {},
+        "useful_coverage": {},
+        "warnings": ["MOCK_DATA"],
+        "usable_for_recommendation": False,
+    }
+
+
+def _first_present(*values):
+    for value in values:
+        if value is not None:
+            return value
+    return None
+
+
+def repair_legacy_mock_supplier(supplier: SupplierResult) -> SupplierResult:
+    """修复静态 mock 使用旧位置参数导致的新字段错位。"""
+    if not isinstance(supplier.sales_amount, str) or not isinstance(supplier.location, bool):
+        return supplier
+
+    intended_location = supplier.sales_amount
+    intended_years = int(supplier.repurchase_rate) if isinstance(supplier.repurchase_rate, (int, float)) else 0
+    intended_oem = bool(supplier.location)
+    intended_sample = bool(supplier.years_in_business)
+    intended_product_url = supplier.certifications if isinstance(supplier.certifications, str) else ""
+    intended_image_url = supplier.supports_oem if isinstance(supplier.supports_oem, str) else ""
+    intended_description = supplier.supports_sample if isinstance(supplier.supports_sample, str) else supplier.description
+
+    supplier.sales_amount = 0.0
+    supplier.repurchase_rate = 0.0
+    supplier.location = intended_location
+    supplier.years_in_business = intended_years
+    supplier.certifications = []
+    supplier.supports_oem = intended_oem
+    supplier.supports_sample = intended_sample
+    supplier.product_url = intended_product_url
+    supplier.image_url = intended_image_url
+    supplier.description = intended_description
+    return supplier
+
+
+def build_crawl_status(keyword: str, data: dict, source: str = "1688_scraper") -> dict:
+    """构造统一采集状态，供算法审计、前端展示和失败排查使用。"""
+    data = data or {}
+    run = data.get("run") or data.get("crawl") or {}
+    task = data.get("task") or {}
+    quality = data.get("quality") or task.get("quality") or {}
+    products = data.get("products") or []
+    task_request = task.get("request") if isinstance(task.get("request"), dict) else {}
+    status = _first_present(
+        data.get("status"),
+        run.get("status"),
+        task.get("status"),
+        "success" if products else "empty",
+    )
+
+    return {
+        "status": status,
+        "source": source,
+        "mode": "realtime",
+        "keyword": _first_present(data.get("keyword"), run.get("keyword"), task_request.get("keyword"), keyword),
+        "task_id": _first_present(data.get("task_id"), run.get("task_id"), task.get("task_id"), task.get("id")),
+        "attempts": _first_present(data.get("attempts"), run.get("attempts"), run.get("attempt_count"), task.get("attempts")),
+        "max_attempts": _first_present(data.get("max_attempts"), run.get("max_attempts"), task.get("max_attempts")),
+        "started_at": _first_present(data.get("started_at"), run.get("started_at"), task.get("started_at"), task.get("created_at")),
+        "finished_at": _first_present(data.get("finished_at"), run.get("finished_at"), run.get("updated_at"), task.get("finished_at"), task.get("updated_at")),
+        "captured_at": data.get("captured_at"),
+        "error": _first_present(data.get("error"), run.get("error"), task.get("error")),
+        "quality_score": quality.get("score") if isinstance(quality, dict) else None,
+        "result_count": len(products),
+        "total_results": data.get("total_results"),
+        "pages_fetched": data.get("pages_fetched") or 1,
+        "warnings": quality.get("warnings", []) if isinstance(quality, dict) else [],
+        "field_coverage": {
+            "required": quality.get("required_coverage", {}) if isinstance(quality, dict) else {},
+            "useful": quality.get("useful_coverage", {}) if isinstance(quality, dict) else {},
+        },
+        "usable_for_recommendation": quality.get("usable_for_recommendation") if isinstance(quality, dict) else None,
+        "recoverable": status not in {"failed", "error"},
+        "cache_hit": data.get("source") == "cache" or bool(data.get("cache_hit", False)),
+        "snapshot": bool(data.get("snapshot", False)),
+        "stale": bool(data.get("stale", False)),
+    }
+
+
+def mock_crawl_status(keyword: str, reason: str = "MOCK_DATA", error: str = "使用内置模拟供应商数据") -> dict:
+    return {
+        "status": "mock_fallback",
+        "source": "mock",
+        "mode": "mock_fallback",
+        "keyword": keyword,
+        "task_id": None,
+        "attempts": None,
+        "max_attempts": None,
+        "started_at": None,
+        "finished_at": None,
+        "error": error,
+        "quality_score": 35,
+        "result_count": 0,
+        "total_results": 0,
+        "warnings": [reason],
+        "field_coverage": {"required": {}, "useful": {}},
+        "usable_for_recommendation": False,
+        "recoverable": True,
+        "cache_hit": False,
+        "snapshot": False,
+        "stale": False,
+    }

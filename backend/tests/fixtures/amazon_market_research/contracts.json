@@ -1,0 +1,13 @@
+{
+  "fixture_type": "synthetic, shaped from official public OpenAPI; never account observations",
+  "sources": [
+    "https://raw.githubusercontent.com/amzn/selling-partner-api-models/main/models/catalog-items-api-model/catalogItems_2022-04-01.json",
+    "https://raw.githubusercontent.com/amzn/selling-partner-api-models/main/models/product-pricing-api-model/productPricing_2022-05-01.json",
+    "https://raw.githubusercontent.com/amzn/selling-partner-api-models/main/models/product-fees-api-model/productFeesV0.json",
+    "https://raw.githubusercontent.com/amzn/selling-partner-api-models/main/models/listings-restrictions-api-model/listingsRestrictions_2021-08-01.json"
+  ],
+  "catalog": {"numberOfResults": 1, "pagination": {}, "items": [{"asin": "B012345678", "summaries": [{"marketplaceId": "ATVPDKIKX0DER", "itemName": "Synthetic desk fan", "brand": "Fixture"}], "images": [{"marketplaceId": "ATVPDKIKX0DER", "images": [{"variant": "MAIN", "link": "https://m.media-amazon.com/images/I/synthetic.jpg", "height": 100, "width": 100}]}], "salesRanks": [{"marketplaceId": "ATVPDKIKX0DER", "classificationRanks": [{"classificationId": "123", "rank": 100}]}]}]},
+  "pricing": {"responses": [{"request": {"asin": "B012345678", "marketplaceId": "ATVPDKIKX0DER"}, "status": {"statusCode": 200}, "body": {"asin": "B012345678", "marketplaceId": "ATVPDKIKX0DER", "referencePrices": []}}]},
+  "fees": [{"Status": "Success", "FeesEstimateIdentifier": {"IdType": "ASIN", "IdValue": "B012345678", "MarketplaceId": "ATVPDKIKX0DER", "SellerInputIdentifier": "quote-1"}, "FeesEstimate": {"TotalFeesEstimate": {"CurrencyCode": "USD", "Amount": 4.5}, "FeeDetailList": []}}],
+  "restrictions": {"restrictions": []}
+}

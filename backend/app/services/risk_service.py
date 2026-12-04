@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from typing import Optional
 from pathlib import Path
 
+from app.services.amazon_category_taxonomy import resolve_amazon_category
+
 
 # ============================================================================
 # 数据类
@@ -100,6 +102,7 @@ class RiskReport:
     confidence: float = 0.0  # 0-1
     data_source: str = "mock"  # real / ai / mock
     summary: str = ""
+    category_context: dict = field(default_factory=dict)
 
 
 # ============================================================================
@@ -221,9 +224,11 @@ class ComplianceKnowledgeBase:
 
     # 需要强制产品责任险的品类
     INSURANCE_REQUIRED_CATEGORIES = {
-        "US": ["toys", "baby", "sports", "electronics", "pet_supplies"],
-        "EU": ["toys", "baby", "electronics", "sports"],
-        "JP": ["toys", "electronics", "baby"],
+        "US": ["toys", "baby", "sports", "electronics", "pet_supplies", "health", "automotive", "tools"],
+        "EU": ["toys", "baby", "electronics", "sports", "health", "automotive"],
+        "JP": ["toys", "electronics", "baby", "health"],
+        "UK": ["toys", "baby", "electronics", "sports", "health"],
+        "CA": ["toys", "baby", "electronics", "sports", "health"],
     }
 
     @classmethod
@@ -254,6 +259,12 @@ HIGH_COMPLAINT_CATEGORIES = {
     "clothing": 2.3,
     "home": 1.2,
     "office": 0.8,
+    "health": 5.5,
+    "pet_food": 4.8,
+    "jewelry": 2.6,
+    "automotive": 3.6,
+    "tools": 3.0,
+    "general": 1.0,
 }
 
 
@@ -272,6 +283,12 @@ TARIFF_301_RATES = {
     "clothing": 0.25,
     "home": 0.25,
     "office": 0.25,
+    "health": 0.075,
+    "pet_food": 0.075,
+    "jewelry": 0.075,
+    "automotive": 0.25,
+    "tools": 0.25,
+    "general": 0.075,
 }
 
 
@@ -314,6 +331,10 @@ class RiskEngine:
             trademark_matches: 预计算的商标匹配结果（可选）
             patent_search_performed: 是否真正执行了专利检索
         """
+        category_context = resolve_amazon_category(product.category, product.title)
+        product.category = category_context["risk_category"]
+        product.sub_category = category_context["amazon_category_id"]
+
         # 五个维度分别评估
         patent_result = self._check_patents(product, patent_matches)
         trademark_result = self._check_trademarks(product, trademark_matches)
@@ -412,6 +433,7 @@ class RiskEngine:
             action_items=action_items,
             confidence=confidence,
             data_source=data_source,
+            category_context=category_context,
             summary=self._generate_summary(
                 risk_score, risk_level, is_blocked,
                 patent_result, trademark_result, compliance_result,

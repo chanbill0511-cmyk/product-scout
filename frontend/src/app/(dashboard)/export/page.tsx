@@ -1,10 +1,13 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import { apiFetch as fetch } from "@/lib/api";
 import { Download, FileSpreadsheet, FileJson, Loader2, CheckCircle, Filter, ChevronDown } from "lucide-react";
 import Tag from "@/components/ui/Tag";
 import LoadingState from "@/components/ui/LoadingState";
 import DataSourceBadge from "@/components/ui/DataSourceBadge";
+import { formatProfitMarginPct } from "@/lib/format";
+import AmazonCategorySelect from "@/components/ui/AmazonCategorySelect";
 
 interface ExportProduct {
   asin: string;
@@ -21,7 +24,7 @@ interface ExportProduct {
     competition_score: number;
     profit_score: number;
     trend_score: number;
-    barrier_score: number;
+    execution_score: number;
     grade: string;
   };
   risk: {
@@ -30,24 +33,10 @@ interface ExportProduct {
   };
   supply: {
     profit_margin: number;
+    profit_margin_pct: number;
     net_profit: number;
   };
 }
-
-const CATEGORIES = [
-  "all", "kitchen", "home", "electronics", "sports", "pet_supplies", "baby", "office",
-];
-
-const CATEGORY_LABELS: Record<string, string> = {
-  all: "全部品类",
-  kitchen: "厨房用品",
-  home: "家居装饰",
-  electronics: "电子产品",
-  sports: "运动户外",
-  pet_supplies: "宠物用品",
-  baby: "母婴用品",
-  office: "办公用品",
-};
 
 export default function ExportPage() {
   const [category, setCategory] = useState("all");
@@ -121,7 +110,7 @@ export default function ExportPage() {
   const exportCSV = (items: ExportProduct[], asExcel = false) => {
     const headers = [
       "ASIN", "产品名称", "品牌", "品类", "售价(USD)", "评分", "评价数", "BSR",
-      "综合评分", "市场机会", "竞争格局", "利润空间", "趋势增长", "进入壁垒",
+      "综合评分", "市场机会", "竞争格局", "利润空间", "趋势增长", "执行力",
       "风险评分", "风险等级", "利润率", "净利润",
     ];
 
@@ -130,9 +119,9 @@ export default function ExportPage() {
       p.rating, p.review_count, p.bsr_rank,
       p.score.composite_score, p.score.market_score,
       p.score.competition_score, p.score.profit_score,
-      p.score.trend_score, p.score.barrier_score,
+      p.score.trend_score, p.score.execution_score,
       p.risk.risk_score, p.risk.risk_level,
-      `${(p.supply.profit_margin * 100).toFixed(1)}%`,
+      `${(p.supply.profit_margin_pct ?? p.supply.profit_margin).toFixed(1)}%`,
       p.supply.net_profit,
     ]);
 
@@ -206,21 +195,14 @@ export default function ExportPage() {
           <div className="flex items-center gap-2">
             <Filter size={16} className="text-slate-400" />
             <span className="text-sm text-slate-500">品类:</span>
-            <div className="flex flex-wrap gap-1">
-              {CATEGORIES.map(cat => (
-                <button
-                  key={cat}
-                  onClick={() => { setCategory(cat); setSelectedIds(new Set()); }}
-                  className={`px-3 py-1 text-xs rounded-full transition ${
-                    category === cat
-                      ? "bg-primary text-white"
-                      : "bg-slate-100 text-slate-600 hover:bg-slate-200"
-                  }`}
-                >
-                  {CATEGORY_LABELS[cat] || cat}
-                </button>
-              ))}
-            </div>
+            <AmazonCategorySelect
+              value={category}
+              onChange={value => { setCategory(value); setSelectedIds(new Set()); }}
+              includeAll
+              allValue="all"
+              allLabel="全部品类 / All Categories"
+              className="min-w-[260px] px-3 py-1.5 rounded-lg border border-slate-200 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-primary/20"
+            />
           </div>
 
           <div className="flex-1" />
@@ -375,7 +357,7 @@ export default function ExportPage() {
                       </Tag>
                     </td>
                     <td className="px-4 py-3 text-right text-sm font-medium text-success">
-                      {(product.supply.profit_margin * 100).toFixed(1)}%
+                      {formatProfitMarginPct(product.supply.profit_margin_pct)}
                     </td>
                   </tr>
                 ))}

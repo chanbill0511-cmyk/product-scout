@@ -27,6 +27,11 @@ class CompetitorInput:
     # 可选扩展字段
     seller_name: str = ""
     seller_type: str = ""  # 1P (Amazon自营) / 3P (第三方) / FBM
+    seller_count: Optional[int] = None  # 卖家数量
+    # v5.2 P3: 类目反哺字段
+    category_path: str = ""    # 如 "Home & Kitchen > Kitchen & Dining"
+    browse_node: str = ""      # Amazon Browse Node ID
+    subcategory: str = ""      # 子类目名称
 
 
 @dataclass
@@ -55,7 +60,7 @@ class CompetitionReport:
 
     # --- v3 新增真实指标 ---
     brand_hhi: float = 0.0  # 品牌集中度 HHI (0-10000)
-    top10_review_share: float = 0.0  # Top10 评论占比 (0-1)
+    top3_review_share: float = 0.0  # Top3 评论占比 (0-1)，衡量头部集中度
     amazon_brand_share: float = 0.0  # Amazon 自营占比 (0-1)
     low_review_ratio: float = 0.0  # 低评论(<100)进入首页比例
     price_dispersion: float = 0.0  # 价格离散度 (CV)
@@ -75,6 +80,7 @@ class CompetitionReport:
 
     missing_fields: list = field(default_factory=list)
     entry_opportunity: str = ""  # 优 / 良 / 差
+    avg_reviews: Optional[float] = None
 
 
 class CompetitionService:
@@ -122,6 +128,7 @@ class CompetitionService:
         ]
 
         report = self._calculate_metrics(comps, base_confidence=0.85, data_source="real")
+        report.avg_reviews = round(sum(item.review_count for item in comps) / len(comps), 2)
 
         # 额外计算 v3 特有指标
         self._calc_real_metrics(report, comps)
@@ -185,7 +192,7 @@ class CompetitionService:
                 "5000+": est_competitors // 8,
             },
             brand_hhi=0.0,
-            top10_review_share=0.0,
+            top3_review_share=0.0,
             amazon_brand_share=est_amazon / est_competitors if est_competitors > 0 else 0,
             low_review_ratio=0.0,
             price_dispersion=0.0,
@@ -221,11 +228,11 @@ class CompetitionService:
         hhi = sum((cnt / n * 100) ** 2 for cnt in brand_counts.values())
         report.brand_hhi = round(hhi, 1)
 
-        # --- Top10 评论占比 ---
+        # --- Top3 评论占比 ---
         total_reviews = sum(c.review_count for c in comps)
         if total_reviews > 0:
             top3_reviews = sum(sorted([c.review_count for c in comps], reverse=True)[:3])
-            report.top10_review_share = round(top3_reviews / total_reviews, 3)
+            report.top3_review_share = round(top3_reviews / total_reviews, 3)
 
         # --- Amazon 自营占比 ---
         amazon_count = sum(1 for c in comps if c.is_amazon_brand)
@@ -307,10 +314,10 @@ class CompetitionService:
         elif report.price_dispersion < 0.1:
             score -= 5  # 价格太统一，价格战风险
 
-        # 6. Top10 评论集中度 — 权重 10
-        if report.top10_review_share < 0.3:
+        # 6. Top3 评论集中度 — 权重 10
+        if report.top3_review_share < 0.3:
             score += 10  # 评论不集中，头部不垄断
-        elif report.top10_review_share > 0.7:
+        elif report.top3_review_share > 0.7:
             score -= 10  # 评论高度集中，头部垄断严重
 
         return max(0, min(100, round(score, 1)))
@@ -445,7 +452,7 @@ class CompetitionService:
 品牌数/竞品数: {report.brand_concentration}
 Amazon 自营占比: {report.amazon_brand_share}
 低评论(<100)首页比: {report.low_review_ratio}
-Top10 评论占比: {report.top10_review_share}
+Top3 评论占比: {report.top3_review_share}
 价格离散度: {report.price_dispersion}
 评分缺口: {report.rating_gap}
 平均价格: ${report.avg_price}
@@ -491,7 +498,7 @@ Top10 评论占比: {report.top10_review_share}
             rating_distribution={},
             review_distribution={},
             brand_hhi=0,
-            top10_review_share=0,
+            top3_review_share=0,
             amazon_brand_share=0,
             low_review_ratio=0,
             price_dispersion=0,

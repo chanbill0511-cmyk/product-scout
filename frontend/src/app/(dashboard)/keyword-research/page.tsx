@@ -1,11 +1,14 @@
 "use client";
 
 import React, { useState, useRef, useEffect, useCallback } from "react";
+import OpportunityToolContext from "@/components/research/OpportunityToolContext";
+import { apiFetch as fetch } from "@/lib/api";
 import { Search, TrendingUp, BarChart3, DollarSign, Target, Calendar, X, ExternalLink } from "lucide-react";
 import Tag from "@/components/ui/Tag";
 import ProgressBar from "@/components/ui/ProgressBar";
 import LoadingState from "@/components/ui/LoadingState";
 import DataSourceBadge from "@/components/ui/DataSourceBadge";
+import ResearchSave from "@/components/research/ResearchSave";
 
 interface TrendPoint {
   month?: string;
@@ -17,7 +20,7 @@ interface TrendPoint {
 interface RelatedKeyword {
   keyword: string;
   search_volume: number;
-  competition: string;
+  competition: string | number;
 }
 
 interface TopProduct {
@@ -39,9 +42,39 @@ interface KeywordResult {
   competition_level: string;
   cpc: number;
   opportunity_score: number;
+  opportunity_matrix?: KeywordOpportunityMatrix;
   seasonality: string;
   related_keywords: RelatedKeyword[];
   top_products: TopProduct[];
+}
+
+interface KeywordOpportunityItem {
+  rank: number;
+  keyword: string;
+  search_volume: number;
+  competition_index: number;
+  cpc: number;
+  opportunity_score: number;
+  priority: "PRIORITIZE" | "TEST" | "WATCH" | "AVOID";
+  intent: string;
+  score_breakdown: {
+    demand: number;
+    competition: number;
+    trend: number;
+    cpc_efficiency: number;
+    long_tail: number;
+    competitor?: number | null;
+  };
+  reason_codes: string[];
+  next_action: string;
+}
+
+interface KeywordOpportunityMatrix {
+  root_keyword: string;
+  items: KeywordOpportunityItem[];
+  signals: { trend?: { summary?: string }; competitor?: { status?: string; summary?: string } };
+  data_source: string;
+  summary: string;
 }
 
 export default function KeywordResearchPage() {
@@ -53,6 +86,7 @@ export default function KeywordResearchPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dataSource, setDataSource] = useState<{ source: string; timestamp: string | null }>({ source: "mock", timestamp: null });
+  useEffect(() => { const value=new URLSearchParams(window.location.search).get("keyword"); if(value) setQuery(value); }, []);
   const inputRef = useRef<HTMLInputElement>(null);
   const suggestionsRef = useRef<HTMLDivElement>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -72,8 +106,9 @@ export default function KeywordResearchPage() {
       try {
         const res = await fetch(`/api/v1/keyword-research/suggestions?q=${encodeURIComponent(query.trim())}`);
         const data = await res.json();
-        if (data.success && Array.isArray(data.data)) {
-          setSuggestions(data.data.slice(0, 8));
+        const values = Array.isArray(data.data) ? data.data : data.data?.suggestions;
+        if (data.success && Array.isArray(values)) {
+          setSuggestions(values.slice(0, 8));
           setSuggestionsOpen(true);
         }
       } catch {
@@ -156,6 +191,43 @@ export default function KeywordResearchPage() {
     return "danger";
   };
 
+  const competitionValueColor = (value: string | number) => {
+    if (typeof value === "number") {
+      const normalized = value <= 1 ? value * 100 : value;
+      return normalized <= 35 ? "success" : normalized <= 60 ? "warning" : "danger";
+    }
+    return competitionColor(value);
+  };
+
+  const competitionValueLabel = (value: string | number) => {
+    if (typeof value === "number") {
+      const normalized = value <= 1 ? value * 100 : value;
+      return normalized.toFixed(0);
+    }
+    return value;
+  };
+
+  const priorityColor = (priority: string) => {
+    if (priority === "PRIORITIZE") return "success";
+    if (priority === "TEST") return "primary";
+    if (priority === "WATCH") return "warning";
+    return "danger";
+  };
+
+  const priorityLabel: Record<string, string> = {
+    PRIORITIZE: "优先推进",
+    TEST: "测试",
+    WATCH: "观察",
+    AVOID: "暂缓",
+  };
+
+  const intentLabel: Record<string, string> = {
+    comparison: "对比意图",
+    accessory: "配件意图",
+    long_tail_purchase: "长尾购买",
+    category: "品类词",
+  };
+
   const renderStars = (rating: number) => {
     const full = Math.floor(rating);
     const hasHalf = rating - full >= 0.25;
@@ -170,6 +242,7 @@ export default function KeywordResearchPage() {
 
   return (
     <div className="max-w-6xl mx-auto">
+      <OpportunityToolContext />
       <div className="flex items-center justify-between mb-3">
         <div>
           <h2 className="text-3xl font-bold text-slate-900">关键词研究</h2>
@@ -265,6 +338,8 @@ export default function KeywordResearchPage() {
             </Tag>
           </div>
 
+          <ResearchSave entrypoint="keyword_research" keyword={results.keyword} title={results.keyword} summary={`关键词 ${results.keyword} 的研究线索，需求和竞争情况仍需核验。`} />
+
           {/* Key metrics */}
           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
             {/* Search Volume */}
@@ -312,6 +387,81 @@ export default function KeywordResearchPage() {
               </div>
             </div>
           </div>
+
+          {/* Keyword opportunity matrix */}
+          {results.opportunity_matrix && results.opportunity_matrix.items.length > 0 && (
+            <div className="bg-white rounded-xl border border-slate-200 p-6">
+              <div className="flex flex-col md:flex-row md:items-start md:justify-between gap-3 mb-4">
+                <div>
+                  <h3 className="font-semibold text-slate-900 flex items-center gap-2">
+                    <Target size={18} className="text-primary" />
+                    关键词机会矩阵
+                  </h3>
+                  <p className="text-sm text-slate-500 mt-1">{results.opportunity_matrix.summary}</p>
+                </div>
+                <Tag color={results.opportunity_matrix.signals?.competitor?.status === "present" ? "success" : "warning"} size="sm">
+                  {results.opportunity_matrix.signals?.competitor?.status === "present" ? "已结合竞品证据" : "未导入竞品"}
+                </Tag>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm min-w-[820px]">
+                  <thead>
+                    <tr className="border-b border-slate-100">
+                      <th className="text-left py-2 text-slate-500 font-medium">词</th>
+                      <th className="text-right py-2 text-slate-500 font-medium">机会分</th>
+                      <th className="text-right py-2 text-slate-500 font-medium">搜索量</th>
+                      <th className="text-right py-2 text-slate-500 font-medium">竞争</th>
+                      <th className="text-right py-2 text-slate-500 font-medium">CPC</th>
+                      <th className="text-left py-2 text-slate-500 font-medium">意图</th>
+                      <th className="text-left py-2 text-slate-500 font-medium">动作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {results.opportunity_matrix.items.slice(0, 12).map((item) => (
+                      <tr key={`${item.rank}-${item.keyword}`} className="border-b border-slate-50 last:border-0 align-top">
+                        <td className="py-3 pr-3">
+                          <button
+                            onClick={() => handleSearch(item.keyword)}
+                            className="font-medium text-slate-800 hover:text-primary transition text-left"
+                          >
+                            #{item.rank} {item.keyword}
+                          </button>
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {item.reason_codes.slice(0, 3).map(code => (
+                              <span key={code} className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px]">{code}</span>
+                            ))}
+                          </div>
+                        </td>
+                        <td className="py-3 text-right">
+                          <span className={`font-bold ${item.opportunity_score >= 70 ? "text-success" : item.opportunity_score >= 50 ? "text-warning" : "text-danger"}`}>
+                            {item.opportunity_score}
+                          </span>
+                          <div className="mt-1">
+                            <Tag size="sm" color={priorityColor(item.priority)}>
+                              {priorityLabel[item.priority] || item.priority}
+                            </Tag>
+                          </div>
+                        </td>
+                        <td className="py-3 text-right text-slate-600">{item.search_volume.toLocaleString()}</td>
+                        <td className="py-3 text-right text-slate-600">{item.competition_index.toFixed(0)}</td>
+                        <td className="py-3 text-right text-slate-600">${item.cpc.toFixed(2)}</td>
+                        <td className="py-3 text-slate-600">{intentLabel[item.intent] || item.intent}</td>
+                        <td className="py-3 text-slate-500 max-w-xs">{item.next_action}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-3 text-xs text-slate-500">
+                <div className="p-3 rounded-lg bg-slate-50">
+                  趋势信号：{results.opportunity_matrix.signals?.trend?.summary || "趋势证据不足"}
+                </div>
+                <div className="p-3 rounded-lg bg-slate-50">
+                  竞品信号：{results.opportunity_matrix.signals?.competitor?.summary || "未导入真实竞品"}
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* 12-month trend chart */}
           <div className="bg-white rounded-xl border border-slate-200 p-6">
@@ -389,8 +539,8 @@ export default function KeywordResearchPage() {
                             {kw.search_volume.toLocaleString()}
                           </td>
                           <td className="py-2.5 text-right">
-                            <Tag size="sm" color={competitionColor(kw.competition)}>
-                              {kw.competition}
+                            <Tag size="sm" color={competitionValueColor(kw.competition)}>
+                              {competitionValueLabel(kw.competition)}
                             </Tag>
                           </td>
                         </tr>

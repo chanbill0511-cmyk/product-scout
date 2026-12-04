@@ -89,6 +89,8 @@ class FbaCalculator:
             "fba_storage_monthly": round(fba.monthly_storage_fee, 2),
             "referral_fee": round(referral, 2),
             "size_tier": fba.size_tier.value,
+            "billable_weight_lb": fba.billable_weight_lb,
+            "dimensional_weight_lb": fba.dimensional_weight_lb,
             "total_amazon_fee": round(fba.fulfillment_fee + referral, 2),
         }
 

@@ -1,19 +1,24 @@
 "use client";
 
 import { create } from "zustand";
+import { ApiError, apiFetch as fetch } from "@/lib/api";
 
 interface User {
   id: string;
   email: string;
   display_name: string;
+  is_owner?: boolean;
+  setup_required?: boolean;
 }
 
 interface AuthStore {
   user: User | null;
   token: string | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<{ success: boolean; error?: string }>;
-  register: (email: string, password: string, displayName: string) => Promise<{ success: boolean; error?: string }>;
+  login: (email: string, password: string) => Promise<{ success: boolean; error?: string; setup_required?:boolean }>;
+  register: (email: string, password: string, displayName: string) => Promise<{ success: boolean; error?: string; setup_required?:boolean }>;
+  changePassword: (currentPassword:string, newPassword:string) => Promise<{success:boolean;error?:string}>;
+  requirePasswordChange: () => void;
   logout: () => void;
   checkAuth: () => Promise<void>;
 }
@@ -33,13 +38,14 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
       const data = await res.json();
       if (data.success && data.data) {
         const { access_token, user } = data.data;
+        user.setup_required = Boolean(data.data.setup_required ?? user.setup_required);
         localStorage.setItem("token", access_token);
         set({ user, token: access_token, loading: false });
-        return { success: true };
+        return { success: true, setup_required: user.setup_required };
       }
-      return { success: false, error: data.detail || "登录失败" };
-    } catch {
-      return { success: false, error: "网络错误，请检查后端是否启动" };
+      return { success: false, error: typeof data.detail === "string" ? data.detail : "登录失败" };
+    } catch (error) {
+      return { success: false, error: error instanceof ApiError ? error.message : "网络错误，请检查后端是否启动" };
     }
   },
 
@@ -51,14 +57,31 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
         body: JSON.stringify({ email, password, display_name: displayName }),
       });
       const data = await res.json();
-      if (data.success) {
-        return { success: true };
+      if (data.success && data.data) {
+        const {access_token,user}=data.data;
+        user.setup_required=Boolean(data.data.setup_required ?? user.setup_required);
+        localStorage.setItem("token",access_token);
+        set({user,token:access_token,loading:false});
+        return {success:true,setup_required:user.setup_required};
       }
-      return { success: false, error: data.detail || "注册失败" };
-    } catch {
-      return { success: false, error: "网络错误" };
+      return { success: false, error: typeof data.detail === "string" ? data.detail : "注册失败" };
+    } catch (error) {
+      return { success: false, error: error instanceof ApiError ? error.message : "网络错误" };
     }
   },
+
+  changePassword: async (currentPassword,newPassword) => {
+    try {
+      const res=await fetch("/api/v1/auth/change-password",{method:"POST",body:JSON.stringify({current_password:currentPassword,new_password:newPassword})});
+      const data=await res.json();
+      if (!data.success || !data.data) return {success:false,error:"密码修改未完成，请核对当前密码和新密码要求。"};
+      const {access_token,user}=data.data;
+      user.setup_required=Boolean(data.data.setup_required ?? user.setup_required);
+      localStorage.setItem("token",access_token);set({user,token:access_token,loading:false});
+      return {success:true};
+    } catch {return {success:false,error:"密码修改未完成，请核对当前密码和新密码要求后重试。"};}
+  },
+  requirePasswordChange: () => set(state => ({user:state.user ? {...state.user,setup_required:true} : null})),
 
   logout: () => {
     localStorage.removeItem("token");

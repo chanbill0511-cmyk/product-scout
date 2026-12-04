@@ -1,37 +1,30 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import { useEffect, useRef } from "react";
 import Link from "next/link";
 import { useRouter, usePathname } from "next/navigation";
+import { ChevronDown, LogOut, Settings, SlidersHorizontal } from "lucide-react";
 import { useAuthStore } from "@/stores/authStore";
-import {
-  Search, TrendingUp, Shield, Bot, Package, Star, Settings, Menu, X,
-  LayoutDashboard, BarChart3, LogOut, Download, FileSpreadsheet,
-  Calculator, Crosshair, MessageSquare, Target, Compass, Eye,
-} from "lucide-react";
 
 const navItems = [
-  { icon: LayoutDashboard, label: "仪表盘", href: "/dashboard" },
-  { icon: Search, label: "市场探索", href: "/" },
-  { icon: BarChart3, label: "产品对比", href: "/compare" },
-  { icon: TrendingUp, label: "趋势预警", href: "/trends" },
-  { icon: Shield, label: "风险扫描", href: "/risk" },
-  { icon: Bot, label: "AI 顾问", href: "/advisor" },
-  { icon: Package, label: "供应链", href: "/supply-chain" },
-  { icon: Crosshair, label: "关键词研究", href: "/keyword-research" },
-  { icon: Calculator, label: "利润计算", href: "/profit-calc" },
-  { icon: Compass, label: "机会发现", href: "/niche-finder" },
-  { icon: Eye, label: "关注列表", href: "/watchlist" },
-  { icon: MessageSquare, label: "评论分析", href: "/review-analyzer" },
-  { icon: Target, label: "Listing 优化", href: "/listing-optimizer" },
-  { icon: Star, label: "选品库", href: "/library" },
-  { icon: Download, label: "数据导出", href: "/export" },
-  { icon: Settings, label: "API 配置", href: "/settings" },
+  { label: "机会", href: "/opportunities" },
+  { label: "找货", href: "/supply-chain" },
+  { label: "候选", href: "/candidates" },
+  { label: "待办", href: "/today" },
+];
+const secondaryNavItems = [
+  { label: "资料管理", href: "/data-import" },
+  { label: "候选比较", href: "/compare" },
+  { label: "利润计算", href: "/profit-calc" },
+  { label: "专项风险", href: "/risk" },
+  { label: "关注记录", href: "/watchlist" },
+  { label: "数据导出", href: "/export" },
 ];
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
-  const [sidebarOpen, setSidebarOpen] = useState(false);
-  const { user, loading, logout, checkAuth } = useAuthStore();
+  const toolMenu = useRef<HTMLDetailsElement>(null);
+  const accountMenu = useRef<HTMLDetailsElement>(null);
+  const { user, loading, logout, checkAuth, requirePasswordChange } = useAuthStore();
   const router = useRouter();
   const pathname = usePathname();
 
@@ -40,7 +33,13 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   }, []);
 
   useEffect(() => {
-    if (!loading && !user) {
+    window.addEventListener("productscout:password-change-required",requirePasswordChange);
+    window.addEventListener("productscout:authentication-required",logout);
+    return () => {window.removeEventListener("productscout:password-change-required",requirePasswordChange);window.removeEventListener("productscout:authentication-required",logout);};
+  }, [requirePasswordChange,logout]);
+
+  useEffect(() => {
+    if (!loading && (!user || user.setup_required)) {
       router.replace("/login");
     }
   }, [user, loading, router]);
@@ -53,80 +52,38 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     );
   }
 
-  if (!user) return null;
+  if (!user || user.setup_required) return null;
 
   const handleLogout = () => {
     logout();
     router.replace("/login");
   };
 
+  const at = (href: string) => pathname === href || pathname.startsWith(href + "/");
   return (
-    <div className="flex h-screen overflow-hidden">
-      {/* Sidebar */}
-      <aside className={`${sidebarOpen ? "translate-x-0" : "-translate-x-full"} lg:translate-x-0 fixed lg:static z-50 w-64 h-full bg-white border-r border-slate-200 flex flex-col transition-transform duration-200`}>
-        <div className="p-5 border-b border-slate-200">
-          <h1 className="text-xl font-bold text-primary">
-            ProductScout
-          </h1>
-          <p className="text-xs text-slate-500 mt-1">亚马逊智能选品平台</p>
-        </div>
-        <nav className="flex-1 p-3 space-y-1 overflow-auto">
-          {navItems.map((item) => {
-            const isActive = pathname === item.href || (item.href !== "/" && pathname.startsWith(item.href));
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                className={`flex items-center gap-3 px-4 py-2.5 rounded-lg transition-colors ${
-                  isActive
-                    ? "bg-primary-50 text-primary font-medium"
-                    : "text-slate-600 hover:bg-primary-50 hover:text-primary"
-                }`}
-                onClick={() => setSidebarOpen(false)}
-              >
-                <item.icon size={20} />
-                <span>{item.label}</span>
-              </Link>
-            );
-          })}
-        </nav>
-        <div className="p-4 border-t border-slate-200">
-          <button
-            onClick={handleLogout}
-            className="flex items-center gap-2 w-full px-4 py-2 text-sm text-slate-500 hover:text-danger hover:bg-danger-50 rounded-lg transition"
-          >
-            <LogOut size={16} />
-            退出登录
-          </button>
-          <div className="mt-2 text-xs text-slate-400">
-            ProductScout v1.0 — MVP
+    <div className="product-app">
+      <header className="app-header">
+        <div className="app-header-inner">
+          <Link href="/opportunities" className="app-wordmark">ProductScout</Link>
+          <nav id="main-navigation" aria-label="主导航" className="app-nav">
+            {navItems.map(({ href, label }) => <Link key={href} href={href} aria-current={at(href) ? "page" : undefined}>{label}</Link>)}
+          </nav>
+          <div className="app-header-actions">
+            <details className="app-menu" ref={toolMenu} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }} onKeyDown={(event) => { if (event.key === "Escape") { event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }}>
+              <summary aria-label="独立分析工具"><SlidersHorizontal size={17} aria-hidden="true"/><span className="hidden sm:inline">工具</span><ChevronDown className="hidden sm:block" size={13} aria-hidden="true"/></summary>
+              <div className="app-menu-panel">
+                {secondaryNavItems.map(({ href, label }) => <Link key={href} href={href} aria-current={at(href) ? "page" : undefined} onClick={() => { if (toolMenu.current) toolMenu.current.open = false; }}>{label}</Link>)}
+              </div>
+            </details>
+            <Link href="/settings" className="app-icon-button" aria-label="设置" aria-current={at("/settings") ? "page" : undefined}><Settings size={19} aria-hidden="true"/></Link>
+            <details className="app-menu" ref={accountMenu} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false; }} onKeyDown={(event) => { if (event.key === "Escape") { event.currentTarget.open = false; event.currentTarget.querySelector("summary")?.focus(); } }}>
+              <summary aria-label="账号菜单" className="app-account">{user.display_name?.[0]?.toUpperCase() || "U"}</summary>
+              <div className="app-menu-panel"><span className="border-b border-slate-200 px-3 py-2 text-xs text-slate-600">{user.display_name || "当前账号"}</span><button type="button" onClick={handleLogout}><LogOut size={15}/>退出登录</button></div>
+            </details>
           </div>
         </div>
-      </aside>
-
-      {/* Mobile overlay */}
-      {sidebarOpen && (
-        <div className="fixed inset-0 bg-black/30 z-40 lg:hidden" onClick={() => setSidebarOpen(false)} />
-      )}
-
-      {/* Main */}
-      <div className="flex-1 flex flex-col overflow-hidden">
-        <header className="h-14 bg-white border-b border-slate-200 flex items-center px-4 gap-4">
-          <button className="lg:hidden" onClick={() => setSidebarOpen(true)}>
-            <Menu size={20} />
-          </button>
-          <div className="flex-1" />
-          <div className="flex items-center gap-3 text-sm text-slate-600">
-            <span className="text-slate-400">{user.email}</span>
-            <div className="w-8 h-8 rounded-full bg-primary text-white flex items-center justify-center text-xs font-bold">
-              {user.display_name?.[0]?.toUpperCase() || "U"}
-            </div>
-          </div>
-        </header>
-        <main className="flex-1 overflow-auto p-6">
-          {children}
-        </main>
-      </div>
+      </header>
+      <div className="app-main">{children}</div>
     </div>
   );
 }

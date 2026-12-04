@@ -1,0 +1,180 @@
+"""Input contracts for US opportunities, immutable concepts and sourcing evidence."""
+from __future__ import annotations
+from datetime import datetime, timezone
+from typing import Literal, Optional, Union, Annotated
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
+
+
+class OpportunityModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
+
+
+class RequestIdentity(OpportunityModel):
+    request_id: str = Field(min_length=1, max_length=200, pattern=r"^[A-Za-z0-9:_-]+$")
+
+
+class OpportunityCreate(RequestIdentity):
+    name_zh: Optional[str] = Field(default=None, max_length=200)
+    marketplace: Literal["US"] = "US"
+    keyword: str = Field(min_length=1, max_length=200)
+    category: str = Field(default="general", min_length=1, max_length=100)
+    user_scenario: str = Field(default="", max_length=2000)
+    budget_usd: Optional[float] = Field(default=None, ge=0, le=1e9)
+    target_price_min: Optional[float] = Field(default=None, ge=0, le=1e7)
+    target_price_max: Optional[float] = Field(default=None, ge=0, le=1e7)
+    fulfillment: Literal["FBA", "FBM", "UNKNOWN"] = "UNKNOWN"
+
+    @model_validator(mode="after")
+    def price_range(self):
+        if self.target_price_min is not None and self.target_price_max is not None and self.target_price_min > self.target_price_max:
+            raise ValueError("目标售价下限不能大于上限")
+        return self
+
+
+class OpportunityUpdate(OpportunityModel):
+    name_zh: Optional[str] = Field(default=None, max_length=200)
+    keyword: Optional[str] = Field(default=None, min_length=1, max_length=200)
+    category: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    user_scenario: Optional[str] = Field(default=None, max_length=2000)
+    budget_usd: Optional[float] = Field(default=None, ge=0, le=1e9)
+    target_price_min: Optional[float] = Field(default=None, ge=0, le=1e7)
+    target_price_max: Optional[float] = Field(default=None, ge=0, le=1e7)
+    fulfillment: Optional[Literal["FBA", "FBM", "UNKNOWN"]] = None
+    status: Optional[Literal["active", "watch", "archived"]] = None
+
+
+class ReferenceCreate(RequestIdentity):
+    asin: str = Field(pattern=r"^[A-Za-z0-9]{10}$")
+    role: Literal["direct", "substitute", "benchmark", "excluded"] = "direct"
+    note: str = Field(default="", max_length=2000)
+    research_result_id: Optional[str] = Field(default=None, max_length=200)
+    title: Optional[str] = Field(default=None, max_length=500)
+
+
+class ReferenceUpdate(OpportunityModel):
+    role: Optional[Literal["direct", "substitute", "benchmark", "excluded"]] = None
+    note: Optional[str] = Field(default=None, max_length=2000)
+
+
+class OpportunityVariant(OpportunityModel):
+    name: str = Field(min_length=1, max_length=200)
+    attributes: dict[str, str] = Field(default_factory=dict, max_length=16)
+
+    @model_validator(mode="after")
+    def attributes_are_explicit(self):
+        normalized = set()
+        for key, value in self.attributes.items():
+            label = " ".join(key.casefold().split())
+            if not label or not value.strip() or len(key) > 80 or len(value) > 200 or label in normalized:
+                raise ValueError("规格属性须有唯一名称和明确的值")
+            normalized.add(label)
+        return self
+
+
+class OpportunitySalesUnit(OpportunityModel):
+    label: str = Field(min_length=1, max_length=100)
+    units_per_sale: int = Field(ge=1, le=100000, strict=True)
+
+
+class OpportunityTopicSelection(OpportunityModel):
+    snapshot_id: str = Field(min_length=1, max_length=200)
+    component_key: str = Field(min_length=1, max_length=100)
+    collection: Literal["review_topics", "return_topics"]
+    index: int = Field(ge=0, le=10000, strict=True)
+    topic_id: Optional[str] = Field(default=None, min_length=1, max_length=200)
+
+
+class ConceptCreate(RequestIdentity):
+    name: str = Field(min_length=1, max_length=200)
+    differentiation: str = Field(default="", max_length=3000)
+    reference_ids: list[str] = Field(default_factory=list, max_length=50)
+    comparable_reference_ids: list[str] = Field(default_factory=list, max_length=50)
+    variant: OpportunityVariant
+    sales_unit: OpportunitySalesUnit
+    target_price_usd: Optional[float] = Field(default=None, ge=0, le=1e7)
+    topic_selections: Optional[list[OpportunityTopicSelection]] = Field(default=None, max_length=100)
+
+
+class OpportunityOfferURL(OpportunityModel):
+    kind: Literal["OFFER_URL"]
+    url: str = Field(min_length=1, max_length=2000)
+
+
+class OpportunityCapture(OpportunityModel):
+    kind: Literal["CAPTURE"]
+    capture_task_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,200}$")
+    offer_id: str = Field(pattern=r"^[1-9][0-9]{0,24}$")
+
+
+class SourcingMatchCreate(RequestIdentity):
+    concept_version_id: str = Field(min_length=1, max_length=200)
+    source: Annotated[Union[OpportunityOfferURL, OpportunityCapture], Field(discriminator="kind")]
+    supplier_name: Optional[str] = Field(default=None, max_length=200)
+    match_status: Literal["proposed", "confirmed", "rejected"] = "proposed"
+    match_reason: str = Field(default="", max_length=2000)
+    source_reference: str = Field(default="", max_length=2000)
+
+
+class SourcingMatchUpdate(OpportunityModel):
+    supplier_name: Optional[str] = Field(default=None, max_length=200)
+    match_status: Optional[Literal["proposed", "confirmed", "rejected"]] = None
+    match_reason: Optional[str] = Field(default=None, max_length=2000)
+
+
+class OpportunityQuoteCreate(RequestIdentity):
+    supplier_name: str = Field(min_length=1, max_length=200)
+    quoted_price: Optional[float] = Field(default=None, ge=0, le=1e9)
+    quote_currency: Optional[Literal["CNY", "USD"]] = None
+    moq: Optional[int] = Field(default=None, ge=1, le=100000000, strict=True)
+    lead_time_days: Optional[float] = Field(default=None, ge=0, le=10000)
+    quoted_at: Optional[AwareDatetime] = None
+    quote_reference: str = Field(default="", max_length=2000)
+    match_confirmed: bool = False
+    reason: str = Field(min_length=2, max_length=2000)
+    quote_sales_unit: Optional[OpportunitySalesUnit] = None
+    quantity_min: Optional[int] = Field(default=None, ge=1, le=100000000, strict=True)
+    quantity_max: Optional[int] = Field(default=None, ge=1, le=100000000, strict=True)
+    notes: str = Field(default="", max_length=3000)
+
+    @model_validator(mode="after")
+    def valid_quote(self):
+        if self.quoted_at and self.quoted_at > datetime.now(timezone.utc):
+            raise ValueError("报价时间不能晚于现在")
+        if self.quantity_min is not None and self.quantity_max is not None and self.quantity_min > self.quantity_max:
+            raise ValueError("报价数量档下限不能大于上限")
+        if self.match_confirmed and not (
+            self.quoted_price is not None and self.quoted_price > 0 and self.quote_currency
+            and self.moq and self.quoted_at and len(self.quote_reference) >= 4 and self.quote_sales_unit
+        ):
+            raise ValueError("确认报价须提供正数价格、币种、MOQ、日期、依据和销售单位")
+        return self
+
+
+class OpportunityDemandCreate(RequestIdentity):
+    source: Literal["manual", "market_import"] = "manual"
+    summary: str = Field(default="", max_length=3000)
+    metric: Optional[Literal["SEARCH_VOLUME", "UNITS_SOLD", "CONVERSION_RATE", "SEARCH_FREQUENCY_RANK"]] = None
+    value: Optional[float] = Field(default=None, ge=0, le=1e12)
+    period: str = Field(default="", max_length=100)
+    data_mode: Literal["unknown", "observed", "estimated"] = "unknown"
+    source_reference: str = Field(default="", max_length=2000)
+    captured_at: Optional[AwareDatetime] = None
+    import_id: Optional[str] = Field(default=None, max_length=200)
+    metric_id: Optional[str] = Field(default=None, max_length=200)
+    competition_sample_size: Optional[int] = Field(default=None, ge=1, le=1000000, strict=True)
+    competition_observation: str = Field(default="", max_length=3000)
+
+    @model_validator(mode="after")
+    def evidence_shape(self):
+        if self.captured_at and self.captured_at > datetime.now(timezone.utc):
+            raise ValueError("资料时间不能晚于现在")
+        if self.metric == "CONVERSION_RATE" and self.value is not None and self.value > 1:
+            raise ValueError("转化率使用0到1的比例")
+        if self.source == "market_import" and not (self.import_id and self.metric_id):
+            raise ValueError("选择具名报告及其指标")
+        if self.source == "manual" and self.data_mode == "observed" and not (
+            self.metric and self.value is not None and self.period and self.captured_at
+            and len(self.source_reference) >= 4 and len(self.summary) >= 4
+        ):
+            raise ValueError("实际观察须有指标、数值、周期、时间及来源说明")
+        return self

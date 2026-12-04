@@ -1,8 +1,9 @@
 """AI 评论分析 API"""
-import random
+import json
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from app.schemas.common import APIResponse
+from app.services.ai_task_service import ai_task_service
 
 router = APIRouter()
 
@@ -32,28 +33,153 @@ async def analyze_reviews(req: ReviewAnalyzeRequest):
     # 提取关键词
     keywords = _extract_keywords(reviews)
 
-    # 模拟 AI 分析
-    analysis = _mock_ai_analysis(reviews)
+    fallback_analysis = _mock_ai_analysis(reviews)
+    ai_result = await _analyze_reviews_with_ai(req.asin, reviews, fallback_analysis)
+    analysis = ai_result["data"]
+    overview = {
+        "total_reviews": total,
+        "average_rating": avg_rating,
+        "sentiment": {
+            "positive": positive,
+            "positive_pct": round(positive / total * 100, 1),
+            "neutral": neutral,
+            "negative": negative,
+            "negative_pct": round(negative / total * 100, 1),
+        },
+    }
+    opportunity_signals = _build_opportunity_signals(analysis, overview, keywords)
 
     return APIResponse(data={
-        "overview": {
-            "total_reviews": total,
-            "average_rating": avg_rating,
-            "sentiment": {
-                "positive": positive,
-                "positive_pct": round(positive / total * 100, 1),
-                "neutral": neutral,
-                "negative": negative,
-                "negative_pct": round(negative / total * 100, 1),
-            },
-        },
+        "overview": overview,
         "keywords": keywords,
         "pros": analysis["pros"],
         "cons": analysis["cons"],
         "feature_requests": analysis["feature_requests"],
+        "opportunity_signals": opportunity_signals,
         "summary": analysis["summary"],
         "recommendation": analysis["recommendation"],
+        "ai_meta": {
+            "source": ai_result["source"],
+            "model": ai_result["model"],
+            "confidence": ai_result["confidence"],
+            "generated_at": ai_result["generated_at"],
+            "warnings": ai_result["warnings"],
+        },
     })
+
+
+def _build_opportunity_signals(analysis: dict, overview: dict, keywords: list) -> dict:
+    """把评论痛点转成选品机会信号，不直接替代市场容量或最终选品结论。"""
+    cons = _as_list(analysis.get("cons"))
+    feature_requests = _as_list(analysis.get("feature_requests"))
+    negative_pct = float((overview.get("sentiment") or {}).get("negative_pct") or 0)
+    average_rating = float(overview.get("average_rating") or 0)
+    negative_keywords = [k for k in keywords if k.get("sentiment") == "negative"]
+
+    painpoint_score = min(100, round(
+        negative_pct * 0.65
+        + min(30, len(cons) * 8)
+        + min(20, len(negative_keywords) * 5)
+        + (12 if average_rating and average_rating < 4.0 else 0),
+        1,
+    ))
+    differentiation_score = min(100, round(
+        min(45, len(feature_requests) * 15)
+        + painpoint_score * 0.35
+        + (10 if average_rating and average_rating < 4.3 else 0),
+        1,
+    ))
+
+    if negative_pct >= 35 or average_rating < 3.8:
+        sentiment_risk = "HIGH"
+    elif negative_pct >= 18 or average_rating < 4.2:
+        sentiment_risk = "MEDIUM"
+    else:
+        sentiment_risk = "LOW"
+
+    reason_codes = []
+    if painpoint_score >= 65:
+        reason_codes.append("STRONG_REVIEW_PAINPOINT")
+    elif painpoint_score >= 40:
+        reason_codes.append("VISIBLE_REVIEW_PAINPOINT")
+    if differentiation_score >= 60:
+        reason_codes.append("DIFFERENTIATION_OPPORTUNITY")
+    if negative_keywords:
+        reason_codes.append("NEGATIVE_KEYWORD_CLUSTER")
+    if sentiment_risk == "HIGH":
+        reason_codes.append("SENTIMENT_RISK_HIGH")
+
+    next_actions = [
+        "把 Top 痛点转成供应商打样要求，逐项确认是否可改",
+        "用竞品导入页验证对应痛点词是否出现在多个头部竞品标题/评论中",
+    ]
+    if sentiment_risk == "HIGH":
+        next_actions.append("先确认差评是否来自品类共性缺陷，避免进入高售后产品")
+    if differentiation_score >= 60:
+        next_actions.append("围绕高频改款点做 Listing 卖点和小预算广告测试")
+
+    return {
+        "painpoint_score": painpoint_score,
+        "differentiation_score": differentiation_score,
+        "sentiment_risk": sentiment_risk,
+        "top_painpoints": cons[:5],
+        "feature_opportunities": feature_requests[:5],
+        "negative_keywords": negative_keywords[:8],
+        "reason_codes": reason_codes or ["WEAK_REVIEW_SIGNAL"],
+        "next_actions": next_actions,
+        "summary": (
+            f"评论痛点分 {painpoint_score}/100，差异化机会分 {differentiation_score}/100；"
+            f"负面评论占比 {negative_pct:.1f}%，情绪风险 {sentiment_risk}。"
+        ),
+    }
+
+
+async def _analyze_reviews_with_ai(asin: str, reviews: list, fallback: dict) -> dict:
+    sample = reviews[:30]
+    system_prompt = """你是亚马逊选品评论洞察分析师。请只返回 JSON，不要 markdown。
+你的任务是从真实评论中提取用户喜欢点、痛点、改款机会和选品建议。
+要求：
+1. 不要编造评论里没有的事实。
+2. pros/cons/feature_requests 每项必须具体、可执行。
+3. recommendation 必须说明是否适合作为选品机会，以及供应链或 Listing 侧要验证什么。
+4. data_confidence 只能是 高/中/低。"""
+    user_prompt = f"""ASIN: {asin or "unknown"}
+评论样本 JSON:
+{json.dumps(sample, ensure_ascii=False)[:12000]}
+
+返回 JSON schema:
+{{
+  "pros": ["优点1", "优点2", "优点3"],
+  "cons": ["痛点1", "痛点2", "痛点3"],
+  "feature_requests": ["改款机会1", "改款机会2", "改款机会3"],
+  "summary": "一段中文总结",
+  "recommendation": "一段中文建议",
+  "data_confidence": "高/中/低"
+}}"""
+    result = await ai_task_service.run_json_task(
+        task_type="review_analysis",
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        fallback_data={**fallback, "data_confidence": "低"},
+        required_keys=["pros", "cons", "feature_requests", "summary", "recommendation"],
+    )
+    data = result.get("data") or fallback
+    normalized = {
+        "pros": _as_list(data.get("pros")) or fallback["pros"],
+        "cons": _as_list(data.get("cons")) or fallback["cons"],
+        "feature_requests": _as_list(data.get("feature_requests")) or fallback["feature_requests"],
+        "summary": str(data.get("summary") or fallback["summary"]),
+        "recommendation": str(data.get("recommendation") or fallback["recommendation"]),
+    }
+    return {**result, "data": normalized}
+
+
+def _as_list(value) -> list:
+    if isinstance(value, list):
+        return [str(v) for v in value if str(v).strip()]
+    if isinstance(value, str) and value.strip():
+        return [value.strip()]
+    return []
 
 
 def _mock_reviews():

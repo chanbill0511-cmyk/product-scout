@@ -1,11 +1,10 @@
 """多模型 AI 统一接口
 
-支持模型：
-- Claude (Anthropic) — Claude Sonnet 4, Claude Opus 4, Claude Haiku 3.5
-- OpenAI (GPT-4.1, GPT-4o, GPT-4o-mini, o4-mini, o3-mini)
-- DeepSeek (deepseek-v4-pro, deepseek-v4-flash, deepseek-chat, deepseek-reasoner)
-- 本地模型 (Ollama 兼容)
-- 自定义 API 兼容 (Groq, Together, Fireworks 等)
+自用版保留 7 个常用预设：
+- Claude (Anthropic) — Claude Sonnet 4、Claude Haiku 3.5
+- OpenAI — GPT-4.1、GPT-4.1 Mini
+- DeepSeek — Chat、Reasoner
+- 本地模型 — Ollama Qwen 2.5 7B
 """
 import os
 import json
@@ -27,71 +26,26 @@ class ModelConfig:
 
 def _load_api_key_from_settings(provider_name: str) -> str:
     """从 api_keys.json 读取已保存的 API Key"""
-    try:
-        settings_file = Path(__file__).resolve().parent.parent.parent / "api_keys.json"
-        if settings_file.exists():
-            data = json.loads(settings_file.read_text())
-            return data.get(provider_name, {}).get("key", "")
-    except Exception:
-        pass
-    return ""
+    from app.services.credential_store import read_credentials
+    return read_credentials().get(provider_name, {}).get("key", "") or ""
 
 
-# 模型预设 — 保持最新
+# 自用版只保留常用的高质量、轻量、推理和本地选项，降低配置维护成本。
 MODEL_PRESETS = {
-    # === Anthropic Claude ===
     "claude-sonnet-4": ModelConfig(
         provider="anthropic", model="claude-sonnet-4-20250514",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "claude-opus-4": ModelConfig(
-        provider="anthropic", model="claude-opus-4-20250514",
         temperature=0.7, max_tokens=4096,
     ),
     "claude-haiku-3.5": ModelConfig(
         provider="anthropic", model="claude-3-5-haiku-20241022",
         temperature=0.7, max_tokens=4096,
     ),
-    "claude-sonnet-4.5": ModelConfig(
-        provider="anthropic", model="claude-sonnet-4-5-20250929",
-        temperature=0.7, max_tokens=8192,
-    ),
-
-    # === OpenAI ===
     "gpt-4.1": ModelConfig(
         provider="openai", model="gpt-4.1",
         temperature=0.7, max_tokens=4096,
     ),
     "gpt-4.1-mini": ModelConfig(
         provider="openai", model="gpt-4.1-mini",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "gpt-4o": ModelConfig(
-        provider="openai", model="gpt-4o",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "gpt-4o-mini": ModelConfig(
-        provider="openai", model="gpt-4o-mini",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "o4-mini": ModelConfig(
-        provider="openai", model="o4-mini",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "o3-mini": ModelConfig(
-        provider="openai", model="o3-mini",
-        temperature=0.7, max_tokens=4096,
-    ),
-
-    # === DeepSeek ===
-    "deepseek-v4-pro": ModelConfig(
-        provider="deepseek", model="deepseek-v4-pro",
-        api_base="https://api.deepseek.com/v1",
-        temperature=0.7, max_tokens=8192,
-    ),
-    "deepseek-v4-flash": ModelConfig(
-        provider="deepseek", model="deepseek-v4-flash",
-        api_base="https://api.deepseek.com/v1",
         temperature=0.7, max_tokens=4096,
     ),
     "deepseek-chat": ModelConfig(
@@ -105,19 +59,8 @@ MODEL_PRESETS = {
         temperature=0.7, max_tokens=4096,
     ),
 
-    # === Ollama 本地 ===
     "ollama-qwen": ModelConfig(
         provider="ollama", model="qwen2.5:7b",
-        api_base="http://localhost:11434/v1",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "ollama-llama": ModelConfig(
-        provider="ollama", model="llama3.1:8b",
-        api_base="http://localhost:11434/v1",
-        temperature=0.7, max_tokens=4096,
-    ),
-    "ollama-deepseek": ModelConfig(
-        provider="ollama", model="deepseek-r1:8b",
         api_base="http://localhost:11434/v1",
         temperature=0.7, max_tokens=4096,
     ),
@@ -125,37 +68,20 @@ MODEL_PRESETS = {
 
 # 模型分组
 MODEL_GROUPS = {
-    "premium": [
-        "claude-sonnet-4", "claude-opus-4", "claude-sonnet-4.5",
-        "gpt-4.1", "gpt-4o", "o4-mini",
-        "deepseek-v4-pro", "deepseek-reasoner",
-    ],
-    "fast": [
-        "claude-haiku-3.5", "gpt-4.1-mini", "gpt-4o-mini", "o3-mini",
-        "deepseek-v4-flash", "deepseek-chat",
-    ],
-    "local": ["ollama-qwen", "ollama-llama", "ollama-deepseek"],
+    "premium": ["claude-sonnet-4", "gpt-4.1", "deepseek-reasoner"],
+    "fast": ["claude-haiku-3.5", "gpt-4.1-mini", "deepseek-chat"],
+    "local": ["ollama-qwen"],
 }
 
 # 模型描述
 MODEL_DESCRIPTIONS = {
     "claude-sonnet-4": "Anthropic Claude Sonnet 4 — 最佳中文理解，性价比高",
-    "claude-opus-4": "Anthropic Claude Opus 4 — 最强推理能力，复杂分析",
     "claude-haiku-3.5": "Anthropic Claude Haiku 3.5 — 极速响应，轻量任务",
-    "claude-sonnet-4.5": "Anthropic Claude Sonnet 4.5 — 最新模型，增强推理",
     "gpt-4.1": "OpenAI GPT-4.1 — 最新旗舰，指令遵循最佳",
     "gpt-4.1-mini": "OpenAI GPT-4.1 Mini — 最新轻量，性价比之选",
-    "gpt-4o": "OpenAI GPT-4o — 多模态全能",
-    "gpt-4o-mini": "OpenAI GPT-4o Mini — 经济实惠",
-    "o4-mini": "OpenAI o4-mini — 推理增强，复杂逻辑",
-    "o3-mini": "OpenAI o3-mini — 快速推理，STEM 优化",
-    "deepseek-v4-pro": "DeepSeek V4 Pro — 最新旗舰，全能推理",
-    "deepseek-v4-flash": "DeepSeek V4 Flash — 极速响应，高性价比",
     "deepseek-chat": "DeepSeek V3 — 国产标杆，超长上下文",
     "deepseek-reasoner": "DeepSeek R1 — 深度推理，思维链",
     "ollama-qwen": "本地 Qwen 2.5 7B — 免费本地运行",
-    "ollama-llama": "本地 Llama 3.1 8B — 免费本地运行",
-    "ollama-deepseek": "本地 DeepSeek R1 8B — 免费本地推理",
 }
 
 

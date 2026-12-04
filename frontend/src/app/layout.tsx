@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "ProductScout - 亚马逊智能选品平台",
+  title: "ProductScout · 个人选品工作台",
   description: "AI 驱动的跨境电商选品决策工具",
 };
 

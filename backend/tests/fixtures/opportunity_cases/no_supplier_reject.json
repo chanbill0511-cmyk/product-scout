@@ -1,0 +1,22 @@
+{
+  "name": "无可用供应商必须 REJECT",
+  "case_type": "canonical_opportunity",
+  "input": {
+    "demand_strength": 90,
+    "competition_intensity": 15,
+    "profit_margin_pct": 40,
+    "risk_level": "LOW",
+    "supply_chain_status": "unavailable",
+    "source_context": {
+      "supplier_availability": {"source": "selected_supplier", "confidence": 1, "freshness": "live_1688"}
+    }
+  },
+  "expected": {
+    "decision": "REJECT",
+    "score_range": [0, 0],
+    "required_reason_keywords": ["无可用供应商"],
+    "required_evidence": {
+      "supplier_availability.status": "unavailable"
+    }
+  }
+}

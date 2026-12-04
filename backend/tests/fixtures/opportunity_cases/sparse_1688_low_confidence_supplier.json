@@ -1,0 +1,18 @@
+{
+  "name": "1688 稀疏字段可低置信入选",
+  "case_type": "supplier_selection",
+  "input": {
+    "suppliers": [
+      {"name": "1688A", "price_rmb": 5.4, "price_range_rmb": [5.4, 8.8], "moq": 1, "monthly_sales": 400, "supports_oem": false, "supports_sample": false},
+      {"name": "1688B", "price_rmb": 8.0, "price_range_rmb": [8.0, 12.0], "moq": 1, "monthly_sales": 200, "supports_oem": false, "supports_sample": false},
+      {"name": "1688C", "price_rmb": 4.5, "price_range_rmb": [4.5, 6.0], "moq": 1, "supports_oem": false, "supports_sample": false},
+      {"name": "1688D", "price_rmb": 6.16, "price_range_rmb": [6.16, 8.0], "moq": 1, "supports_oem": false, "supports_sample": false}
+    ]
+  },
+  "expected": {
+    "selected_any": true,
+    "selection_status": "LOW_CONFIDENCE_ONLY",
+    "max_selection_confidence": 0.75,
+    "required_reason_keywords": ["低样本或字段覆盖不足"]
+  }
+}

@@ -1,10 +1,10 @@
 "use client";
 
 import React from "react";
-import { Database, FlaskConical, Brain, Clock } from "lucide-react";
+import { Database, FlaskConical, Brain, Clock, Calculator, CircleHelp } from "lucide-react";
 
 interface DataSourceBadgeProps {
-  source: "real" | "ai" | "mock";
+  source: "real" | "ai" | "mock" | "mixed" | "OBSERVED" | "DERIVED" | "INFERRED" | "SIMULATED" | "UNKNOWN";
   timestamp?: string | null;
   className?: string;
 }
@@ -32,8 +32,11 @@ function formatTimestamp(iso: string): string {
 }
 
 export default function DataSourceBadge({ source, timestamp, className = "" }: DataSourceBadgeProps) {
-  const isReal = source === "real";
-  const isAI = source === "ai";
+  const isReal = source === "real" || source === "OBSERVED";
+  const isDerived = source === "DERIVED";
+  const isAI = source === "ai" || source === "INFERRED";
+  const isMixed = source === "mixed";
+  const isUnknown = source === "UNKNOWN";
 
   return (
     <div className={`inline-flex items-center gap-1.5 ${className}`}>
@@ -42,15 +45,30 @@ export default function DataSourceBadge({ source, timestamp, className = "" }: D
           <Database size={12} />
           <span>真实数据</span>
         </span>
+      ) : isDerived ? (
+        <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-blue-50 text-blue-600 border border-blue/20 rounded-full text-xs font-medium">
+          <Calculator size={12} />
+          <span>公式派生</span>
+        </span>
       ) : isAI ? (
         <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-purple-50 text-purple-600 border border-purple/20 rounded-full text-xs font-medium">
           <Brain size={12} />
-          <span>AI 分析</span>
+          <span>推断数据</span>
+        </span>
+      ) : isMixed ? (
+        <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-blue-50 text-blue-600 border border-blue/20 rounded-full text-xs font-medium">
+          <Database size={12} />
+          <span>部分真实</span>
+        </span>
+      ) : isUnknown ? (
+        <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-slate-50 text-slate-500 border border-slate-200 rounded-full text-xs font-medium">
+          <CircleHelp size={12} />
+          <span>待补充</span>
         </span>
       ) : (
         <span className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-50 text-amber-600 border border-amber/20 rounded-full text-xs font-medium">
           <FlaskConical size={12} />
-          <span>模拟数据</span>
+          <span>模拟数据 · 不评分</span>
         </span>
       )}
       {timestamp && (

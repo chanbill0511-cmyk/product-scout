@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>1688 图片加载测试</title>
+<style>
+  body { font-family: -apple-system, sans-serif; padding: 20px; max-width: 900px; margin: auto; background: #f8fafc; }
+  h2 { color: #1e293b; border-bottom: 2px solid #e2e8f0; padding-bottom: 8px; }
+  .card { display: flex; gap: 16px; padding: 16px; margin: 8px 0; background: #fff; border-radius: 12px; border: 1px solid #e2e8f0; }
+  .img-box { width: 80px; height: 80px; flex-shrink: 0; border-radius: 8px; overflow: hidden; background: #f1f5f9; display: flex; align-items: center; justify-content: center; }
+  .img-box img { width: 100%; height: 100%; object-fit: cover; }
+  .img-box .placeholder { color: #94a3b8; font-size: 12px; text-align: center; padding: 8px; }
+  .info { flex: 1; min-width: 0; }
+  .name { font-weight: 600; color: #1e293b; margin-bottom: 4px; }
+  .url { font-size: 11px; color: #64748b; word-break: break-all; }
+  .status-ok { color: #16a34a; }
+  .status-fail { color: #dc2626; }
+  .warning { background: #fef3c7; border: 1px solid #f59e0b; border-radius: 8px; padding: 12px; margin: 12px 0; }
+  .success { background: #dcfce7; border: 1px solid #16a34a; border-radius: 8px; padding: 12px; margin: 12px 0; }
+  button { padding: 8px 16px; background: #3b82f6; color: white; border: none; border-radius: 6px; cursor: pointer; margin-right: 8px; }
+  button:hover { background: #2563eb; }
+</style>
+</head>
+<body>
+<h1>🔍 1688 产品图加载测试</h1>
+
+<div>
+  <button onclick="testLoad()">测试图片加载</button>
+  <button onclick="fetchFromAPI()">从 API 获取数据</button>
+</div>
+
+<div id="status"></div>
+<div id="results"></div>
+
+<script>
+async function fetchFromAPI() {
+  const status = document.getElementById('status');
+  const results = document.getElementById('results');
+  status.innerHTML = '<div class="warning">⏳ 正在从 API 获取...</div>';
+  
+  try {
+    const resp = await fetch('/api/v1/supply-chain/search/1688-latest?keyword=' + encodeURIComponent('蓝牙耳机'));
+    const json = await resp.json();
+    
+    if (!json.success || !json.data) {
+      status.innerHTML = '<div class="warning">❌ API 返回失败或无数据</div>';
+      return;
+    }
+    
+    const suppliers = json.data.results || json.data.suppliers || [];
+    status.innerHTML = `<div class="success">✅ 获取成功: ${suppliers.length} 条供应商, snapshot=${json.data.snapshot}, source=${json.data.source}</div>`;
+    
+    results.innerHTML = suppliers.slice(0, 8).map((s, i) => {
+      const img = s.image_url || '';
+      const imgSrc = img.startsWith('//') ? 'https:' + img : img;
+      const hasImg = img && !img.startsWith('data:') && !img.startsWith('blob:');
+      
+      return `<div class="card">
+        <div class="img-box" id="img-${i}">
+          ${hasImg 
+            ? `<img src="${imgSrc}" alt="" loading="eager" referrerpolicy="no-referrer" 
+                   onload="document.getElementById('img-status-${i}').innerHTML='<span class=status-ok>OK</span>'"
+                   onerror="document.getElementById('img-status-${i}').innerHTML='<span class=status-fail>FAIL</span>'; this.style.display='none'; document.getElementById('fallback-${i}').style.display='block'"
+               ><div id="fallback-${i}" class="placeholder" style="display:none">加载失败</div>`
+            : '<div class="placeholder">无图片</div>'
+          }
+        </div>
+        <div class="info">
+          <div class="name">${s.name || '未知'} <span id="img-status-${i}">⏳</span></div>
+          <div class="url">${img ? img.substring(0, 80) + '...' : 'EMPTY'}</div>
+        </div>
+      </div>`;
+    }).join('');
+  } catch(e) {
+    status.innerHTML = `<div class="warning">❌ 请求出错: ${e.message}</div>`;
+  }
+}
+
+async function testLoad() {
+  const results = document.getElementById('results');
+  const testUrls = [
+    'https://cbu01.alicdn.com/img/ibank/O1CN01kFswgq1ljBdmmhc4u_!!1818874854-0-cib.jpg',
+    'https://cbu01.alicdn.com/img/ibank/O1CN017zCNm02MV7GIOwdyH_!!2222223909832-0-cib.jpg',
+  ];
+  
+  results.innerHTML = testUrls.map((url, i) => `
+    <div class="card">
+      <div class="img-box" id="test-img-${i}">
+        <img src="${url}" alt="test" loading="eager" referrerpolicy="no-referrer"
+             onload="document.getElementById('test-status-${i}').innerHTML='<span class=status-ok>OK</span>'"
+             onerror="document.getElementById('test-status-${i}').innerHTML='<span class=status-fail>FAIL</span>'"
+        >
+      </div>
+      <div class="info">
+        <div>Test ${i+1} <span id="test-status-${i}">⏳</span></div>
+        <div class="url">${url}</div>
+      </div>
+    </div>
+  `).join('');
+}
+
+// Auto-test on load
+testLoad();
+</script>
+</body>
+</html>

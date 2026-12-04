@@ -1,12 +1,12 @@
 """供应链估价服务 v2
 
-组合 FBA 计算器 + HS 编码 + 关税计算 + 敏感性分析。
+组合 CostEngine + FBA 计算器 + HS 编码 + 关税计算 + 敏感性分析。
 """
 from dataclasses import dataclass, field
 from typing import List, Optional
-from app.utils.fba_calculator import FbaCalculator
 from app.utils.hs_code import get_hs_code, get_base_duty
 from app.utils.tariff import calculate_tariff
+from app.services.cost_engine import CostEngine
 
 
 @dataclass
@@ -21,7 +21,8 @@ class CostBreakdown:
     referral_fee: float = 0.0          # 亚马逊佣金
     advertising: float = 0.0          # 广告费 (预估)
     net_profit: float = 0.0           # 净利润
-    profit_margin: float = 0.0        # 利润率
+    profit_margin: float = 0.0        # 利润率 (ratio, 0.3308 = 33.08%)
+    profit_margin_pct: float = 0.0    # v4.9: 利润率百分比 (33.1 = 33.1%)
     size_tier: str = ""
     hs_code: str = ""
 
@@ -102,34 +103,43 @@ class SupplyChainService:
         width_inch: float = 4,
         height_inch: float = 2,
     ) -> CostBreakdown:
-        """估算成本结构"""
-        purchase_usd = purchase_price_rmb * self.RMB_TO_USD
-        shipping = weight_kg * self.SHIPPING_COST_PER_KG
-        tariff = calculate_tariff(category, purchase_usd)
-        fba = FbaCalculator.estimate(length_inch, width_inch, height_inch, weight_kg * 2.20462, selling_price)
-        advertising = selling_price * self.ADVERTISING_RATE
+        """估算成本结构 — 使用 CostEngine 统一计算"""
+        purchase_usd = round(purchase_price_rmb * self.RMB_TO_USD, 2)
+        shipping = round(weight_kg * self.SHIPPING_COST_PER_KG, 2)
+        tariff_info = calculate_tariff(category, purchase_usd)
+        tariff = round(tariff_info["total_tariff_amount"], 2)
 
-        total_cost = (
-            purchase_usd + shipping + tariff["total_tariff_amount"] +
-            fba["fba_fulfillment"] + fba["referral_fee"] + advertising
+        # 使用 CostEngine 统一计算 FBA + 佣金 + 利润
+        cost_engine = CostEngine()
+        breakdown = cost_engine.full_breakdown(
+            selling_price=selling_price,
+            product_cost=purchase_usd,
+            shipping_cost=shipping,
+            category=category,
+            weight_lb=round(weight_kg * 2.20462, 2),
+            # v4.9: 传入精确尺寸，让 FBA 费用反映真实尺寸
+            length_inch=length_inch,
+            width_inch=width_inch,
+            height_inch=height_inch,
         )
-        net_profit = selling_price - total_cost
-        profit_margin = net_profit / selling_price if selling_price > 0 else 0
 
         hs_info = get_hs_code(category)
 
         return CostBreakdown(
             selling_price=round(selling_price, 2),
-            purchase_cost=round(purchase_usd, 2),
-            international_shipping=round(shipping, 2),
-            tariff=round(tariff["total_tariff_amount"], 2),
-            fba_fulfillment=round(fba["fba_fulfillment"], 2),
-            fba_storage=round(fba["fba_storage_monthly"], 2),
-            referral_fee=round(fba["referral_fee"], 2),
-            advertising=round(advertising, 2),
-            net_profit=round(net_profit, 2),
-            profit_margin=round(profit_margin, 4),
-            size_tier=fba["size_tier"],
+            purchase_cost=purchase_usd,
+            international_shipping=shipping,
+            tariff=tariff,
+            fba_fulfillment=breakdown.fba_fulfillment,
+            fba_storage=breakdown.fba_storage,
+            referral_fee=breakdown.referral_fee,
+            advertising=breakdown.ad_spend,
+            net_profit=round(selling_price - purchase_usd - shipping - tariff - breakdown.fba_fulfillment - breakdown.fba_storage - breakdown.referral_fee - breakdown.ad_spend, 2),
+            profit_margin=round((selling_price - purchase_usd - shipping - tariff - breakdown.fba_fulfillment - breakdown.fba_storage - breakdown.referral_fee - breakdown.ad_spend) / selling_price, 4) if selling_price > 0 else 0,
+            # v4.9: 百分比字段，统一利润率单位
+            profit_margin_pct=round((selling_price - purchase_usd - shipping - tariff - breakdown.fba_fulfillment - breakdown.fba_storage - breakdown.referral_fee - breakdown.ad_spend) / selling_price * 100, 1) if selling_price > 0 else 0,
+            # v4.9: 使用 CostEngine 返回的真实 size_tier，不硬编码
+            size_tier=breakdown.size_tier or "standard_large",
             hs_code=hs_info["primary"] if hs_info else "",
         )
 

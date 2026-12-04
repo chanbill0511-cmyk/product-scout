@@ -1,10 +1,12 @@
 "use client";
 
 import React, { useState, useEffect, useCallback } from "react";
-import { Star, Eye, Trash2, Plus, Filter, Tag as TagIcon, Edit3, Pause, Play, Archive, ExternalLink, Check, X, Loader2 } from "lucide-react";
+import { Star, Eye, Trash2, Plus, Filter, Tag as TagIcon, Pause, Play, Archive, ExternalLink, Loader2, Activity, TrendingUp, TrendingDown, Minus } from "lucide-react";
 import Tag from "@/components/ui/Tag";
 import LoadingState, { EmptyState } from "@/components/ui/LoadingState";
 import DataSourceBadge from "@/components/ui/DataSourceBadge";
+import AmazonCategorySelect from "@/components/ui/AmazonCategorySelect";
+import { apiFetch } from "@/lib/api";
 
 interface WatchlistItem {
   id: string;
@@ -20,6 +22,40 @@ interface WatchlistItem {
   notes: string;
   status: "tracking" | "paused" | "archived";
   created_at?: string;
+  updated_at?: string | null;
+  monitoring?: WatchlistMonitoring;
+}
+
+interface WatchlistMonitoring {
+  status: "missing" | "present";
+  summary: string;
+  alert_level: "NONE" | "MEDIUM" | "HIGH";
+  alert_reasons?: string[];
+  opportunity_signal?: {
+    direction: "UNKNOWN" | "BASELINE" | "IMPROVING" | "WORSENING" | "STABLE";
+    score_delta?: number;
+    summary: string;
+    reason_codes: string[];
+    next_actions: string[];
+  };
+  created_at?: string;
+  metrics?: Record<string, number>;
+  changes?: Record<string, { delta: number | null; delta_pct: number | null; delta_label: string }>;
+}
+
+interface MonitorSummary {
+  tracking_total: number;
+  snapshotted: number;
+  alerts: number;
+  high_alerts: number;
+}
+
+interface MonitorRunResult {
+  processed: number;
+  alerts: number;
+  high_alerts: number;
+  improving: number;
+  worsening: number;
 }
 
 type StatusFilter = "all" | "tracking" | "paused" | "archived";
@@ -43,12 +79,22 @@ const statusText: Record<string, string> = {
   archived: "已归档",
 };
 
+function TrendingSignalIcon({ direction }: { direction?: string }) {
+  if (direction === "IMPROVING") return <TrendingUp size={14} className="text-success" />;
+  if (direction === "WORSENING") return <TrendingDown size={14} className="text-danger" />;
+  return <Minus size={14} className="text-slate-400" />;
+}
+
 export default function WatchlistPage() {
   const [items, setItems] = useState<WatchlistItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [showModal, setShowModal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [snapshotLoadingId, setSnapshotLoadingId] = useState<string | null>(null);
+  const [monitorRunning, setMonitorRunning] = useState(false);
+  const [monitorRunResult, setMonitorRunResult] = useState<MonitorRunResult | null>(null);
+  const [monitorSummary, setMonitorSummary] = useState<MonitorSummary | null>(null);
   const [dataSource, setDataSource] = useState<{ source: string; timestamp: string | null }>({ source: "real", timestamp: null });
 
   // Form state
@@ -67,11 +113,18 @@ export default function WatchlistPage() {
 
   const fetchWatchlist = useCallback(async () => {
     try {
-      const res = await fetch("/api/v1/watchlist");
-      const data = await res.json();
+      const [listRes, summaryRes] = await Promise.all([
+        apiFetch("/api/v1/watchlist"),
+        apiFetch("/api/v1/watchlist/monitor/summary"),
+      ]);
+      const data = await listRes.json();
       if (data.success) {
         setItems(data.data.items || []);
         setDataSource({ source: data.source || "real", timestamp: data.data_timestamp || null });
+      }
+      const summaryData = await summaryRes.json();
+      if (summaryData.success) {
+        setMonitorSummary(summaryData.data);
       }
     } catch (err) {
       console.error("Failed to fetch watchlist:", err);
@@ -90,7 +143,7 @@ export default function WatchlistPage() {
 
   const handleDelete = async (itemId: string) => {
     try {
-      const res = await fetch(`/api/v1/watchlist/${itemId}`, { method: "DELETE" });
+      const res = await apiFetch(`/api/v1/watchlist/${itemId}`, { method: "DELETE" });
       const data = await res.json();
       if (data.success) {
         setItems((prev) => prev.filter((item) => item.id !== itemId));
@@ -102,7 +155,7 @@ export default function WatchlistPage() {
 
   const handleToggleStatus = async (itemId: string, newStatus: string) => {
     try {
-      await fetch(`/api/v1/watchlist/${itemId}/status`, {
+      await apiFetch(`/api/v1/watchlist/${itemId}/status`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ status: newStatus }),
@@ -111,11 +164,43 @@ export default function WatchlistPage() {
     } catch {}
   };
 
+  const handleSnapshot = async (itemId: string) => {
+    setSnapshotLoadingId(itemId);
+    try {
+      const res = await apiFetch(`/api/v1/watchlist/${itemId}/snapshot`, { method: "POST" });
+      const data = await res.json();
+      if (data.success) {
+        await fetchWatchlist();
+      }
+    } catch (err) {
+      console.error("Failed to create watchlist snapshot:", err);
+    } finally {
+      setSnapshotLoadingId(null);
+    }
+  };
+
+  const handleRunMonitor = async () => {
+    setMonitorRunning(true);
+    setMonitorRunResult(null);
+    try {
+      const res = await apiFetch("/api/v1/watchlist/monitor/run", { method: "POST" });
+      const data = await res.json();
+      if (data.success) {
+        setMonitorRunResult(data.data);
+        await fetchWatchlist();
+      }
+    } catch (err) {
+      console.error("Failed to run watchlist monitor:", err);
+    } finally {
+      setMonitorRunning(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
     try {
-      const res = await fetch("/api/v1/watchlist/add", {
+      const res = await apiFetch("/api/v1/watchlist/add", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -153,6 +238,28 @@ export default function WatchlistPage() {
     archived: items.filter((i) => i.status === "archived").length,
   };
 
+  const alertTagColor = (level?: string): "success" | "warning" | "danger" | "slate" => {
+    if (level === "HIGH") return "danger";
+    if (level === "MEDIUM") return "warning";
+    if (level === "NONE") return "success";
+    return "slate";
+  };
+
+  const opportunityTone = (direction?: string): "success" | "warning" | "danger" | "slate" => {
+    if (direction === "IMPROVING") return "success";
+    if (direction === "WORSENING") return "danger";
+    if (direction === "BASELINE" || direction === "STABLE") return "warning";
+    return "slate";
+  };
+
+  const opportunityLabel = (direction?: string) => {
+    if (direction === "IMPROVING") return "机会变好";
+    if (direction === "WORSENING") return "机会变差";
+    if (direction === "BASELINE") return "已建基线";
+    if (direction === "STABLE") return "继续观察";
+    return "待记录";
+  };
+
   if (loading) {
     return (
       <div className="max-w-6xl mx-auto">
@@ -172,6 +279,14 @@ export default function WatchlistPage() {
         </div>
         <div className="flex items-center gap-3">
           <DataSourceBadge source={dataSource.source as "real" | "ai" | "mock"} timestamp={dataSource.timestamp} />
+          <button
+            onClick={handleRunMonitor}
+            disabled={monitorRunning || counts.tracking === 0}
+            className="flex items-center gap-2 px-4 py-2.5 border border-slate-200 text-slate-700 rounded-lg hover:border-primary/40 hover:text-primary transition font-medium text-sm disabled:opacity-50"
+          >
+            {monitorRunning ? <Loader2 size={18} className="animate-spin" /> : <Activity size={18} />}
+            监控全部
+          </button>
           <button
             onClick={() => setShowModal(true)}
             className="flex items-center gap-2 px-4 py-2.5 bg-primary text-white rounded-lg hover:bg-primary-600 transition font-medium text-sm"
@@ -204,6 +319,43 @@ export default function WatchlistPage() {
           </button>
         ))}
       </div>
+
+      {monitorSummary && (
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-8">
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <p className="text-xs text-slate-500 mb-1">追踪产品</p>
+            <p className="text-xl font-bold text-slate-900">{monitorSummary.tracking_total}</p>
+          </div>
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <p className="text-xs text-slate-500 mb-1">已记录快照</p>
+            <p className="text-xl font-bold text-slate-900">{monitorSummary.snapshotted}</p>
+          </div>
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <p className="text-xs text-slate-500 mb-1">变化提醒</p>
+            <p className="text-xl font-bold text-amber-600">{monitorSummary.alerts}</p>
+          </div>
+          <div className="bg-white rounded-xl border border-slate-200 p-4">
+            <p className="text-xs text-slate-500 mb-1">高优先级</p>
+            <p className="text-xl font-bold text-red-600">{monitorSummary.high_alerts}</p>
+          </div>
+        </div>
+      )}
+
+      {monitorRunResult && (
+        <div className="mb-6 rounded-xl border border-primary/20 bg-primary-50 p-4">
+          <div className="flex items-center gap-2 text-sm font-medium text-primary mb-2">
+            <Activity size={16} />
+            本次监控完成
+          </div>
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-2 text-xs">
+            <span className="rounded bg-white/80 px-3 py-2">处理 {monitorRunResult.processed}</span>
+            <span className="rounded bg-white/80 px-3 py-2">提醒 {monitorRunResult.alerts}</span>
+            <span className="rounded bg-white/80 px-3 py-2">高优先 {monitorRunResult.high_alerts}</span>
+            <span className="rounded bg-white/80 px-3 py-2">变好 {monitorRunResult.improving}</span>
+            <span className="rounded bg-white/80 px-3 py-2">变差 {monitorRunResult.worsening}</span>
+          </div>
+        </div>
+      )}
 
       {/* Empty State */}
       {filteredItems.length === 0 ? (
@@ -261,6 +413,50 @@ export default function WatchlistPage() {
                 </span>
               </div>
 
+              <div className="mb-3 p-3 bg-slate-50 rounded-lg">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                    <Activity size={14} />
+                    监控快照
+                  </div>
+                  <Tag color={alertTagColor(item.monitoring?.alert_level)} size="sm">
+                    {item.monitoring?.status === "present" ? item.monitoring.alert_level : "未记录"}
+                  </Tag>
+                </div>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  {item.monitoring?.summary || "尚未记录监控快照"}
+                </p>
+                {item.monitoring?.alert_reasons && item.monitoring.alert_reasons.length > 0 && (
+                  <div className="flex flex-wrap gap-1 mt-2">
+                    {item.monitoring.alert_reasons.map((reason) => (
+                      <span key={reason} className="text-[11px] px-1.5 py-0.5 rounded bg-white text-slate-500 border border-slate-200">
+                        {reason}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="mb-3 p-3 rounded-lg border border-slate-200 bg-white">
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <div className="flex items-center gap-1.5 text-xs font-medium text-slate-600">
+                    <TrendingSignalIcon direction={item.monitoring?.opportunity_signal?.direction} />
+                    机会变化
+                  </div>
+                  <Tag color={opportunityTone(item.monitoring?.opportunity_signal?.direction)} size="sm">
+                    {opportunityLabel(item.monitoring?.opportunity_signal?.direction)}
+                  </Tag>
+                </div>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  {item.monitoring?.opportunity_signal?.summary || "记录至少两次快照后判断机会变化"}
+                </p>
+                {item.monitoring?.opportunity_signal?.next_actions?.[0] && (
+                  <p className="text-[11px] text-primary mt-2">
+                    下一步：{item.monitoring.opportunity_signal.next_actions[0]}
+                  </p>
+                )}
+              </div>
+
               {/* Notes */}
               {item.notes && (
                 <div className="mb-3 p-2 bg-slate-50 rounded-lg text-xs text-slate-500 line-clamp-2">
@@ -303,6 +499,14 @@ export default function WatchlistPage() {
                     <Archive size={14} />
                   </button>
                 )}
+                <button
+                  onClick={() => handleSnapshot(item.id)}
+                  disabled={snapshotLoadingId === item.id}
+                  className="p-1.5 text-slate-400 hover:text-primary rounded-lg hover:bg-primary-50 transition disabled:opacity-50"
+                  title="记录监控快照"
+                >
+                  {snapshotLoadingId === item.id ? <Loader2 size={14} className="animate-spin" /> : <Activity size={14} />}
+                </button>
                 {item.status === "archived" && (
                   <button onClick={() => handleToggleStatus(item.id, "tracking")}
                     className="p-1.5 text-slate-400 hover:text-green-500 rounded-lg hover:bg-green-50 transition" title="恢复追踪">
@@ -363,11 +567,13 @@ export default function WatchlistPage() {
                 <div className="grid grid-cols-2 gap-4">
                   <div>
                     <label className="block text-sm font-medium text-slate-700 mb-1">品类</label>
-                    <input
+                    <AmazonCategorySelect
                       value={form.category}
-                      onChange={(e) => setForm({ ...form, category: e.target.value })}
+                      onChange={(value) => setForm({ ...form, category: value })}
+                      includeAll
+                      allValue=""
+                      allLabel="未分类 / Select Category"
                       className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm focus:outline-none focus:border-primary focus:ring-1 focus:ring-primary"
-                      placeholder="例如 Kitchen"
                     />
                   </div>
                   <div>

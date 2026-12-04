@@ -1,0 +1,28 @@
+{
+  "name": "弱需求不得被高利润供应链抬成 BUY",
+  "case_type": "canonical_opportunity",
+  "input": {
+    "demand_strength": 25,
+    "competition_intensity": 35,
+    "profit_margin_pct": 30,
+    "risk_level": "LOW",
+    "supply_chain_quality": 70,
+    "supply_chain_confidence": 0.8,
+    "supply_chain_status": "available",
+    "source_context": {
+      "demand_strength": {"source": "amazon_sp_api.keyword_rank", "confidence": 0.85, "freshness": "golden_case"},
+      "competition_intensity": {"source": "amazon_sp_api.serp_competition", "confidence": 0.85, "freshness": "golden_case"},
+      "profit_margin_pct": {"source": "cost_engine", "confidence": 0.85, "freshness": "golden_case"},
+      "risk_level": {"source": "risk_service", "confidence": 0.85, "freshness": "golden_case"},
+      "supply_chain_quality": {"source": "supplier_scoring", "confidence": 0.85, "freshness": "golden_case"},
+      "supply_chain_confidence": {"source": "supplier_scoring", "confidence": 0.85, "freshness": "golden_case"},
+      "supplier_availability": {"source": "selected_supplier", "confidence": 0.85, "freshness": "golden_case"}
+    }
+  },
+  "expected": {
+    "decision": "WATCH",
+    "forbidden_decisions": ["BUY", "STRONG_BUY"],
+    "score_range": [60, 65],
+    "required_reason_keywords": ["需求偏弱", "需求强度过弱"]
+  }
+}

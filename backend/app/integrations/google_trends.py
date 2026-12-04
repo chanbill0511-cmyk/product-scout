@@ -13,25 +13,32 @@ logger = logging.getLogger(__name__)
 
 try:
     from pytrends.request import TrendReq
+    from urllib3.util.retry import Retry
+
+    _retry_init = Retry.__init__
+
+    def _retry_init_compat(self, *args, **kwargs):
+        if "method_whitelist" in kwargs and "allowed_methods" not in kwargs:
+            kwargs["allowed_methods"] = kwargs.pop("method_whitelist")
+        return _retry_init(self, *args, **kwargs)
+
+    if "method_whitelist" not in Retry.__init__.__code__.co_varnames:
+        Retry.__init__ = _retry_init_compat
+
     PYTREADS_AVAILABLE = True
 except ImportError:
     PYTREADS_AVAILABLE = False
     logger.warning("pytrends 未安装，Google Trends 功能不可用。pip install pytrends")
 
 # 代理配置
-SETTINGS_FILE = Path(__file__).resolve().parent.parent.parent / "api_keys.json"
+SETTINGS_FILE = None  # Optional test override; production uses the private credential store.
 
 
 def _load_proxy_config():
-    """从配置文件加载代理设置"""
-    try:
-        if SETTINGS_FILE.exists():
-            data = json.loads(SETTINGS_FILE.read_text())
-            gt = data.get("google_trends", {})
-            return gt.get("proxy", ""), gt.get("timeout", 15)
-    except Exception:
-        pass
-    return "", 15
+    """Read only the configured private store; never the retired tracked file."""
+    from app.services.credential_store import read_credentials
+    gt = read_credentials(SETTINGS_FILE).get("google_trends", {})
+    return gt.get("proxy", ""), gt.get("timeout", 15)
 
 
 class TrendPoint:
@@ -174,7 +181,7 @@ class GoogleTrendsFetcher:
             logger.warning(f"Google Trends: {keyword} 线程执行异常: {e}")
             return None
 
-    def fetch_multiple(self, keywords: list, days: int = 90, timeout: int = 30) -> dict:
+    def fetch_multiple(self, keywords: list, days: int = 90, timeout: int = 15) -> dict:
         """
         批量获取多个关键词的趋势数据
         返回 {keyword: [TrendPoint, ...]}
@@ -187,7 +194,7 @@ class GoogleTrendsFetcher:
             data = self.fetch(kw, days, timeout=timeout)
             if data:
                 results[kw] = data
-            time.sleep(random.uniform(1.0, 2.0))
+            time.sleep(random.uniform(0.5, 1.0))  # v5.2: 减少间隔，避免超时
         return results
 
     def get_related_queries(self, keyword: str) -> dict:

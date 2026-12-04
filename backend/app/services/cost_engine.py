@@ -10,6 +10,8 @@
 from dataclasses import dataclass
 from typing import Optional
 
+from app.services.amazon_category_taxonomy import normalize_cost_category
+
 
 # FBA 费用参考 (2024 US)
 FBA_FEES = {
@@ -29,8 +31,11 @@ REFERRAL_RATES = {
     "health": 0.15,
     "kitchen": 0.15,
     "pet": 0.15,
+    "food": 0.15,
     "office": 0.15,
     "tools": 0.12,
+    "automotive": 0.12,
+    "toys": 0.15,
     "jewelry": 0.20,
     "shoes": 0.15,
 }
@@ -52,6 +57,10 @@ class CostBreakdown:
     net_profit: float = 0.0          # 净利润
     profit_margin: float = 0.0       # 利润率
     break_even_acos: float = 0.0     # 最大可承受 ACOS
+    # v4.8: FBA 尺寸信息
+    size_tier: Optional[str] = None          # 尺寸等级 (small_standard / large_standard / ...)
+    billable_weight_lb: Optional[float] = None       # 计费重量 (lb)
+    dimensional_weight_lb: Optional[float] = None    # 体积重 (lb)
 
 
 @dataclass
@@ -73,7 +82,7 @@ class CostEngine:
     @staticmethod
     def calculate_referral_fee(selling_price: float, category: str = "general") -> float:
         """计算亚马逊佣金"""
-        rate = REFERRAL_RATES.get(category, 0.15)
+        rate = REFERRAL_RATES.get(normalize_cost_category(category), 0.15)
         fee = round(selling_price * rate, 2)
         return min(fee, 300)  # 佣金上限 $300
 
@@ -161,10 +170,32 @@ class CostEngine:
         ad_ratio: float = 0.10,
         return_rate: float = 0.03,
         tariff: float = 0.0,
+        # v4.8: 精确尺寸（传入时使用 FbaCalculator 替代粗略 FBA 估算）
+        length_inch: Optional[float] = None,
+        width_inch: Optional[float] = None,
+        height_inch: Optional[float] = None,
     ) -> CostBreakdown:
         """一站式成本分解"""
         referral_fee = cls.calculate_referral_fee(selling_price, category)
-        fba_fulfillment, fba_storage = cls.calculate_fba_fee(weight_lb, size_tier, assume_cuft)
+
+        # v4.8: 有精确尺寸时使用 FbaCalculator
+        resolved_size_tier = size_tier
+        billable_weight_lb = None
+        dimensional_weight_lb = None
+
+        if length_inch is not None and width_inch is not None and height_inch is not None:
+            from app.utils.fba_calculator import FbaCalculator
+            fba_result = FbaCalculator.estimate(
+                length_inch, width_inch, height_inch, weight_lb, selling_price,
+            )
+            fba_fulfillment = fba_result["fba_fulfillment"]
+            fba_storage = fba_result["fba_storage_monthly"]
+            resolved_size_tier = fba_result["size_tier"]
+            billable_weight_lb = fba_result["billable_weight_lb"]
+            dimensional_weight_lb = fba_result["dimensional_weight_lb"]
+        else:
+            fba_fulfillment, fba_storage = cls.calculate_fba_fee(weight_lb, size_tier, assume_cuft)
+
         ad_spend = cls.calculate_ad_spend(selling_price, ad_ratio)
         return_loss = cls.calculate_return_loss(selling_price, return_rate)
 
@@ -207,4 +238,145 @@ class CostEngine:
             net_profit=net_profit,
             profit_margin=profit_margin,
             break_even_acos=break_even_acos,
+            # v4.8: FBA 尺寸信息
+            size_tier=resolved_size_tier,
+            billable_weight_lb=billable_weight_lb,
+            dimensional_weight_lb=dimensional_weight_lb,
         )
+
+    # ==========================================================================
+    # 敏感性分析
+    # ==========================================================================
+
+    @staticmethod
+    def sensitivity_analysis(
+        product_cost: float,
+        selling_price: float,
+        base_fees: float,
+        ad_spend: float,
+        shipping_cost: float,
+        return_loss: float,
+        return_rate: float,
+        net_profit: float,
+        profit_margin: float,
+    ) -> dict:
+        """敏感性分析：关键变量波动对利润的影响"""
+        if selling_price <= 0:
+            return {"scenarios": [], "risk_level": "unknown", "summary": "售价为零，无法分析"}
+
+        scenarios = [
+            {"name": "采购成本 +10%", "cost_change": 0.10, "operation": "product_cost", "new_profit": None},
+            {"name": "采购成本 +20%", "cost_change": 0.20, "operation": "product_cost", "new_profit": None},
+            {"name": "售价下降 10%", "cost_change": -0.10, "operation": "price", "new_profit": None},
+            {"name": "广告费翻倍", "cost_change": 1.0, "operation": "advertising", "new_profit": None},
+            {"name": "退货率翻倍", "cost_change": 1.0, "operation": "returns", "new_profit": None},
+            {"name": "头程运费 +20%", "cost_change": 0.20, "operation": "shipping", "new_profit": None},
+        ]
+
+        for s in scenarios:
+            if s["operation"] == "product_cost":
+                new_cost = product_cost * (1 + s["cost_change"])
+                s["new_profit"] = round(selling_price - new_cost - base_fees, 2)
+            elif s["operation"] == "price":
+                new_price = selling_price * (1 + s["cost_change"])
+                s["new_profit"] = round(new_price - product_cost - base_fees, 2)
+            elif s["operation"] == "advertising":
+                extra_ad = ad_spend * s["cost_change"]
+                s["new_profit"] = round(net_profit - extra_ad, 2)
+            elif s["operation"] == "returns":
+                extra_return = return_loss * s["cost_change"]
+                s["new_profit"] = round(net_profit - extra_return, 2)
+            elif s["operation"] == "shipping":
+                extra_shipping = shipping_cost * s["cost_change"]
+                s["new_profit"] = round(net_profit - extra_shipping, 2)
+
+            s["new_margin"] = round(s["new_profit"] / selling_price * 100, 1) if selling_price > 0 else 0
+            s["profit_change"] = round(s["new_profit"] - net_profit, 2)
+
+        worst_case = min(s["new_profit"] for s in scenarios)
+        if worst_case < 0:
+            risk_level = "HIGH"
+            summary = "部分场景下利润为负，产品利润安全垫不足，建议优化成本结构或提高售价。"
+        elif worst_case < net_profit * 0.3:
+            risk_level = "MEDIUM"
+            summary = "利润对成本波动敏感，建议建立库存缓冲和供应商谈判。"
+        else:
+            risk_level = "LOW"
+            summary = "利润安全垫充足，抗风险能力较强。"
+
+        return {
+            "scenarios": scenarios,
+            "risk_level": risk_level,
+            "summary": summary,
+            "safe_margin": f"当前利润安全垫: {profit_margin}%",
+        }
+
+    # ==========================================================================
+    # v5.6: WTP 反向定价 (Selikoff 利润优先)
+    # ==========================================================================
+
+    @staticmethod
+    def wtp_based_cost_check(
+        wtp_ceiling: float,
+        selling_price: float,
+        product_cost: float,
+        category: str = "general",
+        fba_fee: float = 3.0,
+        fba_storage: float = 0.5,
+        shipping_cost: float = 1.0,
+        ad_rate: float = 0.10,
+        return_rate: float = 0.03,
+        tariff_rate: float = 0.0,
+        target_margin: float = 0.15,
+    ) -> dict:
+        """WTP 反向定价检查
+
+        Selikoff 核心原则：从 WTP 天花板反推，而非从成本加成。
+
+        Returns:
+            {
+                "wtp_ceiling": float,
+                "selling_price": float,
+                "max_allowed_cost": float,      # WTP 反推的最大采购成本
+                "actual_cost": float,            # 实际采购成本
+                "cost_feasible": bool,           # 实际成本是否可行
+                "cost_gap": float,               # 成本差距 (actual - max_allowed)
+                "recommended_actions": list,     # 建议动作
+            }
+        """
+        referral_rate = REFERRAL_RATES.get(normalize_cost_category(category), 0.15)
+        total_fee_rate = referral_rate + ad_rate + return_rate + tariff_rate
+
+        # WTP 天花板反推最大采购成本
+        max_allowed_cost = wtp_ceiling * (1 - total_fee_rate - target_margin) - fba_fee - fba_storage - shipping_cost
+        max_allowed_cost = round(max(max_allowed_cost, 0), 2)
+
+        cost_feasible = product_cost <= max_allowed_cost
+        cost_gap = round(product_cost - max_allowed_cost, 2)
+
+        recommended_actions = []
+        if not cost_feasible:
+            if cost_gap > 0:
+                recommended_actions.append({
+                    "action": "降低采购成本",
+                    "detail": f"当前采购成本 ${product_cost:.2f} 超出 WTP 天花板允许的 ${max_allowed_cost:.2f}，需降低 ${cost_gap:.2f}",
+                    "target": max_allowed_cost,
+                })
+            recommended_actions.append({
+                "action": "提升产品差异化",
+                "detail": "增加产品功能或设计差异，提升消费者支付意愿，从而提高 WTP 天花板",
+            })
+            recommended_actions.append({
+                "action": "优化费用结构",
+                "detail": "降低 FBA 尺寸等级、优化包装减少仓储费、谈判头程运费",
+            })
+
+        return {
+            "wtp_ceiling": round(wtp_ceiling, 2),
+            "selling_price": round(selling_price, 2),
+            "max_allowed_cost": max_allowed_cost,
+            "actual_cost": round(product_cost, 2),
+            "cost_feasible": cost_feasible,
+            "cost_gap": cost_gap,
+            "recommended_actions": recommended_actions,
+        }

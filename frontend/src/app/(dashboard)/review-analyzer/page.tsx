@@ -1,6 +1,8 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
+import OpportunityToolContext from "@/components/research/OpportunityToolContext";
+import { apiFetch as fetch } from "@/lib/api";
 import {
   MessageSquare,
   ThumbsUp,
@@ -13,6 +15,7 @@ import {
   Check,
   X,
   ChevronRight,
+  Target,
 } from "lucide-react";
 import Tag from "@/components/ui/Tag";
 import LoadingState from "@/components/ui/LoadingState";
@@ -38,6 +41,17 @@ interface KeywordItem {
   sentiment: "positive" | "neutral" | "negative";
 }
 
+interface OpportunitySignals {
+  painpointScore: number;
+  differentiationScore: number;
+  sentimentRisk: "LOW" | "MEDIUM" | "HIGH";
+  topPainpoints: string[];
+  featureOpportunities: string[];
+  reasonCodes: string[];
+  nextActions: string[];
+  summary: string;
+}
+
 interface AnalysisResult {
   total: number;
   avgRating: number;
@@ -46,6 +60,7 @@ interface AnalysisResult {
   pros: string[];
   cons: string[];
   featureRequests: string[];
+  opportunitySignals?: OpportunitySignals;
   summary: string;
   recommendation: string;
 }
@@ -59,6 +74,7 @@ const DEFAULT_MOCK_REVIEWS = `{"rating": 5, "title": "Great product!", "content"
 
 export default function ReviewAnalyzerPage() {
   const [asin, setAsin] = useState("");
+  useEffect(() => { const value=new URLSearchParams(window.location.search).get("asin");if(value)setAsin(value.toUpperCase()); }, []);
   const [reviewsText, setReviewsText] = useState("");
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<AnalysisResult | null>(null);
@@ -106,7 +122,7 @@ export default function ReviewAnalyzerPage() {
         throw new Error(data.message || "分析失败");
       }
 
-      setResults(data.data);
+      setResults(normalizeAnalysisResult(data.data));
     } catch (err: any) {
       setError(err.message || "请求失败，请稍后重试");
     } finally {
@@ -126,8 +142,53 @@ export default function ReviewAnalyzerPage() {
     return "中性";
   };
 
+  const normalizeAnalysisResult = (raw: any): AnalysisResult => {
+    const overview = raw?.overview || {};
+    const sentiment = overview.sentiment || {};
+    const signals = raw?.opportunity_signals;
+    return {
+      total: overview.total_reviews ?? raw?.total ?? 0,
+      avgRating: overview.average_rating ?? raw?.avgRating ?? 0,
+      sentiment: {
+        positive: sentiment.positive ?? 0,
+        neutral: sentiment.neutral ?? 0,
+        negative: sentiment.negative ?? 0,
+        positivePercent: sentiment.positive_pct ?? sentiment.positivePercent ?? 0,
+        neutralPercent: sentiment.neutral_pct ?? sentiment.neutralPercent ?? 0,
+        negativePercent: sentiment.negative_pct ?? sentiment.negativePercent ?? 0,
+      },
+      keywords: (raw?.keywords || []).map((kw: any) => ({
+        text: kw.text || kw.keyword || "",
+        sentiment: kw.sentiment || "neutral",
+      })).filter((kw: KeywordItem) => kw.text),
+      pros: raw?.pros || [],
+      cons: raw?.cons || [],
+      featureRequests: raw?.feature_requests || raw?.featureRequests || [],
+      opportunitySignals: signals ? {
+        painpointScore: signals.painpoint_score ?? 0,
+        differentiationScore: signals.differentiation_score ?? 0,
+        sentimentRisk: signals.sentiment_risk ?? "LOW",
+        topPainpoints: signals.top_painpoints || [],
+        featureOpportunities: signals.feature_opportunities || [],
+        reasonCodes: signals.reason_codes || [],
+        nextActions: signals.next_actions || [],
+        summary: signals.summary || "",
+      } : undefined,
+      summary: raw?.summary || "",
+      recommendation: raw?.recommendation || "",
+    };
+  };
+
+  const riskColor = (risk?: string): "success" | "warning" | "danger" | "slate" => {
+    if (risk === "HIGH") return "danger";
+    if (risk === "MEDIUM") return "warning";
+    if (risk === "LOW") return "success";
+    return "slate";
+  };
+
   return (
     <div className="max-w-5xl mx-auto">
+      <OpportunityToolContext />
       {/* Header */}
       <div className="mb-6">
         <h2 className="text-3xl font-bold text-slate-900">评论分析</h2>
@@ -302,6 +363,65 @@ export default function ReviewAnalyzerPage() {
               </div>
             </div>
           </div>
+
+          {results.opportunitySignals && (
+            <div className="bg-white rounded-xl border border-slate-200 p-6">
+              <div className="flex items-start justify-between gap-3 mb-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-slate-700 flex items-center gap-2">
+                    <Target size={16} className="text-primary" />
+                    评论机会信号
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-1">{results.opportunitySignals.summary}</p>
+                </div>
+                <Tag color={riskColor(results.opportunitySignals.sentimentRisk)} size="sm">
+                  情绪风险 {results.opportunitySignals.sentimentRisk}
+                </Tag>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4 mb-4">
+                <div className="p-4 bg-slate-50 rounded-lg">
+                  <p className="text-xs text-slate-500 mb-1">痛点强度</p>
+                  <p className="text-2xl font-bold text-slate-900">{results.opportunitySignals.painpointScore}</p>
+                </div>
+                <div className="p-4 bg-slate-50 rounded-lg">
+                  <p className="text-xs text-slate-500 mb-1">差异化机会</p>
+                  <p className="text-2xl font-bold text-slate-900">{results.opportunitySignals.differentiationScore}</p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5 mb-4">
+                {results.opportunitySignals.reasonCodes.map((code) => (
+                  <Tag key={code} color="slate" size="sm">{code}</Tag>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <p className="text-xs font-semibold text-slate-500 mb-2">优先验证痛点</p>
+                  <ul className="space-y-1.5">
+                    {results.opportunitySignals.topPainpoints.map((item) => (
+                      <li key={item} className="text-sm text-slate-600 flex items-start gap-2">
+                        <X size={14} className="text-danger mt-0.5 shrink-0" />
+                        <span>{item}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+                <div>
+                  <p className="text-xs font-semibold text-slate-500 mb-2">下一步动作</p>
+                  <ul className="space-y-1.5">
+                    {results.opportunitySignals.nextActions.map((item) => (
+                      <li key={item} className="text-sm text-slate-600 flex items-start gap-2">
+                        <ChevronRight size={14} className="text-primary mt-0.5 shrink-0" />
+                        <span>{item}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            </div>
+          )}
 
           {/* Keywords Cloud */}
           {results.keywords && results.keywords.length > 0 && (

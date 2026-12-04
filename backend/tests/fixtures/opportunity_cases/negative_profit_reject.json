@@ -1,0 +1,28 @@
+{
+  "name": "负利润必须 REJECT",
+  "case_type": "canonical_opportunity",
+  "input": {
+    "demand_strength": 92,
+    "competition_intensity": 10,
+    "profit_margin_pct": -3,
+    "risk_level": "LOW",
+    "supply_chain_quality": 88,
+    "supply_chain_confidence": 0.9,
+    "supply_chain_status": "available",
+    "source_context": {
+      "demand_strength": {"source": "amazon_sp_api.keyword_rank", "confidence": 0.85, "freshness": "golden_case"},
+      "competition_intensity": {"source": "amazon_sp_api.serp_competition", "confidence": 0.85, "freshness": "golden_case"},
+      "profit_margin_pct": {"source": "cost_engine", "confidence": 0.85, "freshness": "golden_case"},
+      "risk_level": {"source": "risk_service", "confidence": 0.85, "freshness": "golden_case"},
+      "supply_chain_quality": {"source": "supplier_scoring", "confidence": 0.85, "freshness": "golden_case"},
+      "supply_chain_confidence": {"source": "supplier_scoring", "confidence": 0.85, "freshness": "golden_case"},
+      "supplier_availability": {"source": "selected_supplier", "confidence": 0.85, "freshness": "golden_case"}
+    }
+  },
+  "expected": {
+    "decision": "REJECT",
+    "forbidden_decisions": ["WATCH", "BUY", "STRONG_BUY"],
+    "score_range": [65, 70],
+    "required_reason_keywords": ["利润率为负", "不具备商业可行性"]
+  }
+}

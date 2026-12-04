@@ -1,0 +1,31 @@
+{
+  "name": "供应链未执行搜索时最高 WATCH",
+  "case_type": "canonical_opportunity",
+  "input": {
+    "demand_strength": 88,
+    "competition_intensity": 15,
+    "profit_margin_pct": 38,
+    "risk_level": "LOW",
+    "supply_chain_quality": null,
+    "supply_chain_confidence": null,
+    "supply_chain_status": "unknown",
+    "source_context": {
+      "demand_strength": {"source": "amazon_sp_api.keyword_rank", "confidence": 0.85, "freshness": "golden_case"},
+      "competition_intensity": {"source": "amazon_sp_api.serp_competition", "confidence": 0.85, "freshness": "golden_case"},
+      "profit_margin_pct": {"source": "cost_engine", "confidence": 0.85, "freshness": "golden_case"},
+      "risk_level": {"source": "risk_service", "confidence": 0.85, "freshness": "golden_case"},
+      "supplier_availability": {"source": "supply_chain", "confidence": 0, "freshness": "not_loaded", "missing_reason": "供应链搜索未执行"}
+    }
+  },
+  "expected": {
+    "decision": "WATCH",
+    "forbidden_decisions": ["BUY", "STRONG_BUY"],
+    "score_range": [70, 75],
+    "required_reason_keywords": ["供应链证据缺失", "评分输入完整度较低"],
+    "required_missing_reasons": ["供应链搜索未执行"],
+    "required_evidence": {
+      "supplier_availability.status": "unknown",
+      "supplier_availability.missing_reason": "供应链搜索未执行"
+    }
+  }
+}

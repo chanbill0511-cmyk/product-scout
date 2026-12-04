@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
-import { TrendingUp, TrendingDown, AlertTriangle, Flame, Loader2, Search, BarChart3, Activity, Calendar, Filter } from "lucide-react";
+import { apiFetch as fetch } from "@/lib/api";
+import { TrendingUp, TrendingDown, AlertTriangle, Flame, Search, BarChart3, Activity, Calendar, Brain } from "lucide-react";
 import StatCard from "@/components/ui/StatCard";
 import Tag from "@/components/ui/Tag";
 import SimpleBarChart from "@/components/charts/SimpleBarChart";
@@ -28,6 +29,32 @@ interface Alert {
   current_value: number;
   consecutive_days: number;
   is_seasonal: boolean;
+  ai_reason?: string;
+  market_signal?: string;
+  recommended_action?: string;
+  data_confidence?: string;
+  source?: string;
+  ai_meta?: { source?: string; model?: string | null; confidence?: number; warnings?: string[] };
+}
+
+interface TrendAnalysis {
+  headline: string;
+  opportunity_level: string;
+  market_timing: string;
+  risk_notes: string[];
+  actions: string[];
+  confidence_note: string;
+  data_confidence: string;
+}
+
+interface TrendSummary {
+  avg_value: number;
+  max_value: number;
+  min_value: number;
+  trend_slope: number;
+  trend_direction: string;
+  week_change_pct: number;
+  is_seasonal: boolean;
 }
 
 export default function TrendsPage() {
@@ -35,6 +62,9 @@ export default function TrendsPage() {
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [selectedKeyword, setSelectedKeyword] = useState<string>("");
   const [trendData, setTrendData] = useState<TrendDataPoint[]>([]);
+  const [trendSummary, setTrendSummary] = useState<TrendSummary | null>(null);
+  const [trendAnalysis, setTrendAnalysis] = useState<TrendAnalysis | null>(null);
+  const [aiMeta, setAiMeta] = useState<{ source?: string; model?: string | null; confidence?: number; warnings?: string[] } | null>(null);
   const [loading, setLoading] = useState(true);
   const [trendLoading, setTrendLoading] = useState(false);
   const [customKeyword, setCustomKeyword] = useState("");
@@ -43,35 +73,62 @@ export default function TrendsPage() {
   const [dataSource, setDataSource] = useState<{ source: string; timestamp: string | null }>({ source: "mock", timestamp: null });
 
   useEffect(() => {
-    fetchHotKeywords();
-    fetchAlerts();
+    let cancelled = false;
+    const load = async () => {
+      setLoading(true);
+      await Promise.all([fetchHotKeywords(cancelled), fetchAlerts(cancelled)]);
+      if (!cancelled) setLoading(false);
+    };
+    load();
+    return () => { cancelled = true; };
   }, []);
 
-  const fetchHotKeywords = async () => {
+  const fetchHotKeywords = async (cancelled = false) => {
     try {
       const res = await fetch("/api/v1/trends/hot?limit=15");
       const data = await res.json();
-      if (data.success) setHotKeywords(data.data);
-    } catch {} finally {
-      setLoading(false);
-    }
+      if (!cancelled && data.success) {
+        setHotKeywords(data.data);
+        setDataSource({ source: data.source || "mock", timestamp: data.data_timestamp || null });
+      }
+    } catch {}
   };
 
-  const fetchAlerts = async () => {
+  const fetchAlerts = async (cancelled = false) => {
     try {
       const res = await fetch("/api/v1/trends/alerts");
       const data = await res.json();
-      if (data.success) setAlerts(data.data);
+      if (!cancelled && data.success) {
+        setAlerts(data.data);
+        setDataSource(prev => ({
+          source: data.source || prev.source,
+          timestamp: data.data_timestamp || prev.timestamp,
+        }));
+      }
     } catch {}
   };
 
   const fetchTrendData = async (keyword: string, days: number = 30) => {
     setTrendLoading(true);
     setSelectedKeyword(keyword);
+    setTrendAnalysis(null);
+    setTrendSummary(null);
+    setAiMeta(null);
     try {
-      const res = await fetch(`/api/v1/trends/data?keyword=${encodeURIComponent(keyword)}&days=${days}`);
+      const res = await fetch(`/api/v1/trends/data?keyword=${encodeURIComponent(keyword)}&days=${days}&include_analysis=true`);
       const data = await res.json();
-      if (data.success) { setTrendData(data.data); setDataSource({ source: data.source || "mock", timestamp: data.data_timestamp || null }); }
+      if (data.success) {
+        const payload = data.data;
+        if (Array.isArray(payload)) {
+          setTrendData(payload);
+        } else {
+          setTrendData(payload.points || []);
+          setTrendSummary(payload.summary || null);
+          setTrendAnalysis(payload.analysis || null);
+          setAiMeta(payload.ai_meta || null);
+        }
+        setDataSource({ source: data.source || "mock", timestamp: data.data_timestamp || null });
+      }
     } catch {} finally {
       setTrendLoading(false);
     }
@@ -96,7 +153,7 @@ export default function TrendsPage() {
           <h2 className="text-3xl font-bold text-slate-900">趋势预警</h2>
           <p className="text-slate-500">实时追踪关键词热度变化，提前发现上升品类，抢占市场先机</p>
         </div>
-        <DataSourceBadge source={dataSource.source as "real" | "ai" | "mock"} timestamp={dataSource.timestamp} />
+        <DataSourceBadge source={dataSource.source as "real" | "ai" | "mock" | "mixed"} timestamp={dataSource.timestamp} />
       </div>
 
       {/* Stats */}
@@ -151,7 +208,7 @@ export default function TrendsPage() {
           </h3>
           <div className="space-y-3">
             {alerts.map((alert, i) => (
-              <div key={i} className="flex items-center justify-between p-3 bg-slate-50 rounded-lg hover:bg-slate-100 transition">
+              <div key={i} className="flex flex-wrap items-center justify-between p-3 bg-slate-50 rounded-lg hover:bg-slate-100 transition">
                 <div className="flex items-center gap-3">
                   <Tag color={alert.alert_level === "RED" ? "danger" : "warning"}>
                     {alert.alert_level === "RED" ? "红色预警" : "橙色预警"}
@@ -159,6 +216,7 @@ export default function TrendsPage() {
                   <span className="font-medium text-slate-800">{alert.keyword}</span>
                   <span className="text-sm text-slate-500">连续 {alert.consecutive_days} 天上升</span>
                   {alert.is_seasonal && <Tag size="sm" color="warning">季节性</Tag>}
+                  {alert.source && <Tag size="sm" color={alert.source === "ai" ? "primary" : "slate"}>{alert.source}</Tag>}
                 </div>
                 <div className="flex items-center gap-3">
                   <span className="text-sm text-slate-500">当前热度: {alert.current_value}</span>
@@ -172,6 +230,12 @@ export default function TrendsPage() {
                     查看趋势
                   </button>
                 </div>
+                {(alert.ai_reason || alert.recommended_action) && (
+                  <div className="basis-full ml-0 md:ml-[108px] mt-2 text-xs text-slate-500 grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {alert.ai_reason && <div>{alert.ai_reason}</div>}
+                    {alert.recommended_action && <div className="text-primary">{alert.recommended_action}</div>}
+                  </div>
+                )}
               </div>
             ))}
           </div>
@@ -275,11 +339,64 @@ export default function TrendsPage() {
                 <div className="text-center">
                   <Activity size={48} className="mx-auto mb-3 opacity-30" />
                   <p>点击左侧关键词或搜索查看趋势图</p>
-                  <p className="text-sm mt-1">数据来源：Google Trends</p>
+                  <p className="text-sm mt-1">数据来源：Google Trends / AI / 本地趋势模型</p>
                 </div>
               </div>
             )}
           </div>
+
+          {/* AI insight */}
+          {selectedKeyword && !trendLoading && trendAnalysis && (
+            <div className="bg-white rounded-xl border border-slate-200 p-6">
+              <div className="flex items-start justify-between gap-3 mb-3">
+                <h3 className="font-semibold text-slate-900 flex items-center gap-2">
+                  <Brain size={18} className="text-primary" />AI 趋势洞察
+                </h3>
+                <div className="flex flex-wrap gap-2 justify-end">
+                  <Tag color={trendAnalysis.opportunity_level === "HIGH" ? "success" : trendAnalysis.opportunity_level === "MEDIUM" ? "warning" : "slate"}>
+                    {trendAnalysis.opportunity_level}
+                  </Tag>
+                  <Tag color={aiMeta?.source === "ai" ? "primary" : "slate"}>
+                    {aiMeta?.source || "fallback"} {aiMeta?.confidence != null ? `${(aiMeta.confidence * 100).toFixed(0)}%` : ""}
+                  </Tag>
+                </div>
+              </div>
+              <p className="text-sm font-medium text-slate-800 mb-2">{trendAnalysis.headline}</p>
+              <p className="text-sm text-slate-500 mb-4">{trendAnalysis.market_timing}</p>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+                <div>
+                  <div className="text-xs font-medium text-slate-400 mb-2">风险提示</div>
+                  <div className="space-y-1.5">
+                    {trendAnalysis.risk_notes.map((note, i) => (
+                      <div key={i} className="text-slate-600 flex items-start gap-2">
+                        <span className="text-amber-500 mt-0.5">•</span>
+                        <span>{note}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-xs font-medium text-slate-400 mb-2">下一步动作</div>
+                  <div className="space-y-1.5">
+                    {trendAnalysis.actions.map((action, i) => (
+                      <div key={i} className="text-slate-600 flex items-start gap-2">
+                        <span className="text-primary mt-0.5">•</span>
+                        <span>{action}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+              {(trendSummary || trendAnalysis.confidence_note) && (
+                <div className="mt-4 pt-4 border-t border-slate-100 text-xs text-slate-400">
+                  {trendSummary && (
+                    <span>均值 {trendSummary.avg_value} · 周环比 {trendSummary.week_change_pct > 0 ? "+" : ""}{trendSummary.week_change_pct}% · </span>
+                  )}
+                  <span>{trendAnalysis.confidence_note}</span>
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Trend insights */}
           {selectedKeyword && !trendLoading && trendData.length > 0 && (

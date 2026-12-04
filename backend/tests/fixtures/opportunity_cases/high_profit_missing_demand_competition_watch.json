@@ -1,0 +1,29 @@
+{
+  "name": "高利润但缺需求竞争只能 WATCH",
+  "case_type": "canonical_opportunity",
+  "input": {
+    "demand_strength": null,
+    "competition_intensity": null,
+    "profit_margin_pct": 46,
+    "risk_level": "LOW",
+    "supply_chain_quality": 72,
+    "supply_chain_confidence": 0.82,
+    "supply_chain_status": "available",
+    "source_context": {
+      "demand_strength": {"source": "amazon_sp_api", "confidence": 0, "freshness": "unavailable", "missing_reason": "SP-API 身份验证未完成"},
+      "competition_intensity": {"source": "amazon_sp_api", "confidence": 0, "freshness": "unavailable", "missing_reason": "SP-API 身份验证未完成"},
+      "profit_margin_pct": {"source": "cost_engine", "confidence": 0.85, "freshness": "runtime_cost_model"},
+      "risk_level": {"source": "risk_service", "confidence": 0.75, "freshness": "runtime"},
+      "supply_chain_quality": {"source": "supplier_scoring", "confidence": 0.75, "freshness": "live_1688"},
+      "supply_chain_confidence": {"source": "supplier_scoring", "confidence": 0.75, "freshness": "live_1688"},
+      "supplier_availability": {"source": "selected_supplier", "confidence": 0.75, "freshness": "live_1688"}
+    }
+  },
+  "expected": {
+    "decision": "WATCH",
+    "forbidden_decisions": ["BUY", "STRONG_BUY"],
+    "score_range": [35, 50],
+    "required_reason_keywords": ["需求数据缺失", "竞争数据缺失"],
+    "required_missing_reasons": ["SP-API 身份验证未完成"]
+  }
+}

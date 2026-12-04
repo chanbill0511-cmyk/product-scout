@@ -1,0 +1,45 @@
+name: ProductScout CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      ENABLE_EXTERNAL_MARKET_SIGNALS: "false"
+      GOOGLE_PATENTS_BIGQUERY_ENABLED: "false"
+      DATABASE_URL: "sqlite+aiosqlite:////tmp/productscout-ci.db"
+      SELECTION_DB_PATH: "/tmp/productscout-selection-ci.sqlite3"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: python -m compileall -q app tests
+      - run: python ../scripts/verify_local.py --suite backend
+      - run: python -m unittest discover -s ../scripts/tests -v
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: python ../scripts/verify_local.py --suite frontend

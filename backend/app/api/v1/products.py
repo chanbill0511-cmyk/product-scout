@@ -11,7 +11,8 @@ from app.core.celery_app import celery_app
 from app.core.mock_data import get_mock_search_results, get_mock_product
 from app.schemas.common import APIResponse, now_iso
 from app.integrations.sp_api import sp_api
-from app.services.scoring_service import ScoringEngine, ProductInput
+from app.services.scoring_service import ScoringEngine
+from app.services.product_evaluation_builder import build_product_evaluation_context
 from app.services.risk_service import RiskEngine, ProductData
 from app.models.product import Product
 from app.models.score import ProductScore
@@ -192,16 +193,8 @@ async def search_products(
             pass
 
         try:
-            score = scoring.calculate(ProductInput(
-                asin=product.get("asin", ""),
-                title=product.get("title", ""),
-                category=product.get("category", "unknown"),
-                price=product.get("price"),
-                bsr_rank=product.get("bsr_rank"),
-                review_count=product.get("review_count"),
-                rating=product.get("rating"),
-                data_source=source,
-            ))
+            ctx = build_product_evaluation_context(product, source=source)
+            score = scoring.calculate(ctx.score_input)
             product["_score"] = score.composite_score
             product["_grade"] = score.grade or "待补数据"
             product["_confidence"] = score.overall_confidence
@@ -245,15 +238,8 @@ async def get_score(
     # 保存产品
     product = await _save_product(db, product_data)
 
-    score = scoring.calculate(ProductInput(
-        asin=asin,
-        title=product_data.get("title", ""),
-        category=product_data.get("category", "unknown"),
-        price=product_data.get("price"),
-        bsr_rank=product_data.get("bsr_rank"),
-        review_count=product_data.get("review_count"),
-        rating=product_data.get("rating"),
-    ))
+    ctx = build_product_evaluation_context(product_data, source="real" if is_real else "mock")
+    score = scoring.calculate(ctx.score_input)
 
     # 保存评分
     if product:

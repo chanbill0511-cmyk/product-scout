@@ -2,9 +2,13 @@
 import random
 import logging
 import urllib.parse
+from typing import Union
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 from app.schemas.common import APIResponse, now_iso
+from app.services.keyword_opportunity_service import (
+    build_keyword_opportunity_matrix_for_keyword,
+)
 
 logger = logging.getLogger("productscout.keyword_research")
 router = APIRouter()
@@ -13,6 +17,16 @@ router = APIRouter()
 class KeywordRequest(BaseModel):
     keyword: str = Field(..., min_length=2, max_length=200)
     marketplace: str = Field(default="US")
+
+
+class KeywordOpportunityMatrixRequest(BaseModel):
+    keyword: str = Field(..., min_length=2, max_length=200)
+    search_volume: int = Field(default=0, ge=0)
+    competition_index: Union[float, str] = Field(default=55)
+    cpc: float = Field(default=0.8, ge=0)
+    trend_points: list[dict] = Field(default_factory=list)
+    related_keywords: list[dict] = Field(default_factory=list)
+    limit: int = Field(default=12, ge=3, le=30)
 
 
 @router.post("/search")
@@ -102,6 +116,15 @@ async def search_keyword(req: KeywordRequest):
     if not ai_data:
         related = _generate_related_keywords(keyword)
 
+    opportunity_matrix = await build_keyword_opportunity_matrix_for_keyword(
+        keyword=keyword,
+        search_volume=search_volume,
+        competition_index=competition,
+        cpc=cpc,
+        trend_points=trend_data["points"] if trend_data else [],
+        related_keywords=related,
+    )
+
     return APIResponse(data={
         "keyword": keyword,
         "search_volume": search_volume,
@@ -114,10 +137,26 @@ async def search_keyword(req: KeywordRequest):
         "competition_level": competition_level,
         "cpc": cpc,
         "opportunity_score": opportunity,
+        "opportunity_matrix": opportunity_matrix,
         "seasonality": seasonality if ai_data else ("稳定" if base % 3 == 0 else "Q4旺季" if base % 3 == 1 else "轻度季节性"),
         "related_keywords": related,
         "top_products": _build_top_products(keyword, ai_data),
     }, source=source, data_timestamp=now_iso())
+
+
+@router.post("/opportunity-matrix")
+async def keyword_opportunity_matrix(req: KeywordOpportunityMatrixRequest):
+    """关键词机会矩阵 — 对主词和相关词统一做选品优先级排序。"""
+    matrix = await build_keyword_opportunity_matrix_for_keyword(
+        keyword=req.keyword,
+        search_volume=req.search_volume,
+        competition_index=req.competition_index,
+        cpc=req.cpc,
+        trend_points=req.trend_points,
+        related_keywords=req.related_keywords,
+        limit=req.limit,
+    )
+    return APIResponse(data=matrix, source=matrix.get("data_source", "mock"), data_timestamp=now_iso())
 
 
 @router.get("/suggestions")

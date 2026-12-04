@@ -15,6 +15,7 @@ from app.config import settings
 SCORE_TTL = timedelta(hours=2)
 TREND_TTL = timedelta(hours=12)
 SUPPLIER_TTL = timedelta(hours=24)
+DASHBOARD_TTL = timedelta(minutes=5)
 
 
 class RedisCache:
@@ -86,6 +87,12 @@ class RedisCache:
 
     async def set_supplier(self, product: str, data: dict):
         await self.set(f"supplier:{product}", data, SUPPLIER_TTL)
+
+    async def get_dashboard(self, user_id: str = "default") -> Optional[dict]:
+        return await self.get(f"dashboard:overview:{user_id}")
+
+    async def set_dashboard(self, user_id: str, data: dict):
+        await self.set(f"dashboard:overview:{user_id}", data, DASHBOARD_TTL)
 
 
 # 全局单例

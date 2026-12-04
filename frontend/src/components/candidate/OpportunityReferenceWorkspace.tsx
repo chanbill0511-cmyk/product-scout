@@ -1,0 +1,120 @@
+"use client";
+
+import { useRef, useState } from "react";
+import { ArrowUpRight, Search } from "lucide-react";
+import ProductImage from "@/components/product/ProductImage";
+import { productImageUrl } from "@/lib/productImageUrl";
+import { sameOpportunityScope } from "@/lib/opportunityScope";
+import { priceText, priceLabels, type Decision } from "@/components/candidate/OpportunityDecision";
+
+const roles = { direct: "直接竞品", substitute: "替代品", benchmark: "对标品", excluded: "排除" };
+type Role = keyof typeof roles;
+type Reference = {
+  reference_id: string; asin: string; title?: string | null; brand?: string | null; role: Role;
+  scope: unknown; main_image_url?: string | null; research_result_id?: string | null; source_type?: string;
+};
+type ArchivedImage = { url: string; snapshot_id: string };
+type SupplyMatch = { match_id: string; offer_id: string; offer_url: string; supplier_name?: string; match_status: string;
+  source_evidence?: { title?: string; image_url?: string; captured_at?: string } | null;
+  sales_unit?: { label: string; units_per_sale: number };
+};
+
+type Props = {
+  references: Reference[]; images: Record<string, ArchivedImage>; scope: unknown; competitors: Decision["competitors"];
+  selectedIds: string[]; comparableIds: string[]; salesUnit?: { label: string; units_per_sale: number };
+  matches: SupplyMatch[]; feedback: { topic: string; family_count: number; asins: string[] }[];
+  busy: boolean; onRole: (id: string, role: Role) => void; onUse: (id: string, selected: boolean) => void;
+  onResearch: (snapshotId: string) => void; onFindImage: (asin: string) => void; onSourcing: () => void;
+};
+
+export default function OpportunityReferenceWorkspace({ references, images, scope, competitors, selectedIds, comparableIds, salesUnit, matches, feedback, busy, onRole, onUse, onResearch, onFindImage, onSourcing }: Props) {
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState("current");
+  const [activeId, setActiveId] = useState("");
+  const inspectorRef = useRef<HTMLElement>(null);
+  const offers = new Map(competitors.map((row) => [row.asin, row]));
+  const rows = references.flatMap((row) => {
+    const current = sameOpportunityScope(row.scope, scope);
+    if (filter === "history" ? current : !current || filter !== "current" && row.role !== filter) return [];
+    const query = search.trim().toLowerCase();
+    if (query && !`${row.asin} ${row.title || ""} ${row.brand || ""}`.toLowerCase().includes(query)) return [];
+    const archived = current ? images[row.asin] : undefined;
+    const rawImage = row.source_type === "OBSERVED" && productImageUrl(row.main_image_url, "amazon") ? row.main_image_url : archived?.url;
+    const imageSource = rawImage === row.main_image_url ? row.research_result_id : archived?.snapshot_id;
+    return [{ ...row, current, rawImage, imageSource, offer: current ? offers.get(row.asin) : undefined }];
+  });
+  const current = rows.find((row) => row.reference_id === activeId) ?? rows[0];
+  const price = current?.offer?.price;
+  const cues = current?.current ? feedback.filter((item) => item.asins.includes(current.asin)).slice(0, 2) : [];
+  const link = current ? productImageUrl(current.rawImage, "amazon") : null;
+  const used = current ? selectedIds.includes(current.reference_id) : false;
+  return <div id="opportunity-references" tabIndex={-1} className="reference-workspace">
+    <section aria-labelledby="reference-table-title" className="reference-list">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+        <h2 id="reference-table-title" className="text-xl font-semibold">参考商品 <span className="ml-1 align-middle text-sm font-normal text-slate-600">{rows.length}</span></h2>
+        <div className="flex flex-wrap gap-2">
+          <label className="relative min-w-36 flex-1"><Search size={14} className="pointer-events-none absolute left-3 top-3 text-slate-500"/><input type="search" aria-label="筛选商品名称或 ASIN" placeholder="商品名称或 ASIN" value={search} onChange={(event) => setSearch(event.target.value)} className="field pl-8" /></label>
+          <select aria-label="筛选参考类型" className="field w-auto" value={filter} onChange={(event) => setFilter(event.target.value)}>
+            <option value="current">当前范围</option>{Object.entries(roles).map(([value, label]) => <option key={value} value={value}>{label}</option>)}<option value="history">历史范围</option>
+          </select>
+        </div>
+      </div>
+      <div className="reference-table-scroll">
+        <table className="reference-table">
+          <thead><tr><th scope="col">商品 / ASIN</th><th scope="col">报价</th><th scope="col">类型</th></tr></thead>
+          <tbody>{rows.map((row) => <tr key={row.reference_id} data-active={row.reference_id === current?.reference_id}>
+            <td><button type="button" aria-pressed={row.reference_id === current?.reference_id} onClick={() => {
+              setActiveId(row.reference_id);
+              if (window.matchMedia("(max-width: 820px)").matches) requestAnimationFrame(() => {
+                inspectorRef.current?.scrollIntoView({ block: "start" });
+                inspectorRef.current?.focus({ preventScroll: true });
+              });
+            }} className="flex min-w-0 items-center gap-3 text-left">
+              <ProductImage url={row.rawImage} source="amazon" title={`${row.title || row.asin} 的商品图`} className="h-14 w-14" />
+              <span className="min-w-0"><span className="block break-words font-medium">{row.title || "商品名称待补"}</span><span className="block text-xs text-slate-600">{row.asin}</span></span>
+            </button></td>
+            <td><span className="whitespace-nowrap tabular-nums">{row.offer ? priceText(row.offer.price) : "—"}</span>{row.offer && <span className="block text-xs text-slate-600">{priceLabels[row.offer.price.state]}</span>}</td>
+            <td>{roles[row.role]}{!row.current && <span className="block text-xs text-slate-600">历史范围</span>}</td>
+          </tr>)}</tbody>
+        </table>
+      </div>
+      {!rows.length && <p className="border-b border-slate-200 py-6 text-sm text-slate-600">{references.length ? "当前筛选没有商品。" : "还没有参考商品。可在下方通过 ASIN 添加，或从官方目录研究结果选择。"}</p>}
+    </section>
+    <section ref={inspectorRef} tabIndex={-1} aria-label="商品详情" className="reference-inspector">
+      {current ? <>
+        <div className="reference-product">
+          <ProductImage key={current.reference_id} url={current.rawImage} source="amazon" title={`${current.title || current.asin} 的商品主图`} className="w-full" detail />
+          <div className="min-w-0"><h3 className="break-words text-lg font-semibold">{current.title || "商品名称待补"}</h3>
+            <p className="mt-1 text-sm text-slate-600">ASIN {current.asin}{current.brand ? ` · ${current.brand}` : ""}</p>
+            {link && <a href={link.original} referrerPolicy="no-referrer" target="_blank" rel="noreferrer" className="mt-2 inline-flex items-center gap-1 text-sm text-primary-700">Amazon 目录 · 查看原图 <ArrowUpRight size={14}/></a>}
+            {!link && current.current && <button type="button" className="mt-2 text-sm text-primary-700 underline" onClick={() => onFindImage(current.asin)}>按 ASIN 补查原图</button>}
+            <dl className="mt-4 flex flex-wrap gap-x-5 gap-y-2 text-sm">
+              <div><dt className="text-xs text-slate-600">报价</dt><dd className="font-medium tabular-nums">{price ? priceText(price) : "待核对"}</dd></div>
+              <div><dt className="text-xs text-slate-600">参考类型</dt><dd>{roles[current.role]}</dd></div>
+              <div><dt className="text-xs text-slate-600">报价日期</dt><dd>{price?.observed_at?.slice(0, 10) || "待核对"}</dd></div>
+            </dl>
+          </div>
+        </div>
+        <dl className="inspector-facts">
+          <div><dt>行情依据</dt><dd>{price ? `美国站新品报价 · ${priceLabels[price.state]} · 不含运费` : "暂无当前范围的报价对照"}{price?.snapshot_id && <button type="button" className="ml-2 text-primary-700 underline" onClick={() => onResearch(price.snapshot_id!)}>查看出处</button>}</dd></div>
+          <div><dt>评价线索</dt><dd>{cues.length ? cues.map((item) => `${item.topic} · ${item.family_count} 个商品家族`).join("；") : "暂无已归并的跨竞品线索"}</dd></div>
+          <div><dt>规格核对</dt><dd>{salesUnit && comparableIds.includes(current.reference_id) ? `已核对与本方案可比 · ${salesUnit.label}（${salesUnit.units_per_sale} 件）` : "规格和包装件数待核对"}</dd></div>
+          {!!current.imageSource && <div><dt>目录资料</dt><dd><button type="button" className="text-primary-700 underline" onClick={() => onResearch(current.imageSource!)}>查看此商品的目录记录</button></dd></div>}
+        </dl>
+        {current.current && matches.length > 0 && <section aria-label="关联方案货源" className="border-b border-slate-200 py-3">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2"><h4 className="text-sm font-semibold">关联方案的 1688 货源</h4><button type="button" className="text-xs text-primary-700 underline" onClick={onSourcing}>查看找货与报价</button></div>
+          <div className="divide-y divide-slate-200">{matches.slice(0, 3).map((match) => <div key={match.match_id} className="flex min-w-0 items-center gap-3 py-2 text-sm">
+            <ProductImage source="1688" url={match.source_evidence?.image_url} title={match.source_evidence?.title || match.offer_id} className="h-12 w-12" />
+            <div className="min-w-0"><p className="break-words font-medium">{match.source_evidence?.title || match.supplier_name || `1688 商品 ${match.offer_id}`}</p><p className="text-xs text-slate-600">{match.match_status === "confirmed" ? "规格已核对" : "规格待核对"}</p></div>
+          </div>)}</div>
+        </section>}
+        <div className="mt-4 flex flex-wrap items-end gap-3">
+          <button type="button" className={used ? "btn-light" : "btn-dark"} disabled={busy || current.role === "excluded" || !current.current} onClick={() => onUse(current.reference_id, !used)}>{used ? "从方案移除" : "用于方案"}</button>
+          <label className="text-xs text-slate-600">参考类型<select className="field mt-1" value={current.role} disabled={busy || !current.current} onChange={(event) => onRole(current.reference_id, event.target.value as Role)}>
+            {Object.entries(roles).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </select></label>
+        </div>
+      </> : <p className="py-6 text-sm text-slate-600">选择列表中的商品，查看主图、报价和来源。</p>}
+    </section>
+  </div>;
+}

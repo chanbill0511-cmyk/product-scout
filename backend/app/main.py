@@ -1,24 +1,39 @@
 from contextlib import asynccontextmanager
+import logging
+import time
+import uuid
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from app.config import settings
 from app.core.exceptions import ProductScoutException
 from app.core.database import init_db
-from app.core.scheduler import start_monitor, stop_monitor
+from app.core.scheduler import start_amazon_feedback_monitor, stop_monitor
+from app.services.amazon_refresh_jobs import amazon_refresh_jobs
+from app.services.amazon_research_jobs import amazon_research_jobs
+from app.services.integration_runtime_service import external_calls_disabled
 from app.api.v1.router import router as v1_router
+
+logger = logging.getLogger("productscout.api")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 启动时：自动创建数据库表
     await init_db()
-    # 启动后台趋势监控（每 30 分钟扫描）
-    start_monitor(interval_minutes=30)
-    yield
-    # 关闭时停止监控
-    stop_monitor()
+    amazon_refresh_jobs.register_queue(amazon_research_jobs)
+    if not external_calls_disabled():
+        await amazon_refresh_jobs.start()
+    # 本地调度循环仅处理已明确启用且在范围内的项目。
+    if not external_calls_disabled():
+        start_amazon_feedback_monitor(interval_hours=6)
+    try:
+        yield
+    finally:
+        await stop_monitor()
+        await amazon_refresh_jobs.stop()
 
 
 app = FastAPI(
@@ -42,12 +57,71 @@ app.add_middleware(
 app.include_router(v1_router, prefix="/api/v1")
 
 
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
+    request.state.request_id = request_id
+    started = time.perf_counter()
+    response = await call_next(request)
+    response.headers["X-Request-ID"] = request_id
+    logger.info(
+        "request_complete method=%s path=%s status=%s duration_ms=%.1f request_id=%s",
+        request.method,
+        request.url.path,
+        response.status_code,
+        (time.perf_counter() - started) * 1000,
+        request_id,
+    )
+    return response
+
+
 # 异常处理
 @app.exception_handler(ProductScoutException)
 async def product_scout_exception_handler(request: Request, exc: ProductScoutException):
+    request_id = getattr(request.state, "request_id", "")
     return JSONResponse(
         status_code=exc.status_code,
-        content={"success": False, "error": exc.detail},
+        content={
+            "success": False,
+            "message": str(exc.detail),
+            "error": {"code": type(exc).__name__, "message": str(exc.detail), "request_id": request_id},
+        },
+    )
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(request: Request, exc: RequestValidationError):
+    request_id = getattr(request.state, "request_id", "")
+    return JSONResponse(
+        status_code=422,
+        content={
+            "success": False,
+            "message": "请求参数校验失败",
+            "error": {
+                "code": "VALIDATION_ERROR",
+                "message": "请求参数校验失败",
+                "request_id": request_id,
+                "details": exc.errors(),
+            },
+        },
+    )
+
+
+@app.exception_handler(Exception)
+async def unexpected_exception_handler(request: Request, exc: Exception):
+    request_id = getattr(request.state, "request_id", "")
+    logger.exception("unhandled_error request_id=%s path=%s", request_id, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={
+            "success": False,
+            "message": "服务内部错误，请根据请求 ID 查看日志",
+            "error": {
+                "code": "INTERNAL_ERROR",
+                "message": "服务内部错误",
+                "request_id": request_id,
+            },
+        },
     )
 
 

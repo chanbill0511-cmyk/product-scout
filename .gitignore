@@ -8,6 +8,7 @@ frontend/.next/
 dist/
 
 # Python
+__pycache__/
 backend/venv/
 backend/__pycache__/
 backend/**/__pycache__/
@@ -19,6 +20,10 @@ backend/*.pyc
 *.db
 *.rdb
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm
 
 # OS
 .DS_Store
@@ -46,6 +51,12 @@ backend/*.bak
 # Logs
 *.log
 logs/
+data/*.jsonl
+data/import_archives/
+data/opportunity_explorer/
+data/risk_materials/
+data/candidate_projects.json
+data/fee_versions.json
 
 # WorkBuddy project files
 .workbuddy/
@@ -56,3 +67,7 @@ out/
 # Temp
 tmp/
 temp/
+
+# Private owner credentials and JWT signing material
+backend/data/private/
+backend/data/*.amazon-jobs.lock

@@ -1,0 +1,21 @@
+{
+  "name": "BLOCKED 风险必须 REJECT",
+  "case_type": "canonical_opportunity",
+  "input": {
+    "demand_strength": 95,
+    "competition_intensity": 5,
+    "profit_margin_pct": 45,
+    "risk_level": "BLOCKED",
+    "supply_chain_quality": 90,
+    "supply_chain_confidence": 0.9,
+    "supply_chain_status": "available",
+    "source_context": {
+      "risk_level": {"source": "risk_service", "confidence": 0.95, "freshness": "runtime"}
+    }
+  },
+  "expected": {
+    "decision": "REJECT",
+    "score_range": [0, 0],
+    "required_reason_keywords": ["风险扫描未通过", "硬性拦截"]
+  }
+}

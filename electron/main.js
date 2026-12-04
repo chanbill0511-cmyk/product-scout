@@ -27,6 +27,8 @@ console.log(`[ProductScout] v${APP_VERSION}`);
 // ─── 配置 ───────────────────────────────────────────
 const BACKEND_PORT = 8000;
 const FRONTEND_PORT = 3000;
+const SCRAPER_PORT = 8002;
+const CDP_PORT = 9222;
 const isPackaged = app.isPackaged;
 
 // 打包后路径 vs 开发路径
@@ -45,6 +47,7 @@ const ICON_PATH = isPackaged
 
 let backendProcess = null;
 let frontendProcess = null;
+let scraperProcess = null;
 let mainWindow = null;
 let splashWindow = null;
 
@@ -220,8 +223,46 @@ function startFrontend() {
   });
 }
 
+// ─── 1688 爬虫 (CDP 模式) ───────────────────────────
+const SCRAPER_DIR = isPackaged
+  ? path.join(process.resourcesPath, '1688-scraper')
+  : path.join(__dirname, '..', '..', '1688-scraper');
+
+function startScraper() {
+  if (!fs.existsSync(SCRAPER_DIR)) {
+    console.log('[ProductScout] 1688-scraper 目录未找到，跳过');
+    return;
+  }
+  const startScript = path.join(SCRAPER_DIR, 'start_cdp.sh');
+  if (!fs.existsSync(startScript)) {
+    console.log('[ProductScout] start_cdp.sh 未找到，跳过');
+    return;
+  }
+  console.log('[ProductScout] 启动 1688 爬虫...');
+  scraperProcess = spawn('bash', [startScript], {
+    cwd: SCRAPER_DIR,
+    env: { ...process.env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true,
+  });
+  scraperProcess.unref(); // 避免 Electron 退出时阻塞
+  scraperProcess.stdout.on('data', (d) => console.log(`[Scraper] ${d.toString().trim()}`));
+  scraperProcess.stderr.on('data', (d) => console.error(`[Scraper] ${d.toString().trim()}`));
+  scraperProcess.on('error', (e) => console.log('[Scraper] 启动失败(非致命):', e.message));
+  scraperProcess.on('exit', (code) => { console.log(`[Scraper] 退出 code=${code}`); scraperProcess = null; });
+}
+
+function stopScraper() {
+  if (scraperProcess) {
+    try { process.kill(-scraperProcess.pid, 'SIGTERM'); } catch (e) {}
+    scraperProcess = null;
+  }
+  try { execSync(`pkill -f "uvicorn.*app.main.*${SCRAPER_PORT}" 2>/dev/null || true`, { stdio: 'pipe' }); } catch (e) {}
+}
+
 // ─── 清理进程 ───────────────────────────────────────
 function cleanup() {
+  stopScraper();
   console.log('[ProductScout] 正在清理进程...');
 
   if (backendProcess) {
@@ -460,6 +501,10 @@ app.whenReady().then(async () => {
     startBackend();
     await waitForPort(BACKEND_PORT);
     console.log('[ProductScout] 后端已就绪');
+
+    // 启动 1688 爬虫（非阻塞，静默失败）
+    if (splashWindow) splashWindow.webContents.send('status', '正在连接 1688 数据源...');
+    startScraper();
 
     // 启动前端
     if (splashWindow) splashWindow.webContents.send('status', '正在启动前端界面...');

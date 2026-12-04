@@ -1,0 +1,29 @@
+{
+  "name": "风险扫描缺失不得 STRONG_BUY",
+  "case_type": "canonical_opportunity",
+  "input": {
+    "demand_strength": 80,
+    "competition_intensity": 25,
+    "profit_margin_pct": 32,
+    "risk_level": null,
+    "supply_chain_quality": 75,
+    "supply_chain_confidence": 0.82,
+    "supply_chain_status": "available",
+    "source_context": {
+      "demand_strength": {"source": "amazon_sp_api.keyword_rank", "confidence": 0.85, "freshness": "golden_case"},
+      "competition_intensity": {"source": "amazon_sp_api.serp_competition", "confidence": 0.85, "freshness": "golden_case"},
+      "profit_margin_pct": {"source": "cost_engine", "confidence": 0.85, "freshness": "golden_case"},
+      "risk_level": {"source": "risk_service", "confidence": 0, "freshness": "not_run", "missing_reason": "风险扫描未执行"},
+      "supply_chain_quality": {"source": "supplier_scoring", "confidence": 0.85, "freshness": "golden_case"},
+      "supply_chain_confidence": {"source": "supplier_scoring", "confidence": 0.85, "freshness": "golden_case"},
+      "supplier_availability": {"source": "selected_supplier", "confidence": 0.85, "freshness": "golden_case"}
+    }
+  },
+  "expected": {
+    "decision": "WATCH",
+    "forbidden_decisions": ["BUY", "STRONG_BUY"],
+    "score_range": [80, 85],
+    "required_reason_keywords": ["风险扫描缺失"],
+    "required_missing_reasons": ["风险扫描未执行"]
+  }
+}

@@ -7,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
 from app.core.database import get_db
 from app.models.chat_history import ChatHistory
+from app.models.user import User
+from app.api.v1.auth import require_owner
 from app.schemas.common import APIResponse
 
 router = APIRouter()
@@ -24,7 +26,7 @@ class DeleteChatRequest(BaseModel):
 
 
 @router.get("")
-async def list_conversations(db: AsyncSession = Depends(get_db)):
+async def list_conversations(db: AsyncSession = Depends(get_db), owner: User = Depends(require_owner)):
     """获取所有对话列表"""
     result = await db.execute(
         select(ChatHistory)
@@ -36,6 +38,8 @@ async def list_conversations(db: AsyncSession = Depends(get_db)):
         "conversations": [
             {
                 "id": c.id,
+                "read_only": c.user_id != owner.id,
+                "legacy_archive": c.user_id == "local",
                 "conversation_id": c.conversation_id,
                 "title": c.title,
                 "model": c.model,
@@ -49,7 +53,7 @@ async def list_conversations(db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/save")
-async def save_conversation(req: SaveChatRequest, db: AsyncSession = Depends(get_db)):
+async def save_conversation(req: SaveChatRequest, db: AsyncSession = Depends(get_db), owner: User = Depends(require_owner)):
     """保存对话"""
     conv_id = req.conversation_id or str(uuid.uuid4())
 
@@ -58,6 +62,8 @@ async def save_conversation(req: SaveChatRequest, db: AsyncSession = Depends(get
         select(ChatHistory).where(ChatHistory.conversation_id == conv_id)
     )
     existing = result.scalar_one_or_none()
+    if existing and existing.user_id != owner.id:
+        raise HTTPException(409, detail={"code": "CHAT_READ_ONLY", "message": "历史归档保持原件；请另建对话保存"})
 
     # 自动截取标题
     title = req.title
@@ -74,7 +80,7 @@ async def save_conversation(req: SaveChatRequest, db: AsyncSession = Depends(get
     else:
         chat = ChatHistory(
             id=str(uuid.uuid4()),
-            user_id="local",
+            user_id=owner.id,
             conversation_id=conv_id,
             title=title,
             model=req.model,
@@ -87,7 +93,7 @@ async def save_conversation(req: SaveChatRequest, db: AsyncSession = Depends(get
 
 
 @router.get("/{conversation_id}")
-async def get_conversation(conversation_id: str, db: AsyncSession = Depends(get_db)):
+async def get_conversation(conversation_id: str, db: AsyncSession = Depends(get_db), owner: User = Depends(require_owner)):
     """获取单个对话"""
     result = await db.execute(
         select(ChatHistory).where(ChatHistory.conversation_id == conversation_id)
@@ -98,6 +104,8 @@ async def get_conversation(conversation_id: str, db: AsyncSession = Depends(get_
 
     return APIResponse(data={
         "id": chat.id,
+        "read_only": chat.user_id != owner.id,
+        "legacy_archive": chat.user_id == "local",
         "conversation_id": chat.conversation_id,
         "title": chat.title,
         "model": chat.model,
@@ -108,12 +116,14 @@ async def get_conversation(conversation_id: str, db: AsyncSession = Depends(get_
 
 
 @router.delete("/{conversation_id}")
-async def delete_conversation(conversation_id: str, db: AsyncSession = Depends(get_db)):
+async def delete_conversation(conversation_id: str, db: AsyncSession = Depends(get_db), owner: User = Depends(require_owner)):
     """删除对话"""
     result = await db.execute(
         select(ChatHistory).where(ChatHistory.conversation_id == conversation_id)
     )
     chat = result.scalar_one_or_none()
+    if chat and chat.user_id != owner.id:
+        raise HTTPException(409, detail={"code": "CHAT_READ_ONLY", "message": "历史归档保持原件"})
     if chat:
         await db.delete(chat)
         await db.commit()

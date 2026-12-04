@@ -1,8 +1,14 @@
-"""USPTO 专利搜索客户端 — PatentsView API + 关键词匹配降级"""
+"""USPTO 专利搜索客户端 — PatentsView API + Google Patents BigQuery + 关键词匹配降级"""
 import httpx
 import json
+import logging
 from typing import Optional
 from datetime import datetime, timedelta
+
+from app.config import settings
+from app.integrations.google_patents_fetcher import GooglePatentsFetcher
+
+logger = logging.getLogger(__name__)
 
 # PatentsView API 端点
 PATENTSVIEW_URL = "https://api.patentsview.org/patents/query"
@@ -27,6 +33,7 @@ class PatentFetcher:
         self._client: Optional[httpx.AsyncClient] = None
         self._cache: dict = {}
         self._cache_ttl = timedelta(hours=24)
+        self._google_fetcher = GooglePatentsFetcher()
 
     async def _get_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -44,6 +51,13 @@ class PatentFetcher:
         keywords = self._extract_keywords(product_title, category)
 
         all_patents = []
+        # 1. Google Patents BigQuery (真实公共数据集)
+        google_patents = await self._google_fetcher.search(
+            product_title, category, max_results=max(10, max_results // 2)
+        )
+        all_patents.extend(google_patents)
+
+        # 2. USPTO PatentsView API
         for kw in keywords[:3]:  # 最多 3 个关键词
             patents = await self._search_patentsview(kw, max_results=max(5, max_results // 3))
             all_patents.extend(patents)
@@ -110,14 +124,22 @@ class PatentFetcher:
             "o": json.dumps({"page": 1, "per_page": max_results}),
         }
 
+        # 传入 API Key（若已配置）
+        if settings.PATENTSVIEW_API_KEY:
+            params["api_key"] = settings.PATENTSVIEW_API_KEY
+
         try:
             resp = await client.get(PATENTSVIEW_URL, params=params)
             if resp.status_code == 200:
                 data = resp.json()
                 patents = data.get("patents", [])
                 return self._normalize_patents(patents)
-        except Exception:
-            pass
+            else:
+                logger.warning(
+                    f"PatentsView API returned status {resp.status_code}: {resp.text[:200]}"
+                )
+        except Exception as e:
+            logger.exception(f"PatentsView API request failed for query '{query}': {e}")
 
         return []
 
