@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import CatalogPreview from "@/components/candidate/CatalogPreview";
 import ProductImage from "@/components/product/ProductImage";
@@ -73,6 +73,9 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
   const [observing, setObserving] = useState("");
   const [activeAsin, setActiveAsin] = useState("");
   const [previewCatalog, setPreviewCatalog] = useState<{ jobId: string; catalog?: Catalog; error?: string }>();
+  const previewTrigger = useRef<HTMLButtonElement>(null);
+  const inlinePreview = useRef<HTMLDivElement>(null);
+  const sidePreview = useRef<HTMLElement>(null);
   const controller = useRef<AbortController | null>(null);
   const saveLock = useRef(false);
   const saveBodies = useRef<Record<string, string>>({});
@@ -256,6 +259,16 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
   const previewPath = active && activeJobId ? `${jobPath}/${activeJobId}/asins/${active.row.asin}` : "";
   const metrics = useCatalogPreviewMetrics(previewPath, false);
 
+  useLayoutEffect(() => {
+    const trigger = previewTrigger.current;
+    previewTrigger.current = null;
+    if (trigger && inlinePreview.current?.getClientRects().length) {
+      // Removing the previous inline preview can move this row above the viewport.
+      trigger.scrollIntoView({ block: "start", inline: "nearest" });
+    }
+    if (sidePreview.current) sidePreview.current.scrollTop = 0;
+  }, [activeAsin]);
+
   useEffect(() => {
     if (!activeJobId) return;
     const abort = new AbortController();
@@ -311,7 +324,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
         <p className="text-xs text-slate-600">{visible.length}/{unique.size} 件 · 按 ASIN 去重{historical > 0 && ` · ${historical} 件历史报价待复核`}</p>
       </div>
       {visible.length === 0 && <p className="text-sm text-slate-600">当前没有满足筛选的商品。可显示待补项，查看还缺哪些依据。</p>}
-      <div className={`grid items-start gap-4 ${active ? "xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]" : ""}`}>
+      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
       <ul className="min-w-0 divide-y divide-slate-200 border-y border-slate-200">
         {visible.map(({row, batch, tier, price, matches}) => {
           const values = price.offer_points_usd || [];
@@ -322,20 +335,26 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
             <button type="button" aria-expanded={activeAsin === row.asin}
               aria-label={`查看商品概况 ${row.title ? `${row.title} · ` : ""}${row.asin}`}
-              onClick={() => setActiveAsin(current => current === row.asin ? "" : row.asin)}
-              className="flex min-w-0 flex-1 basis-48 items-center gap-4 text-left hover:text-primary-700">
-              <ProductImage source="amazon" url={row.main_image_url} title={row.title || row.asin} className="h-14 w-14" />
-              <span className="min-w-0">
-                <span className="block break-words text-sm font-medium">{row.title || row.asin}</span>
-                <span className="mt-1 block break-words text-xs text-slate-600">{row.asin} · {batch.keyword}</span>
+              onClick={event => {
+                const nextAsin = activeAsin === row.asin ? "" : row.asin;
+                previewTrigger.current = nextAsin ? event.currentTarget : null;
+                setActiveAsin(nextAsin);
+              }}
+              className="flex min-w-0 flex-1 basis-64 scroll-mt-20 flex-wrap items-center gap-x-4 gap-y-2 text-left hover:text-primary-700">
+              <span className="flex min-w-0 flex-1 basis-48 items-center gap-4">
+                <ProductImage source="amazon" url={row.main_image_url} title={row.title || row.asin} className="h-14 w-14" />
+                <span className="min-w-0">
+                  <span className="block break-words text-sm font-medium">{row.title || row.asin}</span>
+                  <span className="mt-1 block break-words text-xs text-slate-600">{row.asin} · {batch.keyword}</span>
+                </span>
+              </span>
+              <span className="min-w-28 text-xs">
+                <span className="block font-semibold tabular-nums">{price.state === "observed" ? priceText : errors[price.error_code || ""] || sourceLabels[price.state]}{price.state === "historical" && priceText ? ` · ${priceText}` : ""}</span>
+                {!!matches.length && bounds.active && <span className="mt-1 block font-medium tabular-nums">{price.state === "historical" ? "历史命中价" : "命中价"} {matches.map(value => money.format(value)).join("、")}</span>}
+                {priceText && <span className="mt-1 block text-slate-600">新品报价样本 · 未含运费{price.observed_at && ` · ${new Date(price.observed_at).toLocaleString("zh-CN")}`}</span>}
+                <span className="mt-1 block text-slate-600">{size}{pack?.weight_g ? ` · ${(pack.weight_g / 453.59237).toFixed(2)} lb` : ""} · {tiers[tier]}</span>
               </span>
             </button>
-            <div className="min-w-28 text-xs">
-              <p className="font-semibold tabular-nums">{price.state === "observed" ? priceText : errors[price.error_code || ""] || sourceLabels[price.state]}{price.state === "historical" && priceText ? ` · ${priceText}` : ""}</p>
-              {!!matches.length && bounds.active && <p className="mt-1 font-medium tabular-nums">{price.state === "historical" ? "历史命中价" : "命中价"} {matches.map(value => money.format(value)).join("、")}</p>}
-              {priceText && <p className="mt-1 text-slate-600">新品报价样本 · 未含运费{price.observed_at && ` · ${new Date(price.observed_at).toLocaleString("zh-CN")}`}</p>}
-              <p className="mt-1 text-slate-600">{size}{pack?.weight_g ? ` · ${(pack.weight_g / 453.59237).toFixed(2)} lb` : ""} · {tiers[tier]}</p>
-            </div>
             {saved[row.asin] ? <Link className="btn-light" href={`/opportunities/${saved[row.asin]}`}>查看已保存</Link>
               : <div className="flex flex-wrap gap-2">
                 <button type="button" className="btn-light" aria-label={`保存到我的机会 · ${row.asin}`} disabled={!!running || !!saving || !batch.result?.catalog_snapshot.result_id} onClick={() => void save(row, batch)}>
@@ -345,7 +364,7 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
                   onClick={() => setObserving(observing === row.asin ? "" : row.asin)}>补充原页观测</button>
               </div>}
             </div>
-            {activeAsin === row.asin && <div className="mt-3 xl:hidden">{preview}</div>}
+            {activeAsin === row.asin && <div ref={inlinePreview} className="mt-3 xl:hidden">{preview}</div>}
             {observing === row.asin && !saved[row.asin] && <form className="mt-2 w-full rounded-lg bg-slate-50 p-3" onSubmit={event => saveObservation(event, row, batch)}>
               <p className="mb-2 text-sm">填写 Amazon 商品页上实际看到的价格或徽标。</p>
               <fieldset disabled={!!running || !!saving || !!saveBodies.current[`${batch.catalogId}:${row.asin}`]} className="grid items-end gap-2 sm:grid-cols-3 lg:grid-cols-6">
@@ -360,7 +379,9 @@ export default function MultiKeywordDiscovery({ initialKeyword, onSaved, onRevie
           </li>;
         })}
       </ul>
-      {preview && <aside className="sticky top-20 hidden max-h-[calc(100dvh-6rem)] min-w-0 overflow-y-auto xl:block">{preview}</aside>}
+      {visible.length > 0 && <aside ref={sidePreview} className="sticky top-20 hidden max-h-[calc(100dvh-6rem)] min-w-0 overflow-y-auto xl:block">
+        {preview || <p className="rounded-xl border border-slate-200 p-4 text-sm text-slate-600">选择商品查看概况</p>}
+      </aside>}
       </div>
     </>}
   </div>;
