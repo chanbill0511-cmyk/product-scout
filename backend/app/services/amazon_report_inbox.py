@@ -30,7 +30,7 @@ JOBS = "amazon_report_jobs"
 REPORTS = "amazon_keyword_report_snapshots"
 SETTINGS = "amazon_report_settings"
 ROOT_PATH = "/reports/2021-06-30"
-AGENT = "ProductScout/1.3.36 (Language=Python) Agent/ProductScout"
+AGENT = "ProductScout/1.3.37 (Language=Python) Agent/ProductScout"
 MINIMUM_BROWSER_SCOPE_SHARE = 0.9
 BASENAME = re.compile(r"search[ _-]*terms?|热门搜索词|搜索词|搜索术语|opportunity[ _-]*explorer|niche", re.I)
 DEFAULT_FOCUS = ("cable management", "under desk drawer", "under sink organizer", "drawer dividers",

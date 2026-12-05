@@ -49,8 +49,8 @@ const action = (elements, names) => {
   return true;
 };
 const point = node => {
-  if (!node) return null;
-  node.scrollIntoView({block:'center',inline:'nearest'});
+  if (!node || document.visibilityState !== 'visible' || !document.hasFocus()) return null;
+  node.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'});
   const r = node.getBoundingClientRect();
   const x=r.left+r.width/2, y=r.top+r.height/2;
   let actual=document.elementFromPoint(x,y);
@@ -290,7 +290,7 @@ const rows = elements.filter(el => el.matches('tr,[role=row]') && visible(el)
                     "reporting-range":"weekly", "weekly-week": end, "country-id":"us"})
                 page, session = await control.page(target)
                 try:
-                    await control.call("Target.activateTarget", {"targetId": page})
+                    await control.call("Page.bringToFront", session=session)
                     await control.wait_ui(session, """
                       const box = elements.find(el=>el.matches('input') && visible(el) &&
                         /按关键[字词]搜索|search by keyword|search terms?/i.test(el.placeholder || el.getAttribute('aria-label') || ''));
@@ -332,7 +332,7 @@ const rows = elements.filter(el => el.matches('tr,[role=row]') && visible(el)
                     await control.call("Target.closeTarget", {"targetId": page})
                 return None
             before = job["download_before"]
-            await control.call("Target.activateTarget", {"targetId": manager})
+            await control.call("Page.bringToFront", session=ms)
             new_file = await control.wait_ui(ms, matcher + """
                 const fresh = rows.filter(el=>!data[4].includes(signature(el)));
                 if (fresh.length !== 1) return false;
