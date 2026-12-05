@@ -46,7 +46,7 @@ export default function AmazonReportInbox() {
   const [archiveOffset, setArchiveOffset] = useState(0);
   const [archivePage, setArchivePage] = useState<{reports: Report[]; total: number}>();
   const [summary, setSummary] = useState<Summary>();
-  const [zh, setZh] = useState("");
+  const [zh, setZh] = useState<string | null>(null);
   const [detail, setDetail] = useState<{report: Report; facts: Fact[]; matched: number}>();
   const archiveRefresh = data?.reports[0]?.report_id;
 
@@ -106,7 +106,7 @@ export default function AmazonReportInbox() {
         ...(payload ? { body: JSON.stringify(payload) } : {}) });
       if (route === "/settings") setSettings(response);
       setNotice(action === "browser" ? "请在打开的专用 Chrome 完成 Seller Central 登录。" :
-        route === "/taxonomy/sync" ? "已同步当前 POE 类目的子类目和首批细分市场。" :
+        route === "/taxonomy/sync" ? "已同步当前 POE 类目，并补齐词表中已有的中文名称。" :
         method === "PUT" ? "设置已保存。" : "报表请求已提交，进度会在下方更新。");
       await read();
     } catch (failure) {
@@ -116,6 +116,7 @@ export default function AmazonReportInbox() {
   }
   const week = data?.week[1];
   const scopeNode = data?.scopes?.find(node => node.id === draft?.monitor_scope);
+  const chineseName = zh ?? scopeNode?.zh ?? "";
   return <section id="amazon-reports" className="space-y-4 rounded-xl border border-teal-200 bg-white p-4">
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div><h3 className="text-lg font-semibold">Amazon 报表</h3>
@@ -141,14 +142,19 @@ export default function AmazonReportInbox() {
               onChange={event => setDraft({...draft,[key]:event.target.checked})}/>{label}</label>)}
         </div>
         <AmazonCategoryPicker options={data?.scopes ?? []} value={draft.monitor_scope ?? ""} label="监测类目"
-          emptyLabel="自定义研究词" onChange={scope => { setDraft({...draft,monitor_scope:scope}); setZh(""); }} />
+          emptyLabel="自定义研究词" onChange={scope => { setDraft({...draft,monitor_scope:scope}); setZh(null); }} />
         {scopeNode?.kind === "browse" && <button type="button" className="btn-light" disabled={!!busy}
           onClick={() => void submit("sync", "/taxonomy/sync", {scope:scopeNode.id})}>同步 POE 子类目和细分市场</button>}
-        {scopeNode && !scopeNode.zh && <label className="flex flex-wrap items-end gap-2 text-sm">中文名称
-          <input className="field max-w-64" value={zh} maxLength={120} onChange={event=>setZh(event.target.value)} />
-          <button type="button" className="btn-light" disabled={!!busy || !zh.trim()}
-            onClick={()=>void submit("label", "/taxonomy/label", {scope:scopeNode.id,name_zh:zh.trim()}, "PUT")}>保存中文</button>
-        </label>}
+        {scopeNode && scopeNode.kind !== "research" && <details key={scopeNode.id} open={!scopeNode.zh}>
+          <summary className="cursor-pointer text-sm">调整中文名称</summary>
+          <div className="mt-2 flex flex-wrap items-end gap-2">
+            <label className="text-sm">中文名称
+              <input className="field mt-1 block max-w-64" value={chineseName} maxLength={120} onChange={event=>setZh(event.target.value)} />
+            </label>
+            <button type="button" className="btn-light" disabled={!!busy || !chineseName.trim() || chineseName.trim() === scopeNode.zh}
+              onClick={()=>void submit("label", "/taxonomy/label", {scope:scopeNode.id,name_zh:chineseName.trim()}, "PUT")}>保存中文</button>
+          </div>
+        </details>}
         <label className="block text-sm">Search Terms 最高点击分类
           <input className="field mt-1" list="aba-click-categories" maxLength={120} placeholder="使用卖家后台的原始英文项，例如 Wireless"
             value={draft.clicked_filter ?? ""} onChange={event=>setDraft({...draft,clicked_filter:event.target.value})} />

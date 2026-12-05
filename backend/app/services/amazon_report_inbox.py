@@ -26,7 +26,7 @@ from app.services.amazon_keyword_monitor import (
     ARCHIVE_BYTES, MONITOR_SCOPES, ORIGINAL_DAYS, POE_CABLE_URL, STRUCTURED_WEEKS, WEEKLY_BYTES,
     cable_anchors, is_cable_niche, matches_scope, scope_labels, scope_options, tag_report, term_category, trend_summary,
 )
-from app.services.amazon_report_taxonomy import ABA_CATEGORIES, amazon_scope, checked_niche_id, make_node, official_nodes, trail
+from app.services.amazon_report_taxonomy import ABA_CATEGORIES, amazon_scope, checked_niche_id, localize_node, make_node, official_nodes, trail
 from app.services.amazon_report_browser import DownloadBudgetExceeded, ExportPaused, seller_central_browser
 from app.services.integration_runtime_service import AMAZON_SP, RuntimeDenied, external_calls_disabled, integration_runtime
 from app.services.amazon_report_archive import CHUNK, MAX_BYTES, EncryptedReport, open_report, original_path
@@ -38,7 +38,7 @@ REPORTS = "amazon_keyword_report_snapshots"
 SETTINGS = "amazon_report_settings"
 TAXONOMY = "amazon_report_taxonomy"
 ROOT_PATH = "/reports/2021-06-30"
-AGENT = "ProductScout/1.3.40 (Language=Python) Agent/ProductScout"
+AGENT = "ProductScout/1.3.41 (Language=Python) Agent/ProductScout"
 MINIMUM_BROWSER_SCOPE_SHARE = 0.9
 BASENAME = re.compile(r"search[ _-]*terms?|热门搜索词|搜索词|搜索术语|opportunity[ _-]*explorer|niche", re.I)
 DEFAULT_FOCUS = ("cable management", "under desk drawer", "under sink organizer", "drawer dividers",
@@ -141,17 +141,25 @@ class ReportInbox:
             with self.db.read() as tx:
                 row = tx.get(TAXONOMY, owner)
             if row:
-                data.update(row.payload["nodes"])
+                data.update({identity: localize_node(node) for identity, node in row.payload["nodes"].items()})
         return data
 
-    def save_taxonomy(self, owner, changes):
+    def save_taxonomy(self, owner, changes, *, manual=False):
         stamp = now().isoformat()
         with self.db.write() as tx:
             row = tx.get(TAXONOMY, owner)
-            nodes = dict(row.payload["nodes"]) if row else {}
-            nodes.update(changes)
+            previous = row.payload["nodes"] if row else {}
+            nodes = dict(previous)
+            for identity, node in changes.items():
+                saved = previous.get(identity, {})
+                if saved.get("zh") and saved.get("zh_source") != "glossary" and not manual:
+                    node = {**node, "zh": saved["zh"], "zh_source": saved.get("zh_source")}
+                nodes[identity] = node
             if len(nodes) > 1000:
                 raise ReportFormatError("已达到本机类目缓存上限")
+            nodes = {identity: localize_node(node) for identity, node in nodes.items()}
+            if nodes == previous:
+                return
             if row:
                 tx.replace(TAXONOMY, owner, {"nodes": nodes}, expected_revision=row.revision, updated_at=stamp)
             else:

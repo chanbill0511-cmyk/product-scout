@@ -1,6 +1,9 @@
 """US POE browse tree and source-specific Amazon report category filters."""
 from hashlib import sha256
 import re
+import unicodedata
+
+from app.services.amazon_poe_category_labels import BROWSE_LABELS_ZH, NICHE_ID_LABELS_ZH, NICHE_LABELS_ZH
 
 ROOTS = (
     ("luxury", "Amazon Luxury", "亚马逊奢品"),
@@ -71,6 +74,29 @@ ROOT_ID_BY_NAME = {en: f"amazon:{key}" for key, en, _ in ROOTS}
 KNOWN_ZH = {en: zh for _, en, zh in ROOTS} | dict((*PHONE_SECTIONS, *ACCESSORIES, *CASES))
 
 
+def label_key(value):
+    text = unicodedata.normalize("NFKC", value).casefold().replace("’", "'")
+    text = re.sub(r"[-‐‑]", " ", text)
+    return " ".join(text.replace("&", " and ").split())
+
+
+_BROWSE_ZH = {label_key(en): zh for en, zh in (KNOWN_ZH | BROWSE_LABELS_ZH).items()}
+_NICHE_ZH = {label_key(en): zh for en, zh in NICHE_LABELS_ZH.items()}
+
+
+def localize_node(node):
+    if node.get("zh") and node.get("zh_source") != "glossary":
+        return node
+    english = label_key(node["en"])
+    if node["kind"] == "niche":
+        chinese = NICHE_ID_LABELS_ZH.get(node.get("niche_id")) or _NICHE_ZH.get(english)
+    else:
+        chinese = _BROWSE_ZH.get(english)
+    if not chinese:
+        return node
+    return {**node, "zh": chinese, "zh_source": "glossary"}
+
+
 def browse_key(parent, english):
     return "amazon:" + sha256(f"{parent}\0{english}".encode()).hexdigest()[:20]
 
@@ -96,8 +122,8 @@ def official_nodes():
 
 
 def make_node(parent, english, chinese=None):
-    return {"id": browse_key(parent, english), "parent_id": parent, "en": english,
-            "zh": chinese or KNOWN_ZH.get(english), "kind": "browse"}
+    return localize_node({"id": browse_key(parent, english), "parent_id": parent, "en": english,
+                          "zh": chinese, "kind": "browse"})
 
 
 def trail(nodes, scope):

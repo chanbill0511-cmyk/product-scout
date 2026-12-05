@@ -311,3 +311,39 @@ async def test_owner_scoped_live_browse_nodes_preserve_poe_identity(tmp_path, mo
     assert next(node for node in owners_nodes if node["id"] == leaf)["amazon_browse_id"] == "2407755011"
     assert service.taxonomy("owner")["poe:bfabd261b9f7ad710d330559544cbf19"]["parent_id"] == leaf
     assert service.taxonomy("other")["poe:bfabd261b9f7ad710d330559544cbf19"]["parent_id"] == "amazon:phones"
+
+
+def test_poe_glossary_backfills_cached_nodes_and_keeps_owner_label(tmp_path):
+    from app.services.amazon_report_inbox import TAXONOMY, now
+    from app.services.amazon_report_taxonomy import browse_key
+
+    service = ReportInbox(SelectionDB(tmp_path / "isolated.sqlite3"))
+    identity = browse_key("amazon:tools", "Lighting & Ceiling Fans")
+    record = {"id": identity, "parent_id": "amazon:tools", "en": "Lighting & Ceiling Fans", "zh": None, "kind": "browse"}
+    with service.db.write() as tx:
+        tx.insert(TAXONOMY, "owner", {"nodes": {identity: record}}, created_at=now().isoformat())
+
+    current = service.taxonomy("owner")[identity]
+    assert current["zh"] == "照明与吊扇"
+    assert current["en"] == record["en"]
+    service.save_taxonomy("owner", {})
+    with service.db.read() as tx:
+        assert tx.get(TAXONOMY, "owner").payload["nodes"][identity]["zh_source"] == "glossary"
+
+    service.save_taxonomy("owner", {identity: {**current, "zh": "照明与天花吊扇", "zh_source": "manual"}}, manual=True)
+    service.save_taxonomy("owner", {identity: {**current, "amazon_browse_id": "123456"}})
+    result = service.taxonomy("owner")[identity]
+    assert result["zh"] == "照明与天花吊扇"
+    assert result["zh_source"] == "manual"
+    assert result["amazon_browse_id"] == "123456"
+
+
+def test_poe_ambiguous_niche_uses_verified_id_and_keeps_unverified_english():
+    from app.services.amazon_report_taxonomy import localize_node
+
+    raw = {"en": "tap", "kind": "niche", "zh": None}
+    assert localize_node(raw)["zh"] is None
+    verified = localize_node({**raw, "niche_id": "50b038aa-d315-4b40-9889-30bd91e1258c"})
+    assert verified["zh"] == "包装胶带"
+    assert verified["en"] == "tap"
+    assert localize_node({"en": "Post-it Notes", "kind": "niche"})["zh"] == "Post-it 便利贴"

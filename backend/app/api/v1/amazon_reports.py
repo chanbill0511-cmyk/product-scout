@@ -144,7 +144,7 @@ def edit_category_label(payload: CategoryLabel, owner: User = Depends(require_ow
     text = payload.name_zh.strip()
     if not node or not text:
         raise HTTPException(422, detail={"message": "请选择类目并填写中文名称"})
-    report_inbox.save_taxonomy(owner_id, {node["id"]: {**node, "zh": text}})
+    report_inbox.save_taxonomy(owner_id, {node["id"]: {**node, "zh": text, "zh_source": "manual"}}, manual=True)
     return APIResponse(data={"scope": payload.scope}, source="real")
 
 
