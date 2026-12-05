@@ -5,6 +5,7 @@ from statistics import median
 
 from app.services.amazon_category_taxonomy import flatten_category_options
 from app.services.amazon_report_parser import normalized
+from app.services.amazon_report_taxonomy import categorize_phone, official_nodes, trail
 
 WEEKLY_BYTES = 10 * 1024**2
 ARCHIVE_BYTES = 100 * 1024**2
@@ -63,15 +64,23 @@ TRANSLATIONS = {
 }
 
 
-def scope_labels(scope):
+def scope_labels(scope, nodes=None):
+    nodes = nodes if nodes is not None else official_nodes()
+    if scope in nodes:
+        path = trail(nodes, scope)
+        other = [trail(nodes, parent) for parent in nodes[scope].get("also_in", []) if parent != nodes[scope].get("parent_id")]
+        return {"parent": path[-2] if len(path) > 1 else None, "niche": path[-1], "path": path, "other_paths": other}
     if scope not in _OPTIONS:
         return {"parent": None, "niche": {"id": "unclassified", "zh": "待归类", "en": "Unclassified"}}
     zh, en = _OPTIONS[scope]
-    return {"parent": PARENT, "niche": {"id": scope, "zh": zh, "en": en}}
+    leaf = {"id": scope, "zh": zh, "en": en, "kind": "research", "parent_id": PARENT["id"]}
+    return {"parent": PARENT, "niche": leaf, "path": [nodes["amazon:home"], PARENT, leaf]}
 
 
-def scope_options():
-    return [scope_labels(key)["niche"] for key in MONITOR_SCOPES]
+def scope_options(nodes=None):
+    nodes = nodes if nodes is not None else official_nodes()
+    research = {**PARENT, "kind": "research", "parent_id": "amazon:home"}
+    return [*nodes.values(), research, *(scope_labels(key, nodes)["niche"] for key in MONITOR_SCOPES)]
 
 
 def is_cable_niche(niche):
@@ -104,27 +113,44 @@ def categorize(keyword, *, niche="", products=(), anchors=frozenset()):
     return "unclassified", None
 
 
-def tag_report(value, anchors):
+def tag_report(value, anchors, nodes=None, niche_membership=None):
+    nodes = nodes if nodes is not None else official_nodes()
     niche = value.get("niche")
+    known_niche = f"poe:{value.get('niche_id')}"
+    matching = [node["id"] for node in nodes.values() if node["kind"] == "niche" and normalized(node["en"]) == normalized(niche)]
+    if known_niche not in nodes and value.get("kind") == "poe" and len(matching) == 1:
+        known_niche = matching[0]
     facts = []
     ids = set()
     for fact in value["facts"]:
         scope, basis = categorize(fact["keyword"], niche=niche, products=fact.get("products", []), anchors=anchors)
+        if known_niche in nodes:
+            scope, basis = known_niche, "来自所选 Amazon POE 细分市场"
+        elif value.get("kind") == "search_terms" and (linked := (niche_membership or {}).get(normalized(fact["keyword"]))):
+            scope, basis = linked, "同一买家原词出现在已归档的 POE 细分市场"
+        elif scope == "unclassified" and (phone := categorize_phone(fact["keyword"], nodes)):
+            scope, basis = phone, "买家原词与商品类目匹配"
         facts.append({**fact, "category_id": scope, "category_basis": basis})
         ids.add(scope)
-    return {**value, "facts": facts, "categories": [scope_labels(scope) for scope in sorted(ids)]}
+    return {**value, "facts": facts, "categories": [scope_labels(scope, nodes) for scope in sorted(ids)]}
 
 
-def term_category(item, *, niche="", anchors=frozenset()):
-    key, basis = categorize(item["keyword"], niche=niche, products=item.get("products", []), anchors=anchors)
-    return {**scope_labels(item.get("category_id") or key),
+def term_category(item, *, niche="", anchors=frozenset(), nodes=None):
+    nodes = nodes if nodes is not None else official_nodes()
+    key, basis = item.get("category_id"), item.get("category_basis")
+    if not key or key == "unclassified":
+        key, basis = categorize(item["keyword"], niche=niche, products=item.get("products", []), anchors=anchors)
+        if key == "unclassified" and (phone := categorize_phone(item["keyword"], nodes)):
+            key, basis = phone, "买家原词与商品类目匹配"
+    return {**scope_labels(key, nodes),
             "basis": item.get("category_basis") or basis,
             "keyword_zh": TRANSLATIONS.get(normalized(item["keyword"]))}
 
 
 def matches_scope(category, scope):
     return not scope or category["niche"]["id"] == scope or (
-        category["parent"] and category["parent"]["id"] == scope)
+        category["parent"] and category["parent"]["id"] == scope) or any(
+        node["id"] == scope for path in [category.get("path", []), *category.get("other_paths", [])] for node in path)
 
 
 def trend_summary(rank_by_week, latest):

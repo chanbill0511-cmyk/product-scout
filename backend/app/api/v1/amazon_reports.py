@@ -12,7 +12,7 @@ from app.models.user import User
 from app.schemas.common import APIResponse
 from app.services.amazon_report_archive import CHUNK, open_report, original_path
 from app.services.amazon_report_inbox import PUBLIC_REPORTS, report_inbox
-from app.services.amazon_report_browser import seller_central_browser
+from app.services.amazon_report_browser import ExportPaused, seller_central_browser
 from app.services.integration_runtime_service import external_calls_disabled
 from typing import Literal
 from app.services.amazon_report_parser import ReportFormatError
@@ -29,6 +29,15 @@ class ReportPreferences(BaseModel):
     poe_urls: list[str] = Field(default_factory=list, max_length=10)
     focus: list[str] = Field(default_factory=list, max_length=30)
     monitor_scope: str = Field(default="", max_length=80)
+    clicked_filter: str = Field(default="", max_length=120)
+
+
+class ScopeRequest(BaseModel):
+    scope: str = Field(min_length=1, max_length=80)
+
+
+class CategoryLabel(ScopeRequest):
+    name_zh: str = Field(min_length=1, max_length=120)
 
 
 class DesktopImport(BaseModel):
@@ -112,6 +121,33 @@ def archive_list(category_scope: str = Query(default="", max_length=80), offset:
     return APIResponse(data=report_inbox.archive_list(str(owner.id), category_scope, offset), source="real")
 
 
+@router.get("/summary")
+def category_summary(category_scope: str = Query(default="", max_length=80), owner: User = Depends(require_owner)):
+    return APIResponse(data=report_inbox.category_summary(str(owner.id), category_scope), source="real")
+
+
+@router.post("/taxonomy/sync")
+async def sync_categories(payload: ScopeRequest, owner: User = Depends(require_owner)):
+    try:
+        options = await report_inbox.sync_branch(str(owner.id), payload.scope)
+    except ExportPaused as exc:
+        raise HTTPException(409, detail={"message": str(exc)}) from exc
+    except ReportFormatError as exc:
+        raise invalid(exc) from exc
+    return APIResponse(data={"scopes": options}, source="real")
+
+
+@router.put("/taxonomy/label")
+def edit_category_label(payload: CategoryLabel, owner: User = Depends(require_owner)):
+    owner_id = str(owner.id)
+    node = report_inbox.taxonomy(owner_id).get(payload.scope)
+    text = payload.name_zh.strip()
+    if not node or not text:
+        raise HTTPException(422, detail={"message": "请选择类目并填写中文名称"})
+    report_inbox.save_taxonomy(owner_id, {node["id"]: {**node, "zh": text}})
+    return APIResponse(data={"scope": payload.scope}, source="real")
+
+
 @router.get("/{report_id}")
 def report(report_id: str, keyword: str = Query(default="", max_length=200), category_scope: str = Query(default="", max_length=80), owner: User = Depends(require_owner)):
     value = report_inbox.report(str(owner.id), report_id)
@@ -119,8 +155,9 @@ def report(report_id: str, keyword: str = Query(default="", max_length=200), cat
         raise HTTPException(404, detail="报告不存在")
     term = keyword.strip().casefold()
     facts = []
+    nodes = report_inbox.taxonomy(str(owner.id))
     for fact in value["facts"]:
-        category = term_category(fact, niche=value.get("niche"))
+        category = term_category(fact, niche=value.get("niche"), nodes=nodes)
         if matches_scope(category, category_scope) and (not term or term in fact["keyword"].casefold() or term in (category.get("keyword_zh") or "")):
             facts.append({**fact, "category": category})
     return APIResponse(data={"report": {key: value.get(key) for key in PUBLIC_REPORTS},

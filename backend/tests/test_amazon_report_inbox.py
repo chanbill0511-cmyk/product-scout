@@ -267,3 +267,47 @@ def test_retention_expires_managed_originals_only_and_keeps_recent_facts(tmp_pat
     with service.db.read() as tx:
         report = tx.get(REPORTS, first).payload
     assert report["original_state"] == "expired" and report["retained"] == 1
+
+
+def test_click_category_filter_reads_all_three_columns_before_entering_poe_taxonomy():
+    from app.services.amazon_keyword_monitor import matches_scope, tag_report, term_category
+    from app.services.amazon_report_taxonomy import official_nodes
+
+    raw = (
+        '报告范围=["每周"],选择周=["周 48 | 2026-11-22 - 2026-11-28 2026"]\n'
+        '搜索频率排名,搜索词,点击量最高的分类,点击量第二的分类,点击量第 3 的分类,点击量第1的商品:ASIN,报告日期\n'
+        '2400,iphone 17 pro max case,Electronics,Wireless,Home,B012345678,2026-11-28\n'
+    ).encode()
+    report = parse(raw, clicked_filter="Wireless", minimum_scope_share=.9)
+    assert report["filter_verified"] and report["clicked_filter"] == "Wireless"
+    assert report["facts"][0]["clicked_categories"] == ["Electronics", "Wireless", "Home"]
+    with pytest.raises(ReportFormatError):
+        parse(raw, clicked_filter="Kitchen", minimum_scope_share=.9)
+    nodes = official_nodes()
+    scope = "poe:cd424f43-3534-4ecd-8133-111193a89956"
+    tagged = tag_report(report, frozenset(), nodes, {"iphone 17 pro max case": scope})
+    category = term_category(tagged["facts"][0], nodes=nodes)
+    assert [part["en"] for part in category["path"]] == ["Cell Phones & Accessories", "Cases, Holsters & Sleeves", "iphone 17 pro max case"]
+    assert matches_scope(category, "amazon:phones")
+    assert matches_scope(category, scope)
+    assert not matches_scope(category, "amazon:electronics")
+
+
+async def test_owner_scoped_live_browse_nodes_preserve_poe_identity(tmp_path, monkeypatch):
+    from app.services import amazon_report_inbox as module
+    from app.services.amazon_report_taxonomy import browse_key
+
+    async def fake_branch(path):
+        assert path == ["Cell Phones & Accessories", "Accessories"]
+        return {"children":["Cases, Test Fixtures & Pouches"],
+                "query":'[%7B%22browseNodeName%22%3A%22Accessories%22%2C%22browseNodeId%22%3A%222407755011%22%7D]',
+                "niches":[{"id":"bfabd261b9f7ad710d330559544cbf19", "en":"portable charger"}]}
+
+    service = ReportInbox(SelectionDB(tmp_path / "isolated.sqlite3"))
+    monkeypatch.setattr(module, "external_calls_disabled", lambda: False)
+    monkeypatch.setattr(module.seller_central_browser, "poe_branch", fake_branch)
+    leaf = browse_key("amazon:phones", "Accessories")
+    owners_nodes = await service.sync_branch("owner", leaf)
+    assert next(node for node in owners_nodes if node["id"] == leaf)["amazon_browse_id"] == "2407755011"
+    assert service.taxonomy("owner")["poe:bfabd261b9f7ad710d330559544cbf19"]["parent_id"] == leaf
+    assert service.taxonomy("other")["poe:bfabd261b9f7ad710d330559544cbf19"]["parent_id"] == "amazon:phones"

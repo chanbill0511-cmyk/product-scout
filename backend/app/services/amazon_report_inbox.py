@@ -12,7 +12,9 @@ import os
 from pathlib import Path
 import re
 import stat
+from threading import Lock
 from urllib.parse import quote, urlsplit
+from urllib.parse import unquote
 from uuid import uuid4
 
 import httpx
@@ -22,8 +24,9 @@ from app.core.selection_db import SelectionDB
 from app.integrations.sp_api import sp_api, sp_api_error_code
 from app.services.amazon_keyword_monitor import (
     ARCHIVE_BYTES, MONITOR_SCOPES, ORIGINAL_DAYS, POE_CABLE_URL, STRUCTURED_WEEKS, WEEKLY_BYTES,
-    cable_anchors, is_cable_niche, matches_scope, scope_options, tag_report, term_category, trend_summary,
+    cable_anchors, is_cable_niche, matches_scope, scope_labels, scope_options, tag_report, term_category, trend_summary,
 )
+from app.services.amazon_report_taxonomy import ABA_CATEGORIES, amazon_scope, checked_niche_id, make_node, official_nodes, trail
 from app.services.amazon_report_browser import DownloadBudgetExceeded, ExportPaused, seller_central_browser
 from app.services.integration_runtime_service import AMAZON_SP, RuntimeDenied, external_calls_disabled, integration_runtime
 from app.services.amazon_report_archive import CHUNK, MAX_BYTES, EncryptedReport, open_report, original_path
@@ -33,20 +36,21 @@ LOG = logging.getLogger(__name__)
 JOBS = "amazon_report_jobs"
 REPORTS = "amazon_keyword_report_snapshots"
 SETTINGS = "amazon_report_settings"
+TAXONOMY = "amazon_report_taxonomy"
 ROOT_PATH = "/reports/2021-06-30"
-AGENT = "ProductScout/1.3.39 (Language=Python) Agent/ProductScout"
+AGENT = "ProductScout/1.3.40 (Language=Python) Agent/ProductScout"
 MINIMUM_BROWSER_SCOPE_SHARE = 0.9
 BASENAME = re.compile(r"search[ _-]*terms?|热门搜索词|搜索词|搜索术语|opportunity[ _-]*explorer|niche", re.I)
 DEFAULT_FOCUS = ("cable management", "under desk drawer", "under sink organizer", "drawer dividers",
                  "shelf dividers", "spice rack", "water bottle organizer", "coffee pod holder",
                  "hair tool organizer", "travel cable organizer")
 DEFAULT_NICHES = [POE_CABLE_URL]
-NICHE_LINK = re.compile(r"https://sellercentral\.amazon\.com/opportunity-explorer/explore/niche/([0-9a-f]{32})(?:/search-queries)?/?\Z")
+NICHE_LINK = re.compile(r"https://sellercentral\.amazon\.com/opportunity-explorer/explore/niche/([0-9a-f-]{32,36})(?:/search-queries)?/?\Z")
 PUBLIC_JOBS = ("job_id", "channel", "name", "status", "error", "period_end", "next_check",
                "created_at", "updated_at", "size", "report_id")
 PUBLIC_REPORTS = ("kind", "display_name", "report_id", "sha256", "size", "period_start", "period_end", "window_days",
                   "niche", "rows", "valid_rows", "matched_rows", "retained", "phrases", "source", "filter_verified", "marketplace", "imported_at",
-                  "categories", "original_state", "original_expires_at")
+                  "categories", "original_state", "original_expires_at", "requested_scope", "clicked_filter")
 
 
 def now():
@@ -86,21 +90,24 @@ class ReportInbox:
         self.lease = None
         self.stopping = False
         self.maintained_on = None
+        self.sync_guard = Lock()
 
     def settings(self, owner):
         with self.db.read() as tx:
             row = tx.get(SETTINGS, owner)
-        return {"watch_downloads": False, "api_weekly": False, "browser_weekly": False, "browser_poe": False,
-                "poe_urls": list(DEFAULT_NICHES), "focus": list(DEFAULT_FOCUS), "monitor_scope": "",
+        return {"owner": owner, "watch_downloads": False, "api_weekly": False, "browser_weekly": False, "browser_poe": False,
+                "poe_urls": list(DEFAULT_NICHES), "focus": list(DEFAULT_FOCUS), "monitor_scope": "", "clicked_filter": "",
                 **(row.payload if row else {})}
 
     def configure(self, owner, data):
-        if data.get("monitor_scope") and data["monitor_scope"] not in MONITOR_SCOPES:
+        if data.get("monitor_scope") and data["monitor_scope"] != "storage_organization" and data["monitor_scope"] not in MONITOR_SCOPES and data["monitor_scope"] not in self.taxonomy(owner):
             raise ReportFormatError("请选择有效的细分类目")
         phrases = list(dict.fromkeys(normalized(value) for value in data["focus"] if normalized(value)))
-        if any(not NICHE_LINK.fullmatch(link) for link in data["poe_urls"]):
+        if any(not (match := NICHE_LINK.fullmatch(link)) or not checked_niche_id(match[1]) for link in data["poe_urls"]):
             raise ReportFormatError("请填写美国 Seller Central 的 POE 细分市场链接")
         data["poe_urls"] = list(dict.fromkeys(data["poe_urls"]))
+        if "clicked_filter" in data:
+            data["clicked_filter"] = data["clicked_filter"].strip()
         stamp = now().isoformat()
         with self.db.write() as tx:
             row = tx.get(SETTINGS, owner)
@@ -117,10 +124,76 @@ class ReportInbox:
         return self.public_settings(owner)
 
     def public_settings(self, owner):
-        return _public(self.settings(owner), ("watch_downloads", "api_weekly", "browser_weekly", "browser_poe", "poe_urls", "focus", "monitor_scope"))
+        return _public(self.settings(owner), ("watch_downloads", "api_weekly", "browser_weekly", "browser_poe", "poe_urls", "focus", "monitor_scope", "clicked_filter"))
 
     def planned_focus(self, config):
-        return MONITOR_SCOPES.get(config.get("monitor_scope"), config["focus"])
+        scope = config.get("monitor_scope") or ""
+        if amazon_scope(scope):
+            if scope.startswith("poe:"):
+                node = self.taxonomy(config.get("owner"))[scope]
+                return (normalized(node["en"]),)
+            return () if config.get("clicked_filter") else tuple(config["focus"])
+        return MONITOR_SCOPES.get(scope, config["focus"])
+
+    def taxonomy(self, owner):
+        data = official_nodes()
+        if owner:
+            with self.db.read() as tx:
+                row = tx.get(TAXONOMY, owner)
+            if row:
+                data.update(row.payload["nodes"])
+        return data
+
+    def save_taxonomy(self, owner, changes):
+        stamp = now().isoformat()
+        with self.db.write() as tx:
+            row = tx.get(TAXONOMY, owner)
+            nodes = dict(row.payload["nodes"]) if row else {}
+            nodes.update(changes)
+            if len(nodes) > 1000:
+                raise ReportFormatError("已达到本机类目缓存上限")
+            if row:
+                tx.replace(TAXONOMY, owner, {"nodes": nodes}, expected_revision=row.revision, updated_at=stamp)
+            else:
+                tx.insert(TAXONOMY, owner, {"nodes": nodes}, created_at=stamp)
+
+    async def sync_branch(self, owner, scope):
+        nodes = self.taxonomy(owner)
+        path = trail(nodes, scope)
+        if not path or any(item["kind"] != "browse" for item in path) or len(path) > 8:
+            raise ReportFormatError("请选择需要同步的 Amazon 商品分类")
+        if external_calls_disabled() or not self.sync_guard.acquire(blocking=False):
+            raise ExportPaused("卖家后台正在处理报表，稍后再同步类目")
+        try:
+            value = await seller_central_browser.poe_branch([item["en"] for item in path])
+        finally:
+            self.sync_guard.release()
+        updates = {}
+        for name in value["children"][:120]:
+            if 0 < len(name) <= 120:
+                child = make_node(scope, name)
+                updates[child["id"]] = nodes.get(child["id"], child)
+        # A niche can be returned under multiple browse nodes. Keep the deepest
+        # observed path as its display path, and retain other observed parents.
+        for item in value["niches"]:
+            if not checked_niche_id(item["id"]) or not 0 < len(item["en"]) <= 120:
+                continue
+            key = f"poe:{item['id']}"
+            known = nodes.get(key, {})
+            better = len(path) >= len(trail(nodes, known.get("parent_id")))
+            updates[key] = {**known, "id": key, "parent_id": scope if better else known["parent_id"],
+                            "en": item["en"], "zh": known.get("zh"), "kind": "niche", "niche_id": item["id"],
+                            "also_in": sorted(set(known.get("also_in", [])) | {scope})}
+        raw = value.get("query")
+        if raw:
+            try:
+                selected = json.loads(unquote(raw))[-1]
+                if selected["browseNodeName"] == path[-1]["en"] and re.fullmatch(r"\d+", str(selected["browseNodeId"])):
+                    updates[scope] = {**nodes[scope], "amazon_browse_id": str(selected["browseNodeId"])}
+            except (TypeError, IndexError, KeyError, ValueError):
+                pass
+        self.save_taxonomy(owner, updates)
+        return scope_options(self.taxonomy(owner))
 
     def list_sources(self, *, after=0):
         try:
@@ -162,8 +235,10 @@ class ReportInbox:
             raise ReportFormatError("下载文件不可用或仍在写入，请刷新列表")
         config = self.settings(owner)
         focus = self.planned_focus(config)
-        identity = f"file:{source_id}:{config['monitor_scope']}" if config["monitor_scope"] else f"file:{source_id}"
-        return self._submit(owner, identity, dict(channel="downloads", focus=focus, **selection))
+        clicked = config["clicked_filter"] if selection["kind"] == SEARCH_TERMS else ""
+        identity = f"file:{source_id}:{config['monitor_scope']}:{clicked}" if config["monitor_scope"] or clicked else f"file:{source_id}"
+        return self._submit(owner, identity, dict(channel="downloads", focus=focus, clicked_filter=clicked,
+                            requested_scope=config["monitor_scope"], **selection))
 
     def enqueue_week(self, owner, end, *, scheduled=False):
         if not self.client.is_configured:
@@ -178,16 +253,25 @@ class ReportInbox:
         config = self.settings(owner)
         start, end = latest_ready_week()
         if kind == SEARCH_TERMS:
-            term = term or self.planned_focus(config)[0]
-            return [self._submit(owner, f"browser-week:{start}:{end}:{term}", dict(channel="browser_weekly",
-                name=f"Search Terms · {term} · {end}.csv", focus=[term], period_start=start, period_end=end,
-                require_scope=True, scheduled=scheduled))]
+            term = term if term is not None else next(iter(self.planned_focus(config)), "")
+            clicked = config["clicked_filter"]
+            label = " · ".join(filter(None, (term, clicked)))
+            identity = f"browser-week:{start}:{end}:{term}" + (f":{clicked}" if clicked else "")
+            return [self._submit(owner, identity, dict(channel="browser_weekly",
+                name=f"Search Terms · {label} · {end}.csv", focus=[term] if term else [], period_start=start, period_end=end,
+                requested_scope=config["monitor_scope"], clicked_filter=clicked, require_scope=True, scheduled=scheduled))]
         urls = config["poe_urls"]
-        if config["monitor_scope"] and "cable management" not in self.planned_focus(config):
+        scopes = self.taxonomy(owner)
+        scope = config["monitor_scope"]
+        if amazon_scope(scope):
+            niches = [node["niche_id"] for node in scopes.values() if node["kind"] == "niche" and (
+                scope in {part["id"] for part in trail(scopes, node["id"])} or scope in node.get("also_in", []))]
+            urls = [f"https://sellercentral.amazon.com/opportunity-explorer/explore/niche/{identity}/search-queries" for identity in niches[:3]]
+        elif scope and "cable management" not in self.planned_focus(config):
             urls = [url for url in urls if url != POE_CABLE_URL]
         return [self._submit(owner, f"browser-poe:{end}:{NICHE_LINK.fullmatch(url)[1]}", dict(channel="browser_poe",
                 name=f"POE · {NICHE_LINK.fullmatch(url)[1][:8]} · {end}.csv", niche_id=NICHE_LINK.fullmatch(url)[1],
-                focus=[], period_end=end, scheduled=scheduled)) for url in urls]
+                focus=[], period_end=end, scheduled=scheduled, requested_scope=scope)) for url in urls]
 
     def retry(self, owner, job_id):
         with self.db.write() as tx:
@@ -204,7 +288,8 @@ class ReportInbox:
         with self.db.read() as tx:
             jobs = tx.list_fields(JOBS, tuple(f"$.{key}" for key in PUBLIC_JOBS), where={"$.owner": owner}, limit=20)
             reports = tx.list_fields(REPORTS, tuple(f"$.{key}" for key in PUBLIC_REPORTS), where={"$.owner": owner}, limit=16)
-        return {"settings": self.public_settings(owner), "scopes": scope_options(), "inbox_path": str(self.downloads),
+        return {"settings": self.public_settings(owner), "scopes": scope_options(self.taxonomy(owner)), "inbox_path": str(self.downloads),
+                "aba_categories": [{"en": en, "zh": zh} for en, zh in ABA_CATEGORIES.items()],
                 "storage": {"weekly_limit": WEEKLY_BYTES, "weekly_used": WEEKLY_BYTES - self.weekly_remaining(owner),
                             "original_limit": ARCHIVE_BYTES, "original_days": ORIGINAL_DAYS,
                             "structured_weeks": STRUCTURED_WEEKS},
@@ -216,7 +301,7 @@ class ReportInbox:
         with self.db.read() as tx:
             row = tx.get(REPORTS, report_id)
         if row and row.payload["owner"] == owner:
-            return row.payload if "categories" in row.payload else tag_report(row.payload, self.anchors(owner))
+            return row.payload if "categories" in row.payload else tag_report(row.payload, self.anchors(owner), self.taxonomy(owner))
         return None
 
     def archive_list(self, owner, scope, offset):
@@ -224,18 +309,69 @@ class ReportInbox:
             rows = tx.list_fields(REPORTS, tuple(f"$.{key}" for key in PUBLIC_REPORTS),
                                   where={"$.owner": owner}, limit=1024)
         entries = [dict(zip(PUBLIC_REPORTS, row[1:])) for row in rows]
+        nodes = self.taxonomy(owner)
+        for entry in entries:
+            entry["categories"] = [scope_labels(category["niche"]["id"], nodes)
+                                   for category in json.loads(entry["categories"] or "[]")]
         if scope:
-            entries = [entry for entry in entries if any(matches_scope(category, scope)
-                       for category in json.loads(entry["categories"] or "[]"))]
-        for entry in entries[offset:offset + 24]:
-            entry["categories"] = json.loads(entry["categories"] or "[]")
+            entries = [entry for entry in entries if any(matches_scope(category, scope) for category in entry["categories"])]
         return {"reports": entries[offset:offset + 24], "total": len(entries)}
+
+    def category_summary(self, owner, scope):
+        nodes = self.taxonomy(owner)
+        sort_week = latest_ready_week()[1]
+        first = (date.fromisoformat(sort_week) - timedelta(weeks=7)).isoformat()
+        with self.db.read() as tx:
+            rows = tx.list_fields(REPORTS, ("$.kind", "$.niche", "$.period_end", "$.facts", "$.filter_verified"),
+                                  where={"$.owner": owner, "$.marketplace": "US"}, limit=128)
+        words = {}
+        periods = set()
+        for _, kind, niche, end, raw, _ in sorted(rows, key=lambda row: not row[5]):
+            if not raw or not end or end < first:
+                continue
+            for fact in json.loads(raw):
+                category = term_category(fact, niche=niche, nodes=nodes)
+                if not matches_scope(category, scope):
+                    continue
+                key = normalized(fact["keyword"])
+                item = words.setdefault(key, {"keyword": fact["keyword"], "category": category, "ranks": {}, "poe": None})
+                if kind == SEARCH_TERMS and end <= sort_week and (rank := fact.get("frequency_rank")):
+                    item["ranks"].setdefault(end, rank)
+                    periods.add(end)
+                elif kind == POE and fact.get("search_volume") is not None and (not item["poe"] or item["poe"]["date"] < end):
+                    item["poe"] = {"date": end, "search_volume": fact["search_volume"], "growth90": fact.get("growth90")}
+        counts = dict(rising=0, falling=0, stable=0, insufficient=0)
+        emerging, impacts = [], []
+        for value in words.values():
+            trend = trend_summary(value.pop("ranks"), sort_week)
+            counts[trend["status"]] += 1
+            if trend["status"] == "rising":
+                emerging.append({**value, "trend": trend})
+            if value["poe"]:
+                impacts.append(value)
+        options = scope_options(nodes)
+        children = [item for item in options if item.get("parent_id") == (scope or None)]
+        return {"scope": scope_labels(scope, nodes) if scope else None, "children": children, "periods": sorted(periods),
+                "terms": len(words), "trends": counts,
+                "rising": sorted(emerging, key=lambda row: row["trend"]["recent_rank"])[:6],
+                "poe": sorted(impacts, key=lambda row: row["poe"]["search_volume"], reverse=True)[:6]}
 
     def anchors(self, owner):
         with self.db.read() as tx:
             rows = tx.list_fields(REPORTS, ("$.niche", "$.facts"), where={"$.owner": owner, "$.kind": POE}, limit=20)
         facts = next((json.loads(raw) for _, niche, raw in rows if raw and is_cable_niche(niche)), [])
         return cable_anchors(facts)
+
+    def niche_membership(self, owner, nodes):
+        with self.db.read() as tx:
+            rows = tx.list_fields(REPORTS, ("$.niche_id", "$.facts"), where={"$.owner": owner, "$.kind": POE}, limit=128)
+        by_keyword = {}
+        for _, niche_id, raw in rows:
+            scope = f"poe:{niche_id}"
+            if scope in nodes and raw:
+                for fact in json.loads(raw):
+                    by_keyword.setdefault(normalized(fact["keyword"]), set()).add(scope)
+        return {term: next(iter(scopes)) for term, scopes in by_keyword.items() if len(scopes) == 1}
 
     def source_groups(self, owner, seed="", *, category_scope="", trend=""):
         """Short, reproducible suggestions from the latest selected research reports."""
@@ -252,6 +388,7 @@ class ReportInbox:
                                       if kind == POE and is_cable_niche(niche)), []))
         ranks = {}
         references = {}
+        nodes = self.taxonomy(owner)
         for report_id, kind, _, end, facts, _, _, _ in sorted(recent, key=lambda row: not row[5]):
             if kind == SEARCH_TERMS:
                 for item in facts:
@@ -272,7 +409,7 @@ class ReportInbox:
                 key = normalized(item["keyword"])
                 if key in seen:
                     continue
-                category = term_category(item, niche=niche, anchors=anchors)
+                category = term_category(item, niche=niche, anchors=anchors, nodes=nodes)
                 search_text = (key, normalized(category["keyword_zh"]), normalized(niche))
                 if seed and not any(seed in field for field in search_text):
                     continue
@@ -353,18 +490,22 @@ class ReportInbox:
         self.maintained_on = today
 
     def _commit(self, job, archive, checksum, parsed, *, size=None, state="source_only"):
-        report_id = digest(job["owner"], checksum, *parsed["phrases"])[:32]
+        report_id = digest(job["owner"], checksum, *parsed["phrases"],
+                           *([parsed["clicked_filter"]] if parsed.get("clicked_filter") else []))[:32]
         stamp = now().isoformat()
         anchors = self.anchors(job["owner"])
         if is_cable_niche(parsed.get("niche")):
             anchors |= cable_anchors(parsed["facts"])
-        parsed = tag_report(parsed, anchors)
+        nodes = self.taxonomy(job["owner"])
+        membership = self.niche_membership(job["owner"], nodes) if parsed["kind"] == SEARCH_TERMS else None
+        parsed = tag_report({**parsed, "niche_id": job.get("niche_id"), "requested_scope": job.get("requested_scope")},
+                            anchors, nodes, membership)
         facts = parsed["facts"]
         if archive:
             state, size = "managed", archive.size
         value = dict(**parsed, owner=job["owner"], marketplace="US", source=job["channel"],
                      report_id=report_id, sha256=checksum, size=size, display_name=job["name"],
-                     niche_id=job.get("niche_id"), imported_at=stamp, retained=len(facts), original_state=state,
+                     imported_at=stamp, retained=len(facts), original_state=state,
                      original_expires_at=(now().date() + timedelta(days=ORIGINAL_DAYS)).isoformat() if archive else None,
                      encrypted_original=checksum + ".gcm" if archive else None)
         with self.db.write() as tx:
@@ -381,7 +522,8 @@ class ReportInbox:
     def parse(self, job, binary, expected_week):
         prefix = binary.peek(4)[:4]
         record = parse_report(binary, focus=job.get("focus") or (), expected_week=expected_week,
-                              minimum_scope_share=MINIMUM_BROWSER_SCOPE_SHARE if job.get("require_scope") else None)
+                              minimum_scope_share=MINIMUM_BROWSER_SCOPE_SHARE if job.get("require_scope") else None,
+                              clicked_filter=job.get("clicked_filter", ""))
         record["original_suffix"] = ".json.gz" if prefix.startswith(b"\x1f\x8b") else (
             ".json" if prefix.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"{") else ".csv")
         return record
@@ -548,29 +690,34 @@ class ReportInbox:
             settings = tx.list(SETTINGS)
         _start, end = latest_ready_week()
         for row in settings:
-            policy = row.payload
+            policy = {"owner": row.id, **row.payload}
             remaining = self.weekly_remaining(row.id)
             if not remaining:
                 continue
             if policy.get("watch_downloads"):
                 for source in self.list_sources(after=policy["watch_from"]):
                     if source["size"] <= remaining:
+                        clicked = policy.get("clicked_filter", "") if source["kind"] == SEARCH_TERMS else ""
                         self._submit(row.id, f"file:{source['source_id']}", dict(channel="downloads", scheduled=True,
-                                     focus=self.planned_focus(policy), **source))
+                                     focus=self.planned_focus(policy), clicked_filter=clicked,
+                                     requested_scope=policy.get("monitor_scope"), **source))
             if external_calls_disabled():
                 continue
             if policy.get("browser_poe"):
                 self.enqueue_browser(row.id, POE, scheduled=True)
             with self.db.read() as tx:
-                current = tx.list_fields(REPORTS, ("$.covered_phrases", "$.facts"),
+                current = tx.list_fields(REPORTS, ("$.covered_phrases", "$.facts", "$.clicked_filter"),
                     where={"$.owner": row.id, "$.kind": SEARCH_TERMS, "$.period_end": end}, limit=32)
                 jobs = tx.list_fields(JOBS, ("$.status",),
                     where={"$.owner": row.id, "$.channel": "browser_weekly", "$.period_end": end}, limit=4)
-            covered = {term for _, phrases, _ in current for term in json.loads(phrases or "[]")}
+            clicked = policy.get("clicked_filter")
+            if clicked:
+                current = [entry for entry in current if entry[3] == clicked]
+            covered = {term for _, phrases, _, _ in current for term in json.loads(phrases or "[]")}
             focus = self.planned_focus(policy)
-            observed = [normalized(fact["keyword"]) for _, _, facts in current for fact in json.loads(facts or "[]")]
-            need = next((term for term in focus if term not in covered and not any(term in word for word in observed)), None)
-            if not need:
+            observed = [normalized(fact["keyword"]) for _, _, facts, _ in current for fact in json.loads(facts or "[]")]
+            need = next((term for term in focus if term not in covered and not any(term in word for word in observed)), "" if clicked and not current else None)
+            if need is None:
                 continue
             if policy.get("browser_weekly"):
                 if len(jobs) < 3 and all(status == "finished" for _, status in jobs):
@@ -598,7 +745,13 @@ class ReportInbox:
             elif job["channel"] == "api":
                 await self._api(job)
             else:
-                await self._browser(job)
+                if not self.sync_guard.acquire(blocking=False):
+                    self.update(job, status="waiting", next_check=(now() + timedelta(seconds=10)).isoformat())
+                    return
+                try:
+                    await self._browser(job)
+                finally:
+                    self.sync_guard.release()
         except RuntimeDenied as exc:
             self.update(job, status="blocked", error=str(exc))
         except ExportPaused as exc:

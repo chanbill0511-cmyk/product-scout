@@ -15,6 +15,7 @@ from urllib.parse import urlencode, urlsplit
 import websockets
 
 from app.services.amazon_report_parser import ReportFormatError, normalized
+from app.services.amazon_report_taxonomy import checked_niche_id
 
 SELLER = "https://sellercentral.amazon.com"
 ANALYTICS = SELLER + "/brand-analytics/dashboard/top-search-terms"
@@ -261,7 +262,7 @@ class SellerCentralBrowser:
                         await control.call("Browser.setDownloadBehavior", {"behavior":"default"})
 
     async def poe(self, control, folder, niche):
-        if not re.fullmatch(r"[0-9a-f]{32}", niche):
+        if not checked_niche_id(niche):
             raise ExportPaused("请填写 POE 细分市场的有效链接")
         page, session = await control.page(POE_URL.format(niche=niche))
         try:
@@ -276,8 +277,61 @@ class SellerCentralBrowser:
         finally:
             await control.call("Target.closeTarget", {"targetId": page})
 
+    async def poe_branch(self, path):
+        async with self.connection() as control:
+            page, session = await control.page(SELLER + "/opportunity-explorer/explore/search?search_type=KEYWORD")
+            try:
+                await control.call("Page.bringToFront", session=session)
+                await control.wait_ui(session, "return action(elements,['按分类查找机会','Browse by category','Browse opportunities by category']);")
+                last = []
+                for name in path:
+                    last = await control.wait_ui(session, """
+                        const options=elements.filter(el=>el.matches('[role=option]')&&visible(el));
+                        const match=options.find(el=>label(el)===data);
+                        if (!match) return false;
+                        const previous=options.map(label);
+                        match.click(); return previous;
+                        """, name)
+                following = await control.wait_ui(session, """
+                    const names=elements.filter(el=>el.matches('[role=option]')&&visible(el)).map(label);
+                    return names.length && names.some(name=>!data.includes(name)) ? names : false;
+                    """, last, seconds=4, required=False) or []
+                view = await control.wait_ui(session, "return button(elements,['查看商品分类','View product category','View category']);")
+                await control.click(session, view)
+                result = await control.wait_ui(session, """
+                    const title=elements.filter(e=>e.matches('h1,h2,h3,[role=heading]')&&visible(e)).map(label);
+                    if (!title.some(value=>value.includes(data) && /美国商城|United States|US store/.test(value))) return false;
+                    const rows=elements.filter(e=>e.matches('tr,[role=row]')&&visible(e));
+                    const links=rows.map(row=>elements.find(e=>e.matches('a[href*="/explore/niche/"]')&&within(e,row)&&visible(e)&&label(e)));
+                    const niches=links.filter(Boolean).slice(0,25).map(a=>({en:label(a), id:new URL(a.href).pathname.split('/')[4]}));
+                    if (!niches.length && !/未找到|No results|No niches/i.test(text)) return false;
+                    return {niches,query:new URLSearchParams(location.search).get('browsenodes')};
+                    """, path[-1], seconds=40)
+                return {**result, "children": following}
+            finally:
+                await control.call("Target.closeTarget", {"targetId": page})
+
+    async def select_clicked_category(self, control, session, category):
+        picker = """
+          const ddl=elements.find(el=>el.matches('kat-dropdown')&&visible(el)&&/^(点击量最高的分类|Top Clicked Categor)/i.test(label(el.parentElement)));
+          if (!ddl) return false;
+        """
+        start = await control.wait_ui(session, picker + """
+          const b=elements.find(el=>within(el,ddl)&&el.matches('button,[role=combobox]')&&visible(el));
+          return point(b||ddl);
+          """)
+        await control.click(session, start)
+        option = await control.wait_ui(session, picker + """
+          const choice=elements.find(el=>within(el,ddl)&&el.matches('option,kat-option,[role=option]')&&visible(el)&&label(el)===data);
+          return point(choice);
+          """, category)
+        await control.click(session, option)
+        return await control.wait_ui(session, picker + "return ddl.value && elements.some(e=>within(e,ddl)&&visible(e)&&label(e)===data) ? ddl.value : false;", category)
+
     async def search_terms(self, control, folder, job, checkpoint):
-        end, start, term = job["period_end"], job["period_start"], job["focus"][0]
+        end, start = job["period_end"], job["period_start"]
+        term = next(iter(job["focus"]), "")
+        clicked_category = job.get("clicked_filter")
         dates = [start.replace("-", "/"), end.replace("-", "/"), start, end]
         matcher = r"""
 const signature = el => {
@@ -314,14 +368,20 @@ const rows = elements.filter(el => el.matches('tr,[role=row]') && visible(el)
                       box.focus(); box.select();
                       return true;
                       """, end, seconds=50)
-                    await control.call("Input.insertText", {"text": term}, session)
+                    if term:
+                        await control.call("Input.insertText", {"text": term}, session)
+                    selected = await self.select_clicked_category(control, session, clicked_category) if clicked_category else None
                     refine = await control.wait_ui(session, "return button(elements, ['细化结果','Refine results','Refine Results']);")
                     await control.click(session, refine)
                     await control.wait_ui(session, """
                       const shown = elements.filter(el=>el.matches('a[href*="amazon.com/s?"]') && visible(el));
                       const terms = shown.map(el=>new URL(el.href).searchParams.get('k'));
-                      return terms.length > 0 && terms.every(term=>term && term.toLowerCase().includes(data));
-                      """, normalized(term), seconds=50)
+                      const ddl=elements.find(el=>el.matches('kat-dropdown')&&visible(el)&&/^(点击量最高的分类|Top Clicked Categor)/i.test(label(el.parentElement)));
+                      if (!data[1]) return terms.length > 0 && terms.every(term=>term && term.toLowerCase().includes(data[0]));
+                      const tokens=value=>value.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+                      const requested=tokens(data[0]);
+                      return ddl?.value===data[1] && terms.some(term=>term && requested.every(word=>tokens(term).includes(word)));
+                      """, [normalized(term), selected], seconds=50)
                     generate = await control.wait_ui(session, "return button(elements,['生成下载项','Generate Download']);")
                     await control.click(session, generate)
                     confirmation = await control.wait_ui(session, """

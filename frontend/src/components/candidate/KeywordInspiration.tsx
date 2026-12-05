@@ -4,7 +4,8 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { apiRequest } from "@/lib/api";
 import { opportunityError } from "@/lib/useDiscoveryJob";
-import { categoryPath, displayCategory, type CategoryName, type ResearchCategory } from "@/lib/amazonKeywordCategories";
+import { categoryPath, type CategoryName, type ResearchCategory } from "@/lib/amazonKeywordCategories";
+import AmazonCategoryPicker from "@/components/market/AmazonCategoryPicker";
 
 type Source = { asin: string; title?: string; brand?: string; observed_at: string };
 type Evidence = { topic: string; kind: "review" | "return"; entity_id: string;
@@ -45,8 +46,8 @@ type Props = {
 };
 
 export default function KeywordInspiration({initialSeed, revision, disabled, canAppend, onSingle, onGroup, onDraft}: Props) {
-  const [category, setCategory] = useState<Category>("storage_organization");
   const [scope, setScope] = useState("");
+  const category: Category = scope ? "storage_organization" : "recent";
   const [trend, setTrend] = useState("");
   const [scopes, setScopes] = useState<CategoryName[]>([]);
   const [seed, setSeed] = useState(initialSeed);
@@ -55,6 +56,11 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
+
+  useEffect(() => {
+    const next = new URLSearchParams(window.location.search).get("category_scope");
+    if (next) setScope(next.slice(0, 80));
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -75,21 +81,8 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
         <p className="mt-0.5 text-xs text-slate-600">来自美国站报表与目录样本</p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <Link className="btn-light" href="/data-import#amazon-reports">报表</Link>
+        <Link className="btn-light" href={`/data-import?${new URLSearchParams({category_scope:scope})}#amazon-reports`}>类目汇总与报表</Link>
         {seed && <button type="button" className="btn-light" onClick={() => { setSeed(""); setSelected([]); }}>查看整个范围</button>}
-        <label className="flex items-center gap-2 whitespace-nowrap text-sm">范围
-          <select className="field w-auto max-w-full" value={scope || category} onChange={event => {
-            const selectedScope = event.target.value;
-            if (selectedScope === "storage_organization" || selectedScope === "recent") {
-              setCategory(selectedScope); setScope("");
-            } else setScope(selectedScope);
-            setSelected([]);
-          }}>
-            <option value="storage_organization">收纳与整理 / Storage &amp; Organization</option>
-            <option value="recent">最近研究</option>
-            {scopes.map(item => <option key={item.id} value={item.id}>{displayCategory(item)}</option>)}
-          </select>
-        </label>
         <label className="flex items-center gap-2 text-sm">趋势
           <select className="field w-auto" value={trend} onChange={event => { setTrend(event.target.value); setSelected([]); }}>
             <option value="">全部</option>
@@ -98,6 +91,8 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
         </label>
       </div>
     </div>
+    <div className="px-4 pb-3"><AmazonCategoryPicker options={scopes} value={scope} label="Amazon 类目"
+      onChange={value => { setScope(value); setSelected([]); }} /></div>
     <label className="flex flex-wrap items-center gap-2 px-4 pb-2 text-sm">筛选关键词
       <input type="search" className="field max-w-72" value={seed} maxLength={200}
         placeholder="买家原词或中文释义" onChange={event => { setSeed(event.target.value); setSelected([]); }} />

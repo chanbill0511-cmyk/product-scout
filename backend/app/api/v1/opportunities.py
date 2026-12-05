@@ -82,16 +82,17 @@ def discover_keyword_inspiration(
 ):
     value = keyword_inspiration(opportunity_discovery_jobs.db, str(owner.id), category, keyword,
                                 feedback_loader=amazon_official_evidence_service.historical_us_topics)
+    nodes = report_inbox.taxonomy(str(owner.id))
     report_groups = report_inbox.source_groups(str(owner.id), keyword, category_scope=category_scope, trend=trend)
     catalog_groups = []
     if not trend:
         for group in value["groups"]:
-            terms = [{**term, "category": term_category(term)} for term in group["terms"]]
+            terms = [{**term, "category": term_category(term, nodes=nodes)} for term in group["terms"]]
             terms = [term for term in terms if matches_scope(term["category"], category_scope)]
             if terms:
                 catalog_groups.append({**group, "terms": terms})
     value["groups"] = report_groups + catalog_groups
-    value["scopes"] = scope_options()
+    value["scopes"] = scope_options(nodes)
     return APIResponse(data=value, source="real")
 
 

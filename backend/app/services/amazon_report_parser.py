@@ -33,6 +33,8 @@ HEADERS = {
     "conversion": ("搜索转化率(过去 360 天)", "search conversion rate (past 360 days)"),
     "department": ("department name", "报告类目"),
     "clicked_category": ("点击量最高的分类", "top clicked category #1"),
+    "clicked_category2": ("点击量第二的分类", "top clicked category #2"),
+    "clicked_category3": ("点击量第 3 的分类", "点击量第三的分类", "top clicked category #3"),
 }
 for index, chinese in enumerate(("最高", "第二", "第三"), 1):
     HEADERS[f"asin{index}"] = (f"点击率最高的商品{index} (asin)", f"点击率最高的商品{index}(asin)",
@@ -170,7 +172,10 @@ def parse_csv(binary, expected_week):
                     products.append(dict(asin=asin, click_rank=i,
                         click_share=number(get(f"click{i}"), percent_points=kind == SEARCH_TERMS, ratio=True),
                         conversion_share=number(get(f"conv{i}"), percent_points=kind == SEARCH_TERMS, ratio=True)))
-            result = dict(keyword=term, row=line, products=products, department=get("department")[:100] or None, clicked_category=get("clicked_category")[:100] or None)
+            clicked = [name[:120] for key in ("clicked_category", "clicked_category2", "clicked_category3")
+                       if (name := get(key)) and name != "-"]
+            result = dict(keyword=term, row=line, products=products, department=get("department")[:100] or None,
+                          clicked_category=get("clicked_category")[:100] or None, clicked_categories=clicked)
             if kind == POE:
                 result.update(search_volume=number(get("volume"), integer=True), growth90=number(get("growth90")),
                               growth180=number(get("growth180")), click_share=number(get("click"), ratio=True),
@@ -222,7 +227,7 @@ def json_entries(binary, metadata, expected_week):
     metadata.update(period_start=start, period_end=end)
 
 
-def parse_report(binary, *, focus=(), expected_week=None, minimum_scope_share=None):
+def parse_report(binary, *, focus=(), expected_week=None, minimum_scope_share=None, clicked_filter=""):
     stream, prefix = report_reader(binary)
     if prefix.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"{"):
         if prefix.startswith(b"\xef\xbb\xbf"):
@@ -233,8 +238,11 @@ def parse_report(binary, *, focus=(), expected_week=None, minimum_scope_share=No
         metadata, entries = parse_csv(stream, expected_week)
     phrases = sorted({normalized(word) for word in focus if normalized(word)}) if metadata["kind"] == SEARCH_TERMS else []
     matcher = re.compile("|".join(re.escape(word) for word in phrases)) if phrases else None
+    category = normalized(clicked_filter)
+    tokens = re.compile(r"[^\W_]+", re.UNICODE)
+    query_tokens = [set(tokens.findall(word)) for word in phrases] if category else []
     facts = {}
-    total = valid = matched = 0
+    total = valid = matched = category_matches = 0
 
     def order(fact):
         return fact.get("frequency_rank") or math.inf, fact["row"]
@@ -246,8 +254,13 @@ def parse_report(binary, *, focus=(), expected_week=None, minimum_scope_share=No
         if not fact:
             continue
         valid += 1
-        if metadata["kind"] == SEARCH_TERMS and matcher and not matcher.search(normalized(fact["keyword"])):
+        if category and category not in {normalized(value) for value in fact.get("clicked_categories", [])}:
             continue
+        category_matches += 1
+        term = normalized(fact["keyword"])
+        if metadata["kind"] == SEARCH_TERMS and matcher and not matcher.search(term):
+            if not query_tokens or not any(words.issubset(set(tokens.findall(term))) for words in query_tokens):
+                continue
         matched += 1
         key = normalized(fact["keyword"]), fact.get("department") or ""
         prior = facts.get(key)
@@ -264,10 +277,12 @@ def parse_report(binary, *, focus=(), expected_week=None, minimum_scope_share=No
             facts = dict(sorted(facts.items(), key=lambda item: order(item[1]))[:MAX_FACTS])
     if total and not valid:
         raise ReportFormatError("报表没有可识别的搜索词")
-    if minimum_scope_share is not None and (not matcher or not valid or matched / valid < minimum_scope_share):
+    eligible = category_matches if category else matched
+    if minimum_scope_share is not None and (not (matcher or category) or not valid or not matched or eligible / valid < minimum_scope_share):
         raise ReportFormatError("下载文件含过多筛选范围外关键词，已暂停此下载方案")
     selected = sorted(facts.values(), key=order)[:MAX_FACTS]
     selected_terms = [normalized(fact["keyword"]) for fact in selected]
     covered = [phrase for phrase in phrases if any(phrase in term for term in selected_terms)]
     return {**metadata, "rows": total, "valid_rows": valid, "matched_rows": matched, "phrases": phrases,
-            "filter_verified": minimum_scope_share is not None, "facts": selected, "covered_phrases": covered}
+            "filter_verified": minimum_scope_share is not None, "facts": selected, "covered_phrases": covered,
+            **({"clicked_filter": clicked_filter} if category else {})}

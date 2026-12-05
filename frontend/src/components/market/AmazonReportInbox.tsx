@@ -2,21 +2,27 @@
 
 import { useEffect, useState } from "react";
 import { apiRequest, ApiError } from "@/lib/api";
-import { categoryPath, displayCategory, type CategoryName, type ResearchCategory } from "@/lib/amazonKeywordCategories";
+import { categoryPath, type CategoryName, type ResearchCategory } from "@/lib/amazonKeywordCategories";
+import AmazonCategoryPicker from "@/components/market/AmazonCategoryPicker";
+import Link from "next/link";
 
 type Settings = {
   watch_downloads: boolean; api_weekly: boolean; browser_poe: boolean; browser_weekly: boolean;
-  focus: string[]; poe_urls: string[]; monitor_scope: string;
+  focus: string[]; poe_urls: string[]; monitor_scope: string; clicked_filter: string;
 };
 type Download = { source_id: string; name: string; kind: string; size: number };
 type Job = { job_id: string; channel: string; name: string; status: string; error?: string; report_id?: string };
 type Report = { report_id: string; kind: string; display_name: string; niche?: string; size: number;
   period_start?: string; period_end: string; rows: number; retained: number; filter_verified: boolean;
-  original_state?: string };
+  original_state?: string; clicked_filter?: string };
 type Fact = { keyword: string; row: number; frequency_rank?: number; search_volume?: number;
-  products: {asin: string; click_rank?: number}[]; category?: ResearchCategory };
+  products: {asin: string; click_rank?: number}[]; category?: ResearchCategory; clicked_categories?: string[] };
 type Inbox = { settings: Settings; inbox_path: string; sources: Download[]; jobs: Job[]; reports: Report[]; week: string[];
-  scopes: CategoryName[]; storage: {weekly_limit: number; weekly_used: number; original_limit: number; original_days: number; structured_weeks: number} };
+  scopes: CategoryName[]; aba_categories: {en: string; zh: string}[];
+  storage: {weekly_limit: number; weekly_used: number; original_limit: number; original_days: number; structured_weeks: number} };
+type Summary = {periods: string[]; terms: number; trends: {rising: number; falling: number; stable: number; insufficient: number};
+  rising: {keyword: string; trend: {prior_rank: number; recent_rank: number}}[];
+  poe: {keyword: string; poe: {search_volume: number; growth90: number | null; date: string}}[] };
 const path = "/api/v1/amazon-reports";
 const statusLabels: Record<string,string> = {queued:"待处理",working:"处理中",waiting:"等待 Amazon",
   finished:"已入库",blocked:"待处理授权或导出",failed:"处理失败"};
@@ -39,6 +45,8 @@ export default function AmazonReportInbox() {
   const [archiveScope, setArchiveScope] = useState("");
   const [archiveOffset, setArchiveOffset] = useState(0);
   const [archivePage, setArchivePage] = useState<{reports: Report[]; total: number}>();
+  const [summary, setSummary] = useState<Summary>();
+  const [zh, setZh] = useState("");
   const [detail, setDetail] = useState<{report: Report; facts: Fact[]; matched: number}>();
   const archiveRefresh = data?.reports[0]?.report_id;
 
@@ -53,6 +61,7 @@ export default function AmazonReportInbox() {
   useEffect(() => {
     const controller = new AbortController();
     const query = new URLSearchParams(window.location.search);
+    setArchiveScope((query.get("category_scope") ?? "").slice(0, 80));
     const report = query.get("amazon_report");
     if (report && /^[a-f0-9]{32}$/.test(report)) {
       setDetailId(report);
@@ -73,6 +82,14 @@ export default function AmazonReportInbox() {
     return () => controller.abort();
   }, [archiveScope, archiveOffset, archiveRefresh]);
   useEffect(() => {
+    const controller = new AbortController();
+    setSummary(undefined);
+    apiRequest<Summary>(`${path}/summary?${new URLSearchParams({category_scope:archiveScope})}`, {signal:controller.signal})
+      .then(value => { if (!controller.signal.aborted) setSummary(value); })
+      .catch(() => { if (!controller.signal.aborted) setError("暂时无法读取类目汇总"); });
+    return () => controller.abort();
+  }, [archiveScope, archiveRefresh]);
+  useEffect(() => {
     if (!detailId) { setDetail(undefined); return; }
     const controller = new AbortController();
     setDetail(undefined);
@@ -87,9 +104,10 @@ export default function AmazonReportInbox() {
     try {
       const response = await apiRequest<Settings>(path + route, { method,
         ...(payload ? { body: JSON.stringify(payload) } : {}) });
-      if (method === "PUT") setSettings(response);
+      if (route === "/settings") setSettings(response);
       setNotice(action === "browser" ? "请在打开的专用 Chrome 完成 Seller Central 登录。" :
-        method === "PUT" ? "获取设置已保存。" : "报表请求已提交，进度会在下方更新。");
+        route === "/taxonomy/sync" ? "已同步当前 POE 类目的子类目和首批细分市场。" :
+        method === "PUT" ? "设置已保存。" : "报表请求已提交，进度会在下方更新。");
       await read();
     } catch (failure) {
       const message = failure instanceof ApiError ? (failure.detail as {detail?: {message?: string}})?.detail?.message : undefined;
@@ -97,6 +115,7 @@ export default function AmazonReportInbox() {
     } finally { setBusy(""); }
   }
   const week = data?.week[1];
+  const scopeNode = data?.scopes?.find(node => node.id === draft?.monitor_scope);
   return <section id="amazon-reports" className="space-y-4 rounded-xl border border-teal-200 bg-white p-4">
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div><h3 className="text-lg font-semibold">Amazon 报表</h3>
@@ -121,11 +140,20 @@ export default function AmazonReportInbox() {
             <label key={key} className="flex items-center gap-2"><input type="checkbox" checked={draft[key]}
               onChange={event => setDraft({...draft,[key]:event.target.checked})}/>{label}</label>)}
         </div>
-        <label className="block text-sm">监测细分类目
-          <select className="field mt-1" value={draft.monitor_scope ?? ""} onChange={event => setDraft({...draft,monitor_scope:event.target.value})}>
-            <option value="">自定义研究词</option>
-            {data?.scopes?.map(item => <option key={item.id} value={item.id}>{displayCategory(item)}</option>)}
-          </select>
+        <AmazonCategoryPicker options={data?.scopes ?? []} value={draft.monitor_scope ?? ""} label="监测类目"
+          emptyLabel="自定义研究词" onChange={scope => { setDraft({...draft,monitor_scope:scope}); setZh(""); }} />
+        {scopeNode?.kind === "browse" && <button type="button" className="btn-light" disabled={!!busy}
+          onClick={() => void submit("sync", "/taxonomy/sync", {scope:scopeNode.id})}>同步 POE 子类目和细分市场</button>}
+        {scopeNode && !scopeNode.zh && <label className="flex flex-wrap items-end gap-2 text-sm">中文名称
+          <input className="field max-w-64" value={zh} maxLength={120} onChange={event=>setZh(event.target.value)} />
+          <button type="button" className="btn-light" disabled={!!busy || !zh.trim()}
+            onClick={()=>void submit("label", "/taxonomy/label", {scope:scopeNode.id,name_zh:zh.trim()}, "PUT")}>保存中文</button>
+        </label>}
+        <label className="block text-sm">Search Terms 最高点击分类
+          <input className="field mt-1" list="aba-click-categories" maxLength={120} placeholder="使用卖家后台的原始英文项，例如 Wireless"
+            value={draft.clicked_filter ?? ""} onChange={event=>setDraft({...draft,clicked_filter:event.target.value})} />
+          <datalist id="aba-click-categories">{data?.aba_categories?.map(item => <option key={item.en} value={item.en} label={`${item.zh} / ${item.en}`} />)}</datalist>
+          <span className="mt-1 block text-xs text-slate-600">这个筛选项按 Amazon 搜索词报表的点击分类取数。归档仍沿用上面的 POE 商品类目路径。</span>
         </label>
         <div className="grid gap-3 lg:grid-cols-2">
           <label className="text-sm">自定义研究词（每行一个）
@@ -140,7 +168,7 @@ export default function AmazonReportInbox() {
       </form>
     </details>}
     <div className="flex flex-wrap gap-2">
-      <button type="button" className="btn-light" disabled={!!busy || !data?.settings.poe_urls.length}
+      <button type="button" className="btn-light" disabled={!!busy || !data}
         onClick={() => void submit("poe", "/browser/download", {kind:"poe"})}>下载 POE</button>
       <button type="button" className="btn-light" disabled={!!busy || !week}
         onClick={() => void submit("weekly", "/browser/download", {kind:"search_terms"})}>下载筛选周报</button>
@@ -171,12 +199,24 @@ export default function AmazonReportInbox() {
     </div>}
     {archivePage && <div>
       <h4 className="mb-1 font-medium">已归档报告</h4>
-      <label className="block text-sm">归档类目
-        <select className="field mt-1" value={archiveScope} onChange={event => { setArchiveScope(event.target.value); setArchiveOffset(0); setDetailId(""); }}>
-          <option value="">全部类目</option><option value="storage_organization">收纳与整理 / Storage &amp; Organization</option>
-          {data?.scopes?.map(item => <option key={item.id} value={item.id}>{displayCategory(item)}</option>)}
-        </select>
-      </label>
+      <AmazonCategoryPicker options={data?.scopes ?? []} value={archiveScope} label="归档与汇总类目"
+        onChange={scope => { setArchiveScope(scope); setArchiveOffset(0); setDetailId(""); }} />
+      {summary && <div className="my-3 space-y-2 rounded-md border border-teal-100 bg-teal-50/40 p-3 text-sm">
+        <h5 className="font-semibold">类目趋势汇总</h5>
+        {summary.terms ? <>
+          <p>{summary.terms} 个买家原词 · {summary.periods.length} 个有效周</p>
+          <p>排名上升 {summary.trends.rising} · 下降 {summary.trends.falling} · 持平 {summary.trends.stable} · 样本不足 {summary.trends.insufficient}</p>
+          {summary.rising.length > 0 && <ul className="divide-y divide-teal-100" aria-label="排名上升的搜索词">{summary.rising.map(term => <li key={term.keyword} className="flex flex-wrap justify-between gap-2 py-1">
+            <Link className="text-teal-800 underline" href={`/opportunities?${new URLSearchParams({keyword:term.keyword,category_scope:archiveScope})}`}>{term.keyword}</Link>
+            <span>前 4 周 #{term.trend.prior_rank.toLocaleString()} → 近 4 周 #{term.trend.recent_rank.toLocaleString()}</span>
+          </li>)}</ul>}
+          {summary.poe.length > 0 && <ul className="divide-y divide-teal-100" aria-label="POE 需求样本">{summary.poe.map(term => <li key={term.keyword} className="flex flex-wrap justify-between gap-2 py-1">
+            <Link className="text-teal-800 underline" href={`/opportunities?${new URLSearchParams({keyword:term.keyword,category_scope:archiveScope})}`}>{term.keyword}</Link>
+            <span>POE · 360 天 {term.poe.search_volume.toLocaleString()} 次
+              {term.poe.growth90 != null && ` · 90 天增长 ${(term.poe.growth90 * 100).toFixed(1)}%`} · {term.poe.date}</span>
+          </li>)}</ul>}
+        </> : <p>这个类目暂无已归档的关键词数据。</p>}
+      </div>}
       {archivePage.total === 0 && <p className="py-2 text-sm text-slate-600">当前类目没有归档记录。</p>}
       <ul className="divide-y divide-slate-200">{archivePage.reports.map(item=><li key={item.report_id}
         className="flex flex-wrap items-center justify-between gap-2 py-2">
@@ -185,6 +225,7 @@ export default function AmazonReportInbox() {
             {item.filter_verified ? " · 筛选范围已核验" : ""}</span>
           {item.original_state && item.original_state !== "managed" && <span className="ml-2 text-slate-600">
             {item.original_state === "source_only" ? "原件在收件箱" : item.original_state === "expired" ? "原件保留期已结束" : "结构化记录"}</span>}
+          {item.clicked_filter && <span className="block text-xs text-slate-600">Amazon 最高点击分类筛选 · {item.clicked_filter}</span>}
         </div>
         <button type="button" className="btn-light" aria-expanded={detailId===item.report_id}
           onClick={() => {setDetailId(detailId===item.report_id?"":item.report_id);setKeyword("");}}>查看搜索词</button>
@@ -202,7 +243,8 @@ export default function AmazonReportInbox() {
         <ul className="max-h-72 divide-y divide-slate-100 overflow-auto">
           {detail.facts.map(fact => <li key={fact.row} className="flex flex-wrap justify-between gap-2 py-2 text-sm">
             <span className="break-words">{fact.keyword}{fact.category?.keyword_zh && ` · ${fact.category.keyword_zh}`}
-              {fact.category && <span className="block text-xs font-medium text-teal-900">{categoryPath(fact.category)}</span>}</span>
+              {fact.category && <span className="block text-xs font-medium text-teal-900">{categoryPath(fact.category)}</span>}
+              {!!fact.clicked_categories?.length && <span className="block text-xs text-slate-600">Amazon 点击分类 · {fact.clicked_categories.join(" / ")}</span>}</span>
             <span className="text-slate-600">{fact.search_volume != null ? `过去 360 天 ${fact.search_volume.toLocaleString()} 次` :
               fact.frequency_rank != null ? `搜索频率排名 #${fact.frequency_rank}` : ""} · 来源第 {fact.row} 行</span>
           </li>)}
