@@ -73,12 +73,17 @@ class ExportPaused(ReportFormatError):
     pass
 
 
+class DownloadBudgetExceeded(ExportPaused):
+    pass
+
+
 class DevTools:
     def __init__(self, socket):
         self.socket = socket
         self.sequence = 0
         self.events = []
         self.page_openers = {}
+        self.download_limit = DOWNLOAD_LIMIT
 
     async def message(self, timeout=10):
         message = json.loads(await asyncio.wait_for(self.socket.recv(), timeout))
@@ -169,14 +174,14 @@ class DevTools:
                     and await self.download_origin(params, frame_id, opener)):
                 download = params.get("guid")
             elif download and event.get("method") == "Browser.downloadProgress" and params.get("guid") == download:
-                if max(params.get("receivedBytes", 0), params.get("totalBytes", 0)) > DOWNLOAD_LIMIT:
+                if max(params.get("receivedBytes", 0), params.get("totalBytes", 0)) > self.download_limit:
                     await self.call("Browser.cancelDownload", {"guid": download})
-                    raise ExportPaused("下载超出 64 MiB，已停止。需要核对 Amazon 是否实际应用筛选")
+                    raise DownloadBudgetExceeded(f"下载超过 {self.download_limit / 1024**2:g} MiB 的剩余配额，已停止")
                 if params.get("state") == "canceled":
                     raise ExportPaused("Amazon 下载未完成，可以重试")
                 if params.get("state") == "completed" and re.fullmatch(r"[a-zA-Z0-9-]+", download or ""):
                     path = folder / download
-                    if path.is_file() and not path.is_symlink() and path.stat().st_size <= DOWNLOAD_LIMIT:
+                    if path.is_file() and not path.is_symlink() and path.stat().st_size <= self.download_limit:
                         return path
         if download:
             with suppress(ExportPaused):

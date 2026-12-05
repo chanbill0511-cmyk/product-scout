@@ -2,18 +2,21 @@
 
 import { useEffect, useState } from "react";
 import { apiRequest, ApiError } from "@/lib/api";
+import { categoryPath, displayCategory, type CategoryName, type ResearchCategory } from "@/lib/amazonKeywordCategories";
 
 type Settings = {
   watch_downloads: boolean; api_weekly: boolean; browser_poe: boolean; browser_weekly: boolean;
-  focus: string[]; poe_urls: string[];
+  focus: string[]; poe_urls: string[]; monitor_scope: string;
 };
 type Download = { source_id: string; name: string; kind: string; size: number };
 type Job = { job_id: string; channel: string; name: string; status: string; error?: string; report_id?: string };
 type Report = { report_id: string; kind: string; display_name: string; niche?: string; size: number;
-  period_start?: string; period_end: string; rows: number; retained: number; filter_verified: boolean };
+  period_start?: string; period_end: string; rows: number; retained: number; filter_verified: boolean;
+  original_state?: string };
 type Fact = { keyword: string; row: number; frequency_rank?: number; search_volume?: number;
-  products: {asin: string; click_rank?: number}[] };
-type Inbox = { settings: Settings; inbox_path: string; sources: Download[]; jobs: Job[]; reports: Report[]; week: string[] };
+  products: {asin: string; click_rank?: number}[]; category?: ResearchCategory };
+type Inbox = { settings: Settings; inbox_path: string; sources: Download[]; jobs: Job[]; reports: Report[]; week: string[];
+  scopes: CategoryName[]; storage: {weekly_limit: number; weekly_used: number; original_limit: number; original_days: number; structured_weeks: number} };
 const path = "/api/v1/amazon-reports";
 const statusLabels: Record<string,string> = {queued:"待处理",working:"处理中",waiting:"等待 Amazon",
   finished:"已入库",blocked:"待处理授权或导出",failed:"处理失败"};
@@ -33,7 +36,11 @@ export default function AmazonReportInbox() {
   const [notice, setNotice] = useState("");
   const [detailId, setDetailId] = useState("");
   const [keyword, setKeyword] = useState("");
+  const [archiveScope, setArchiveScope] = useState("");
+  const [archiveOffset, setArchiveOffset] = useState(0);
+  const [archivePage, setArchivePage] = useState<{reports: Report[]; total: number}>();
   const [detail, setDetail] = useState<{report: Report; facts: Fact[]; matched: number}>();
+  const archiveRefresh = data?.reports[0]?.report_id;
 
   function setSettings(settings: Settings) {
     setDraft(settings); setFocus(settings.focus.join("\n")); setNiches(settings.poe_urls.join("\n"));
@@ -45,8 +52,12 @@ export default function AmazonReportInbox() {
   }
   useEffect(() => {
     const controller = new AbortController();
-    const report = new URLSearchParams(window.location.search).get("amazon_report");
-    if (report && /^[a-f0-9]{32}$/.test(report)) setDetailId(report);
+    const query = new URLSearchParams(window.location.search);
+    const report = query.get("amazon_report");
+    if (report && /^[a-f0-9]{32}$/.test(report)) {
+      setDetailId(report);
+      setKeyword((query.get("amazon_keyword") ?? "").slice(0, 200));
+    }
     read(controller.signal).then(next => {
       if (!controller.signal.aborted) setSettings(next.settings);
     }).catch(() => { if (!controller.signal.aborted) setError("暂时无法读取 Amazon 报表工作台"); });
@@ -54,14 +65,22 @@ export default function AmazonReportInbox() {
     return () => { controller.abort(); window.clearInterval(id); };
   }, []);
   useEffect(() => {
+    const controller = new AbortController();
+    const query = new URLSearchParams({category_scope:archiveScope, offset:String(archiveOffset)});
+    apiRequest<{reports: Report[]; total: number}>(`${path}/archive?${query}`, {signal:controller.signal})
+      .then(value => { if (!controller.signal.aborted) setArchivePage(value); })
+      .catch(() => { if (!controller.signal.aborted) setError("暂时无法读取分类归档"); });
+    return () => controller.abort();
+  }, [archiveScope, archiveOffset, archiveRefresh]);
+  useEffect(() => {
     if (!detailId) { setDetail(undefined); return; }
     const controller = new AbortController();
     setDetail(undefined);
-    apiRequest<{report: Report; facts: Fact[]; matched: number}>(`${path}/${encodeURIComponent(detailId)}?${new URLSearchParams({keyword})}`,
+    apiRequest<{report: Report; facts: Fact[]; matched: number}>(`${path}/${encodeURIComponent(detailId)}?${new URLSearchParams({keyword,category_scope:archiveScope})}`,
       {signal:controller.signal}).then(value => { if (!controller.signal.aborted) setDetail(value); })
       .catch(() => { if (!controller.signal.aborted) setError("暂时无法读取报表"); });
     return () => controller.abort();
-  }, [detailId, keyword]);
+  }, [detailId, keyword, archiveScope]);
 
   async function submit(action: string, route: string, payload?: object, method = "POST") {
     setBusy(action); setError(""); setNotice("");
@@ -86,6 +105,9 @@ export default function AmazonReportInbox() {
     </header>
     {notice && <p role="status" className="text-sm text-teal-800">{notice}</p>}
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+    {data?.storage && <p className="rounded border border-teal-100 bg-teal-50 px-3 py-2 text-sm text-teal-950">
+      本周自动报表已用 {size(data.storage.weekly_used)} / {size(data.storage.weekly_limit)}。新增小报表原件保留 {data.storage.original_days} 天，合计上限 {size(data.storage.original_limit)}。结构化记录保留 {data.storage.structured_weeks} 周。
+    </p>}
     {draft && <details className="rounded-lg border border-slate-200 p-3">
       <summary className="cursor-pointer font-medium">报表获取设置</summary>
       <form className="mt-3 space-y-3" onSubmit={event => {
@@ -94,15 +116,21 @@ export default function AmazonReportInbox() {
           poe_urls:niches.split("\n").map(s=>s.trim()).filter(Boolean)}, "PUT");
       }}>
         <div className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
-          {([["watch_downloads","自动导入报表收件箱"],["browser_poe","每周下载 POE"],
-            ["browser_weekly","每周下载筛选后的 Search Terms"],["api_weekly","每周请求 SP-API 全量周报"]] as const).map(([key,label]) =>
+          {([["watch_downloads","自动导入收件箱的小报表"],["browser_poe","每周下载 POE"],
+            ["browser_weekly","每周下载筛选后的 Search Terms"]] as const).map(([key,label]) =>
             <label key={key} className="flex items-center gap-2"><input type="checkbox" checked={draft[key]}
               onChange={event => setDraft({...draft,[key]:event.target.checked})}/>{label}</label>)}
         </div>
+        <label className="block text-sm">监测细分类目
+          <select className="field mt-1" value={draft.monitor_scope ?? ""} onChange={event => setDraft({...draft,monitor_scope:event.target.value})}>
+            <option value="">自定义研究词</option>
+            {data?.scopes?.map(item => <option key={item.id} value={item.id}>{displayCategory(item)}</option>)}
+          </select>
+        </label>
         <div className="grid gap-3 lg:grid-cols-2">
-          <label className="text-sm">研究词（每行一个）
+          <label className="text-sm">自定义研究词（每行一个）
             <textarea className="field mt-1" rows={4} value={focus} onChange={event => setFocus(event.target.value)}/>
-            <span className="mt-1 block text-xs text-slate-600">手动下载周报使用第一行。自动任务按顺序补齐缺少的研究词。全量报告在本地按这些词筛选。</span>
+            <span className="mt-1 block text-xs text-slate-600">{draft.monitor_scope ? "当前使用所选类目的观察词。" : "定时任务按顺序补齐缺少数据的词。"}</span>
           </label>
           <label className="text-sm">POE 细分市场链接（每行一个）
             <textarea className="field mt-1" rows={4} value={niches} onChange={event => setNiches(event.target.value)}/>
@@ -126,7 +154,7 @@ export default function AmazonReportInbox() {
         className="flex flex-wrap items-center justify-between gap-2 py-2">
         <span className="min-w-0 break-all text-sm">{file.name} · {size(file.size)}</span>
         <button type="button" className="btn-light" disabled={!!busy} onClick={() => void submit(file.source_id, "/downloads",
-          {source_id:file.source_id})}>导入报告</button>
+          {source_id:file.source_id})}>{data.storage && file.size > data.storage.weekly_limit ? "只提取匹配行" : "导入报告"}</button>
       </li>)}</ul>}
     </div>}
     {!!data?.jobs.length && <div>
@@ -141,17 +169,30 @@ export default function AmazonReportInbox() {
           onClick={() => void submit(job.job_id,`/jobs/${job.job_id}/retry`)}>重试</button> : null}
       </li>)}</ul>
     </div>}
-    {!!data?.reports.length && <div>
+    {archivePage && <div>
       <h4 className="mb-1 font-medium">已归档报告</h4>
-      <ul className="divide-y divide-slate-200">{data.reports.map(item=><li key={item.report_id}
+      <label className="block text-sm">归档类目
+        <select className="field mt-1" value={archiveScope} onChange={event => { setArchiveScope(event.target.value); setArchiveOffset(0); setDetailId(""); }}>
+          <option value="">全部类目</option><option value="storage_organization">收纳与整理 / Storage &amp; Organization</option>
+          {data?.scopes?.map(item => <option key={item.id} value={item.id}>{displayCategory(item)}</option>)}
+        </select>
+      </label>
+      {archivePage.total === 0 && <p className="py-2 text-sm text-slate-600">当前类目没有归档记录。</p>}
+      <ul className="divide-y divide-slate-200">{archivePage.reports.map(item=><li key={item.report_id}
         className="flex flex-wrap items-center justify-between gap-2 py-2">
         <div className="min-w-0 break-all text-sm">{item.niche || item.display_name}
           <span className="ml-2 text-slate-600">{item.period_end} · 入库 {item.retained}/{item.rows} 行 · {size(item.size)}
             {item.filter_verified ? " · 筛选范围已核验" : ""}</span>
+          {item.original_state && item.original_state !== "managed" && <span className="ml-2 text-slate-600">
+            {item.original_state === "source_only" ? "原件在收件箱" : item.original_state === "expired" ? "原件保留期已结束" : "结构化记录"}</span>}
         </div>
         <button type="button" className="btn-light" aria-expanded={detailId===item.report_id}
           onClick={() => {setDetailId(detailId===item.report_id?"":item.report_id);setKeyword("");}}>查看搜索词</button>
       </li>)}</ul>
+      {archivePage.total > 24 && <div className="mt-2 flex gap-2">
+        <button className="btn-light" disabled={archiveOffset === 0} onClick={() => setArchiveOffset(Math.max(0, archiveOffset - 24))}>上一页</button>
+        <button className="btn-light" disabled={archiveOffset + 24 >= archivePage.total} onClick={() => setArchiveOffset(archiveOffset + 24)}>下一页</button>
+      </div>}
     </div>}
     {detailId && <div className="space-y-2 rounded-lg border border-slate-200 p-3">
       <label className="block text-sm">筛选已归档搜索词<input className="field mt-1" value={keyword}
@@ -160,9 +201,10 @@ export default function AmazonReportInbox() {
         <p className="text-xs text-slate-600">检索到 {detail.matched} 条 · 截止 {detail.report.period_end}</p>
         <ul className="max-h-72 divide-y divide-slate-100 overflow-auto">
           {detail.facts.map(fact => <li key={fact.row} className="flex flex-wrap justify-between gap-2 py-2 text-sm">
-            <span className="break-all">{fact.keyword}</span>
+            <span className="break-words">{fact.keyword}{fact.category?.keyword_zh && ` · ${fact.category.keyword_zh}`}
+              {fact.category && <span className="block text-xs font-medium text-teal-900">{categoryPath(fact.category)}</span>}</span>
             <span className="text-slate-600">{fact.search_volume != null ? `过去 360 天 ${fact.search_volume.toLocaleString()} 次` :
-              fact.frequency_rank != null ? `搜索频率排名 #${fact.frequency_rank}` : ""} · 原件第 {fact.row} 行</span>
+              fact.frequency_rank != null ? `搜索频率排名 #${fact.frequency_rank}` : ""} · 来源第 {fact.row} 行</span>
           </li>)}
         </ul>
       </>}

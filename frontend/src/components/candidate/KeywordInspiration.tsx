@@ -4,18 +4,23 @@ import { useEffect, useState } from "react";
 import Link from "next/link";
 import { apiRequest } from "@/lib/api";
 import { opportunityError } from "@/lib/useDiscoveryJob";
+import { categoryPath, displayCategory, type CategoryName, type ResearchCategory } from "@/lib/amazonKeywordCategories";
 
 type Source = { asin: string; title?: string; brand?: string; observed_at: string };
 type Evidence = { topic: string; kind: "review" | "return"; entity_id: string;
   report_period: { start_date?: string; end_date?: string }[] };
 type Term = { keyword: string; kind: "base" | "feature" | "history" | "poe" | "search_terms"; brands: number; families: number;
   observed_at: string; sources: Source[]; feedback?: Evidence;
-  report?: {id: string; row: number; period_end: string; search_volume?: number; frequency_rank?: number} };
+  category?: ResearchCategory;
+  trend?: {status: keyof typeof trendLabels; prior_rank?: number; recent_rank?: number; prior_weeks: number; recent_weeks: number;
+    weeks: {end: string; rank: number | null; report_id?: string; row?: number}[]};
+  report?: {id: string; row: number; period_end: string; search_volume?: number; frequency_rank?: number; clicked_category?: string} };
 type Group = { label: string; terms: Term[] };
 type Category = "storage_organization" | "recent";
 
 export const inspirationPanelId = "discovery-keyword-inspiration";
 const day = new Intl.DateTimeFormat("zh-CN", {year: "numeric", month: "2-digit", day: "2-digit", timeZone: "Asia/Shanghai"});
+const trendLabels = {rising: "排名上升", falling: "排名下降", stable: "排名持平", insufficient: "样本不足"};
 
 function sources(term: Term) {
   if (term.report) {
@@ -28,6 +33,10 @@ function sources(term: Term) {
     Number.isNaN(date.getTime()) ? "" : `最近观测 ${day.format(date)}`].filter(Boolean).join(" · ");
 }
 
+function reportHref(id: string, keyword: string) {
+  return `/data-import?${new URLSearchParams({amazon_report:id, amazon_keyword:keyword})}#amazon-reports`;
+}
+
 type Props = {
   initialSeed: string; revision: string; disabled: boolean; canAppend: boolean;
   onSingle: (keyword: string, keepOpen?: boolean) => void;
@@ -37,6 +46,9 @@ type Props = {
 
 export default function KeywordInspiration({initialSeed, revision, disabled, canAppend, onSingle, onGroup, onDraft}: Props) {
   const [category, setCategory] = useState<Category>("storage_organization");
+  const [scope, setScope] = useState("");
+  const [trend, setTrend] = useState("");
+  const [scopes, setScopes] = useState<CategoryName[]>([]);
   const [seed, setSeed] = useState(initialSeed);
   const [groups, setGroups] = useState<Group[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
@@ -46,15 +58,15 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
 
   useEffect(() => {
     const controller = new AbortController();
-    const query = new URLSearchParams({category, keyword: seed});
+    const query = new URLSearchParams({category, keyword: seed, category_scope: scope, trend});
     setLoading(true);
     setError("");
-    apiRequest<{groups: Group[]}>(`/api/v1/opportunities/discover/inspiration?${query}`, {signal: controller.signal})
-      .then(value => { if (!controller.signal.aborted) setGroups(value.groups); })
+    apiRequest<{groups: Group[]; scopes: CategoryName[]}>(`/api/v1/opportunities/discover/inspiration?${query}`, {signal: controller.signal})
+      .then(value => { if (!controller.signal.aborted) { setGroups(value.groups); setScopes(value.scopes ?? []); } })
       .catch(failure => { if (!controller.signal.aborted) setError(opportunityError(failure, "暂时无法读取目录样本。")); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [category, seed, revision, retry]);
+  }, [category, seed, scope, trend, revision, retry]);
 
   return <section id={inspirationPanelId} aria-label="关键词灵感" className="my-4 rounded-xl border border-teal-200 bg-teal-50/40">
     <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
@@ -66,22 +78,36 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
         <Link className="btn-light" href="/data-import#amazon-reports">报表</Link>
         {seed && <button type="button" className="btn-light" onClick={() => { setSeed(""); setSelected([]); }}>查看整个范围</button>}
         <label className="flex items-center gap-2 whitespace-nowrap text-sm">范围
-          <select className="field w-auto" value={category} onChange={event => {
-            setCategory(event.target.value as Category); setSelected([]);
+          <select className="field w-auto max-w-full" value={scope || category} onChange={event => {
+            const selectedScope = event.target.value;
+            if (selectedScope === "storage_organization" || selectedScope === "recent") {
+              setCategory(selectedScope); setScope("");
+            } else setScope(selectedScope);
+            setSelected([]);
           }}>
-            <option value="storage_organization">收纳与整理</option>
+            <option value="storage_organization">收纳与整理 / Storage &amp; Organization</option>
             <option value="recent">最近研究</option>
+            {scopes.map(item => <option key={item.id} value={item.id}>{displayCategory(item)}</option>)}
+          </select>
+        </label>
+        <label className="flex items-center gap-2 text-sm">趋势
+          <select className="field w-auto" value={trend} onChange={event => { setTrend(event.target.value); setSelected([]); }}>
+            <option value="">全部</option>
+            {Object.entries(trendLabels).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
           </select>
         </label>
       </div>
     </div>
-    {seed && <p className="break-words px-4 pb-2 text-xs text-slate-600">围绕 {seed}</p>}
+    <label className="flex flex-wrap items-center gap-2 px-4 pb-2 text-sm">筛选关键词
+      <input type="search" className="field max-w-72" value={seed} maxLength={200}
+        placeholder="买家原词或中文释义" onChange={event => { setSeed(event.target.value); setSelected([]); }} />
+    </label>
     {loading ? <p role="status" className="border-t border-teal-100 px-4 py-3 text-sm text-slate-600">读取目录样本…</p>
       : error ? <div className="flex flex-wrap items-center gap-2 border-t border-teal-100 px-4 py-3">
         <p role="alert" className="text-sm text-red-700">{error}</p>
         <button type="button" className="btn-light" onClick={() => setRetry(value => value + 1)}>重试</button>
       </div> : !groups.length ? <div className="flex flex-wrap items-center gap-2 border-t border-teal-100 px-4 py-3">
-        <p className="text-sm text-slate-600">{seed ? "当前词缺少可用的目录样本。" : "当前范围还没有足够的目录样本。输入一个基础词开始查询。"}</p>
+        <p className="text-sm text-slate-600">{trend || scope ? "当前类目和趋势条件下没有匹配关键词。" : seed ? "当前词缺少可用的样本。" : "当前范围还没有足够的数据样本。"}</p>
         {seed && <button className="btn-light" type="button" disabled={disabled} onClick={() => onSingle(seed, true)}>
           查基础词并找相关词
         </button>}
@@ -100,7 +126,8 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="break-words text-sm font-medium text-slate-900">{group.label}</h3>
               {group.terms.length > 1 && <button type="button" className="btn-light" disabled={disabled}
-                onClick={() => onGroup(group.terms.map(term => term.keyword))}>查这组 · {group.terms.length} 个词</button>}
+                onClick={() => onGroup(group.terms.slice(0, 6).map(term => term.keyword))}>
+                {group.terms.length > 6 ? "查前 6 个词" : `查这组 · ${group.terms.length} 个词`}</button>}
             </div>
             <ul className="mt-2 space-y-2">
               {group.terms.map(term => {
@@ -112,7 +139,9 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
                         : previous.filter(word => word !== term.keyword))} />
                     <span className="min-w-0">
                       <span className="block break-words text-sm text-slate-900">{term.keyword}</span>
-                      <span className="block text-xs text-slate-600">{term.report ? "买家原词" : term.kind === "feature" ? "规格词" : term.kind === "history" ? "历史检索词" : "基础词"} · {sources(term)}</span>
+                      {term.category && <span className="mt-0.5 block break-words text-xs font-medium text-teal-900">{categoryPath(term.category)}</span>}
+                      <span className="block text-xs text-slate-600">{term.category?.keyword_zh && `${term.category.keyword_zh} · `}{sources(term)}
+                        {term.trend && ` · ${trendLabels[term.trend.status]}`}</span>
                     </span>
                   </label>
                   <div className="flex flex-wrap gap-2">
@@ -122,7 +151,17 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
                   </div>
                   {(term.sources.length > 0 || term.report) && <details className="basis-full pl-6 text-xs text-slate-600">
                     <summary className="w-fit cursor-pointer">查看依据</summary>
-                    {term.report && <Link className="underline" href={`/data-import?amazon_report=${encodeURIComponent(term.report.id)}#amazon-reports`}>报表原件第 {term.report.row} 行</Link>}
+                    {term.report && <Link className="underline" href={reportHref(term.report.id, term.keyword)}>来源报表第 {term.report.row} 行</Link>}
+                    {term.category?.basis && <p className="mt-1">{term.category.basis}{term.report?.clicked_category && ` · Amazon 最高点击分类 ${term.report.clicked_category}`}</p>}
+                    {term.trend && <div className="mt-1.5">
+                      <p>{term.trend.prior_rank != null && term.trend.recent_rank != null
+                        ? `前 4 周中位排名 #${term.trend.prior_rank.toLocaleString()} → 近 4 周 #${term.trend.recent_rank.toLocaleString()}`
+                        : `有效记录 · 前 4 周 ${term.trend.prior_weeks} 周 · 近 4 周 ${term.trend.recent_weeks} 周`}</p>
+                      <ul className="mt-1 flex flex-wrap gap-x-3 gap-y-1">{term.trend.weeks.map(week =>
+                        <li key={week.end}>{week.report_id && week.rank != null
+                          ? <Link className="underline" title={`来源第 ${week.row} 行`} href={reportHref(week.report_id, term.keyword)}>{week.end.slice(5)} #{week.rank.toLocaleString()}</Link>
+                          : `${week.end.slice(5)} 缺数据`}</li>)}</ul>
+                    </div>}
                     <ul className="mt-1 space-y-1">
                       {term.sources.map(item => <li key={item.asin}>
                         <a className="break-words underline" href={`https://www.amazon.com/dp/${item.asin}`} target="_blank" rel="noreferrer">

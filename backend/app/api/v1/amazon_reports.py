@@ -16,6 +16,7 @@ from app.services.amazon_report_browser import seller_central_browser
 from app.services.integration_runtime_service import external_calls_disabled
 from typing import Literal
 from app.services.amazon_report_parser import ReportFormatError
+from app.services.amazon_keyword_monitor import matches_scope, term_category
 
 router = APIRouter()
 
@@ -27,6 +28,7 @@ class ReportPreferences(BaseModel):
     browser_poe: bool = False
     poe_urls: list[str] = Field(default_factory=list, max_length=10)
     focus: list[str] = Field(default_factory=list, max_length=30)
+    monitor_scope: str = Field(default="", max_length=80)
 
 
 class DesktopImport(BaseModel):
@@ -50,10 +52,8 @@ def inbox(owner: User = Depends(require_owner)):
 async def update_schedule(payload: ReportPreferences, owner: User = Depends(require_owner)):
     if any(not word.strip() or len(word) > 200 for word in payload.focus):
         raise HTTPException(422, detail={"message": "每个研究词须为 1–200 个字符"})
-    if payload.api_weekly and not report_inbox.client.is_configured:
-        raise HTTPException(422, detail={"message": "请先配置 Amazon SP-API"})
     try:
-        value = report_inbox.configure(str(owner.id), payload.model_dump())
+        value = report_inbox.configure(str(owner.id), payload.model_dump(exclude={"api_weekly"}) | {"api_weekly": False})
     except ReportFormatError as exc:
         raise invalid(exc) from exc
     return APIResponse(data=value, source="real")
@@ -106,13 +106,23 @@ async def retry(job_id: str, owner: User = Depends(require_owner)):
     return APIResponse(data=value, source="real")
 
 
+@router.get("/archive")
+def archive_list(category_scope: str = Query(default="", max_length=80), offset: int = Query(default=0, ge=0, le=1000),
+                 owner: User = Depends(require_owner)):
+    return APIResponse(data=report_inbox.archive_list(str(owner.id), category_scope, offset), source="real")
+
+
 @router.get("/{report_id}")
-def report(report_id: str, keyword: str = Query(default="", max_length=200), owner: User = Depends(require_owner)):
+def report(report_id: str, keyword: str = Query(default="", max_length=200), category_scope: str = Query(default="", max_length=80), owner: User = Depends(require_owner)):
     value = report_inbox.report(str(owner.id), report_id)
     if not value:
         raise HTTPException(404, detail="报告不存在")
     term = keyword.strip().casefold()
-    facts = [fact for fact in value["facts"] if not term or term in fact["keyword"].casefold()]
+    facts = []
+    for fact in value["facts"]:
+        category = term_category(fact, niche=value.get("niche"))
+        if matches_scope(category, category_scope) and (not term or term in fact["keyword"].casefold() or term in (category.get("keyword_zh") or "")):
+            facts.append({**fact, "category": category})
     return APIResponse(data={"report": {key: value.get(key) for key in PUBLIC_REPORTS},
                              "facts": facts[:100], "matched": len(facts)}, source="real")
 
@@ -122,6 +132,8 @@ def archive(report_id: str, owner: User = Depends(require_owner)):
     value = report_inbox.report(str(owner.id), report_id)
     if not value:
         raise HTTPException(404, detail="报告不存在")
+    if value.get("original_state") not in {None, "managed"}:
+        raise HTTPException(409, detail="此记录保留结构化证据，应用中没有原件副本")
     path = original_path(report_inbox.root, value["sha256"])
     if not path.is_file():
         raise HTTPException(409, detail="报告原件暂不可用")

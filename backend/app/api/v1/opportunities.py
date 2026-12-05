@@ -23,6 +23,7 @@ from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
 from app.services.opportunity_pool_service import read_pool
 from app.services.keyword_inspiration import keyword_inspiration
 from app.services.amazon_report_inbox import report_inbox
+from app.services.amazon_keyword_monitor import matches_scope, scope_options, term_category
 from app.services.amazon_official_evidence_service import amazon_official_evidence_service
 from app.api.v1.auth import require_owner
 from app.models.user import User
@@ -76,10 +77,21 @@ class DiscoveryJobCreate(DiscoverCatalog, RequestIdentity):
 def discover_keyword_inspiration(
     category: Literal["storage_organization", "recent"] = "storage_organization",
     keyword: str = Query(default="", max_length=200), owner: User = Depends(require_owner),
+    category_scope: str = Query(default="", max_length=80),
+    trend: Literal["", "rising", "falling", "stable", "insufficient"] = "",
 ):
     value = keyword_inspiration(opportunity_discovery_jobs.db, str(owner.id), category, keyword,
                                 feedback_loader=amazon_official_evidence_service.historical_us_topics)
-    value["groups"] = report_inbox.source_groups(str(owner.id), keyword) + value["groups"]
+    report_groups = report_inbox.source_groups(str(owner.id), keyword, category_scope=category_scope, trend=trend)
+    catalog_groups = []
+    if not trend:
+        for group in value["groups"]:
+            terms = [{**term, "category": term_category(term)} for term in group["terms"]]
+            terms = [term for term in terms if matches_scope(term["category"], category_scope)]
+            if terms:
+                catalog_groups.append({**group, "terms": terms})
+    value["groups"] = report_groups + catalog_groups
+    value["scopes"] = scope_options()
     return APIResponse(data=value, source="real")
 
 

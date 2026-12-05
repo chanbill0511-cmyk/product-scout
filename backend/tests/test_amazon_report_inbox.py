@@ -194,3 +194,76 @@ async def test_planner_prefers_filtered_browser_scope_over_full_api(tmp_path):
     assert "cable management" in job["name"]
     service._plan()
     assert service.status("owner")["jobs"] == [job]
+
+
+async def test_large_files_are_manual_extraction_and_keep_original_in_place(tmp_path, monkeypatch):
+    from app.services import amazon_report_inbox as module
+
+    content = weekly_csv(["cable management", "unrelated product"])
+    monkeypatch.setattr(module, "WEEKLY_BYTES", len(content) - 1)
+    folder = tmp_path / "files"
+    folder.mkdir()
+    source = folder / "Search Terms.csv"
+    source.write_bytes(content)
+    os.utime(source, (time.time() - 60, time.time() - 60))
+    service = ReportInbox(SelectionDB(tmp_path / "selection.sqlite3"), folder)
+    service.configure("owner", {"watch_downloads": True, "api_weekly": False,
+                                "poe_urls": [], "focus": ["cable management"]})
+    await service.run_once()
+    assert not service.status("owner")["jobs"]
+    service.enqueue_download("owner", service.list_sources()[0]["source_id"])
+    await service.run_once()
+    marked = service.status("owner")
+    assert marked["jobs"][0]["status"] == "finished"
+    [report] = marked["reports"]
+    assert report["retained"] == 1 and report["original_state"] == "source_only"
+    assert source.read_bytes() == content
+    assert not original_path(service.root, report["sha256"]).exists()
+    assert marked["storage"]["weekly_used"] == 0
+    assert service.archive_list("owner", "storage_organization", 0)["total"] == 1
+
+
+def test_monitor_requires_two_calendar_windows_and_protects_missing_weeks(tmp_path):
+    from datetime import date, timedelta
+    from app.services.amazon_report_inbox import REPORTS
+    from app.services.amazon_keyword_monitor import NARROW, scope_labels, tag_report
+
+    owner = "owner"
+    term = "under desk cable management tray"
+    latest = date.fromisoformat(latest_ready_week()[1])
+    service = ReportInbox(SelectionDB(tmp_path / "selection.sqlite3"), tmp_path)
+    with service.db.write() as tx:
+        for offset in (0, 1, 2, 4, 5, 6):
+            week = (latest - timedelta(weeks=offset)).isoformat()
+            data = tag_report({"kind": "search_terms", "filter_verified": True, "phrases": ["cable management"],
+                               "marketplace": "US", "period_end": week, "owner": owner,
+                               "facts": [{"keyword": term, "products": [], "row": 4,
+                                          "frequency_rank": 300 if offset < 4 else 500}]}, frozenset())
+            tx.insert(REPORTS, week, data, created_at=week)
+    [[word]] = [group["terms"] for group in service.source_groups(owner, "理线托盘", category_scope=NARROW, trend="rising")]
+    assert word["category"]["niche"] == scope_labels(NARROW)["niche"]
+    assert word["trend"]["recent_rank"] == 300 and word["trend"]["prior_rank"] == 500
+    assert [entry["rank"] for entry in word["trend"]["weeks"]].count(None) == 2
+    assert not service.source_groups(owner, category_scope="cable_management")
+    assert not service.source_groups("other", category_scope=NARROW)
+
+
+def test_retention_expires_managed_originals_only_and_keeps_recent_facts(tmp_path):
+    from app.services.amazon_report_inbox import REPORTS
+
+    service = ReportInbox(SelectionDB(tmp_path / "selection.sqlite3"), tmp_path)
+    service.root.mkdir(parents=True)
+    first, legacy = "a" * 64, "b" * 64
+    (service.root / f"{first}.gcm").write_bytes(b"managed")
+    (service.root / f"{legacy}.gcm").write_bytes(b"legacy")
+    with service.db.write() as tx:
+        for checksum, state in ((first, "managed"), (legacy, None)):
+            tx.insert(REPORTS, checksum, {"sha256":checksum, "original_state":state, "original_expires_at":"2020-01-01",
+                      "period_end":latest_ready_week()[1], "retained":1, "facts":[{"keyword":"cable management"}]},
+                      created_at="2020-01-01")
+    service.maintain()
+    assert not (service.root / f"{first}.gcm").exists()
+    assert (service.root / f"{legacy}.gcm").exists()
+    with service.db.read() as tx:
+        report = tx.get(REPORTS, first).payload
+    assert report["original_state"] == "expired" and report["retained"] == 1
