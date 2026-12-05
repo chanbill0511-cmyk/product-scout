@@ -16,6 +16,7 @@ from app.services.amazon_refresh_jobs import amazon_refresh_jobs
 from app.services.amazon_research_jobs import amazon_research_jobs
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
 from app.services.integration_runtime_service import external_calls_disabled
+from app.services.amazon_report_inbox import report_inbox
 from app.api.v1.router import router as v1_router
 
 logger = logging.getLogger("productscout.api")
@@ -25,6 +26,7 @@ logger = logging.getLogger("productscout.api")
 async def lifespan(app: FastAPI):
     # 启动时：自动创建数据库表
     await init_db()
+    await report_inbox.start()
     amazon_refresh_jobs.register_queue(amazon_research_jobs)
     amazon_refresh_jobs.register_queue(opportunity_discovery_jobs)
     if not external_calls_disabled():
@@ -37,6 +39,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await report_inbox.stop()
         await cloud_review_reports.stop()
         await stop_monitor()
         await amazon_refresh_jobs.stop()

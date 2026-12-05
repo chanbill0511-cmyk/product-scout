@@ -1,14 +1,16 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import Link from "next/link";
 import { apiRequest } from "@/lib/api";
 import { opportunityError } from "@/lib/useDiscoveryJob";
 
 type Source = { asin: string; title?: string; brand?: string; observed_at: string };
 type Evidence = { topic: string; kind: "review" | "return"; entity_id: string;
   report_period: { start_date?: string; end_date?: string }[] };
-type Term = { keyword: string; kind: "base" | "feature" | "history"; brands: number; families: number;
-  observed_at: string; sources: Source[]; feedback?: Evidence };
+type Term = { keyword: string; kind: "base" | "feature" | "history" | "poe" | "search_terms"; brands: number; families: number;
+  observed_at: string; sources: Source[]; feedback?: Evidence;
+  report?: {id: string; row: number; period_end: string; search_volume?: number; frequency_rank?: number} };
 type Group = { label: string; terms: Term[] };
 type Category = "storage_organization" | "recent";
 
@@ -16,6 +18,11 @@ export const inspirationPanelId = "discovery-keyword-inspiration";
 const day = new Intl.DateTimeFormat("zh-CN", {year: "numeric", month: "2-digit", day: "2-digit", timeZone: "Asia/Shanghai"});
 
 function sources(term: Term) {
+  if (term.report) {
+    const metric = term.report.search_volume != null ? `360 天 ${term.report.search_volume.toLocaleString()} 次` :
+      term.report.frequency_rank != null ? `搜索频率排名 #${term.report.frequency_rank}` : "";
+    return [metric, `截止 ${term.report.period_end}`].filter(Boolean).join(" · ");
+  }
   const date = new Date(term.observed_at);
   return [term.brands > 0 ? `${term.brands} 个品牌` : "", `${term.families} 个商品族`,
     Number.isNaN(date.getTime()) ? "" : `最近观测 ${day.format(date)}`].filter(Boolean).join(" · ");
@@ -53,9 +60,10 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
     <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
       <div>
         <h2 className="text-sm font-semibold text-slate-900">关键词灵感</h2>
-        <p className="mt-0.5 text-xs text-slate-600">来自已查的 Amazon 美国站目录样本</p>
+        <p className="mt-0.5 text-xs text-slate-600">来自美国站报表与目录样本</p>
       </div>
       <div className="flex flex-wrap items-center gap-2">
+        <Link className="btn-light" href="/data-import#amazon-reports">报表</Link>
         {seed && <button type="button" className="btn-light" onClick={() => { setSeed(""); setSelected([]); }}>查看整个范围</button>}
         <label className="flex items-center gap-2 whitespace-nowrap text-sm">范围
           <select className="field w-auto" value={category} onChange={event => {
@@ -104,7 +112,7 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
                         : previous.filter(word => word !== term.keyword))} />
                     <span className="min-w-0">
                       <span className="block break-words text-sm text-slate-900">{term.keyword}</span>
-                      <span className="block text-xs text-slate-600">{term.kind === "feature" ? "规格词" : term.kind === "history" ? "历史检索词" : "基础词"} · {sources(term)}</span>
+                      <span className="block text-xs text-slate-600">{term.report ? "买家原词" : term.kind === "feature" ? "规格词" : term.kind === "history" ? "历史检索词" : "基础词"} · {sources(term)}</span>
                     </span>
                   </label>
                   <div className="flex flex-wrap gap-2">
@@ -112,8 +120,9 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
                     {canAppend && <button type="button" className="btn-light" disabled={disabled}
                       onClick={() => onGroup([term.keyword], true)}>加到本轮</button>}
                   </div>
-                  {term.sources.length > 0 && <details className="basis-full pl-6 text-xs text-slate-600">
+                  {(term.sources.length > 0 || term.report) && <details className="basis-full pl-6 text-xs text-slate-600">
                     <summary className="w-fit cursor-pointer">查看依据</summary>
+                    {term.report && <Link className="underline" href={`/data-import?amazon_report=${encodeURIComponent(term.report.id)}#amazon-reports`}>报表原件第 {term.report.row} 行</Link>}
                     <ul className="mt-1 space-y-1">
                       {term.sources.map(item => <li key={item.asin}>
                         <a className="break-words underline" href={`https://www.amazon.com/dp/${item.asin}`} target="_blank" rel="noreferrer">

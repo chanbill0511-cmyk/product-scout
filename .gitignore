@@ -72,3 +72,6 @@ temp/
 backend/data/private/
 backend/data/*.amazon-jobs.lock
 backend/data/*.cloud-review.lock
+backend/data/*.amazon-report-jobs.lock
+backend/data/amazon-report-inbox/
+backend/data/import_archives/amazon-keyword-reports/

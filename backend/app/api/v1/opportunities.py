@@ -22,6 +22,7 @@ from app.services.amazon_research_jobs import ResearchJobError
 from app.services.opportunity_discovery_jobs import opportunity_discovery_jobs
 from app.services.opportunity_pool_service import read_pool
 from app.services.keyword_inspiration import keyword_inspiration
+from app.services.amazon_report_inbox import report_inbox
 from app.services.amazon_official_evidence_service import amazon_official_evidence_service
 from app.api.v1.auth import require_owner
 from app.models.user import User
@@ -78,6 +79,7 @@ def discover_keyword_inspiration(
 ):
     value = keyword_inspiration(opportunity_discovery_jobs.db, str(owner.id), category, keyword,
                                 feedback_loader=amazon_official_evidence_service.historical_us_topics)
+    value["groups"] = report_inbox.source_groups(str(owner.id), keyword) + value["groups"]
     return APIResponse(data=value, source="real")
 
 

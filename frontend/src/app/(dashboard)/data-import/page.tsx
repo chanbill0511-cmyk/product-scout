@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { apiFetch as fetch } from "@/lib/api";
 import { Upload, FileSpreadsheet, Loader2, CheckCircle2, AlertTriangle, Download, Database, Search } from "lucide-react";
 import Tag from "@/components/ui/Tag";
+import AmazonReportInbox from "@/components/market/AmazonReportInbox";
 
 type ImportType = "auto" | "competition" | "traffic_keywords" | "reviews";
 
@@ -213,6 +214,7 @@ export default function DataImportPage() {
         <p className="text-slate-500 mt-1">统一导入竞品、真实流量词和评论数据，导入后自动进入证据账本。</p>
       </div>
 
+      <AmazonReportInbox />
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <section className="lg:col-span-2 bg-white border border-slate-200 rounded-xl p-6">
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-5">

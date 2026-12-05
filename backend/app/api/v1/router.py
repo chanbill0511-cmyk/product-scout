@@ -3,7 +3,7 @@ import importlib
 from fastapi import APIRouter, Depends
 from app.api.v1 import auth, products, risk, advisor, library, trends, competition, supply_chain, settings, comparison, dashboard, export, tasks, chat_history, keyword_research, profit_calc, watchlist, review_analyzer, listing_optimizer, niche_finder, sp_api, evaluation, opportunity, evidence, decision_runs, categories, candidates
 
-from app.api.v1 import opportunities, opportunity_research, opportunity_candidates, selection_trash
+from app.api.v1 import opportunities, opportunity_research, opportunity_candidates, selection_trash, amazon_reports
 
 import_router = importlib.import_module("app.api.v1.import").router
 
@@ -39,6 +39,7 @@ business.include_router(decision_runs.router, prefix="/decision-runs", tags=["�
 business.include_router(categories.router, prefix="/categories", tags=["品类"])
 business.include_router(candidates.router, prefix="/candidates", tags=["候选产品"])
 business.include_router(import_router, prefix="/import", tags=["import"])
+business.include_router(amazon_reports.router, prefix="/amazon-reports", tags=["Amazon 报表"])
 
 business.include_router(opportunities.router, prefix="/opportunities", tags=["市场机会"])
 business.include_router(opportunity_research.router, prefix="/opportunities", tags=["官方研究"])
