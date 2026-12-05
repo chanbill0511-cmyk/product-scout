@@ -78,9 +78,15 @@ class DevTools:
         self.socket = socket
         self.sequence = 0
         self.events = []
+        self.page_openers = {}
 
     async def message(self, timeout=10):
-        return json.loads(await asyncio.wait_for(self.socket.recv(), timeout))
+        message = json.loads(await asyncio.wait_for(self.socket.recv(), timeout))
+        if message.get("method") in {"Target.targetCreated", "Target.targetInfoChanged"}:
+            target = (message.get("params") or {}).get("targetInfo") or {}
+            if target.get("type") == "page" and target.get("openerId"):
+                self.page_openers[target["targetId"]] = target["openerId"]
+        return message
 
     async def call(self, method, params=None, session=None):
         self.sequence += 1
@@ -141,8 +147,10 @@ class DevTools:
         url = urlsplit(params.get("url", ""))
         if not opener or url.scheme != "https" or not (url.hostname or "").endswith(".amazonaws.com"):
             return False
+        if self.page_openers.get(frame) == opener:
+            return True
         targets = (await self.call("Target.getTargets")).get("targetInfos", [])
-        return any(target.get("type") == "page" and target.get("targetId") == frame
+        return self.page_openers.get(frame) == opener or any(target.get("type") == "page" and target.get("targetId") == frame
                    and target.get("openerId") == opener for target in targets)
 
     async def wait_download(self, folder, frame_id=None, opener=None):
@@ -333,6 +341,7 @@ const rows = elements.filter(el => el.matches('tr,[role=row]') && visible(el)
                 return None
             before = job["download_before"]
             await control.call("Page.bringToFront", session=ms)
+            await control.call("Target.setDiscoverTargets", {"discover": True})
             new_file = await control.wait_ui(ms, matcher + """
                 const fresh = rows.filter(el=>!data[4].includes(signature(el)));
                 if (fresh.length !== 1) return false;

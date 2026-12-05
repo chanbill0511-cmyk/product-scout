@@ -160,13 +160,16 @@ async def test_browser_download_limit_cancels_only_the_browser_export(tmp_path, 
                     "frameId":"report-popup" if popup else "report-frame", "url":"https://fixture.s3.amazonaws.com/report.csv"}},
                 {"method":"Browser.downloadProgress","params":{"guid":"report-guid","totalBytes":DOWNLOAD_LIMIT+1}},
             ]
+            if popup:
+                self.events.insert(2, {"method":"Target.targetCreated", "params":{"targetInfo":{
+                    "type":"page", "targetId":"report-popup", "openerId":"manager"}}})
+                self.events.insert(4, {"method":"Target.targetDestroyed", "params":{"targetId":"report-popup"}})
             self.sent=[]
 
         async def send(self, data):
             query=json.loads(data)
             self.sent.append(query)
-            result = {"targetInfos":[{"type":"page","targetId":"report-popup","openerId":"manager"}]} if query["method"] == "Target.getTargets" else {}
-            self.events.append({"id":query["id"],"result":result})
+            self.events.append({"id":query["id"],"result":{}})
 
         async def recv(self):
             return json.dumps(self.events.pop(0))
