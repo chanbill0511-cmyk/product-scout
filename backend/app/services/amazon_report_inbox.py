@@ -30,7 +30,8 @@ JOBS = "amazon_report_jobs"
 REPORTS = "amazon_keyword_report_snapshots"
 SETTINGS = "amazon_report_settings"
 ROOT_PATH = "/reports/2021-06-30"
-AGENT = "ProductScout/1.3.35 (Language=Python) Agent/ProductScout"
+AGENT = "ProductScout/1.3.36 (Language=Python) Agent/ProductScout"
+MINIMUM_BROWSER_SCOPE_SHARE = 0.9
 BASENAME = re.compile(r"search[ _-]*terms?|热门搜索词|搜索词|搜索术语|opportunity[ _-]*explorer|niche", re.I)
 DEFAULT_FOCUS = ("cable management", "under desk drawer", "under sink organizer", "drawer dividers",
                  "shelf dividers", "spice rack", "water bottle organizer", "coffee pod holder",
@@ -266,7 +267,7 @@ class ReportInbox:
             original_suffix = ".json.gz" if prefix.startswith(b"\x1f\x8b") else (
                 ".json" if prefix.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"{") else ".csv")
             record = parse_report(binary, focus=job.get("focus") or (), expected_week=expected_week,
-                                  require_all=bool(job.get("require_scope")))
+                                  minimum_scope_share=MINIMUM_BROWSER_SCOPE_SHARE if job.get("require_scope") else None)
             record["original_suffix"] = original_suffix
         self._commit(job, encrypted, checksum, record)
 

@@ -10,7 +10,7 @@ import re
 import shutil
 import subprocess
 import tempfile
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import websockets
 
@@ -47,6 +47,24 @@ const action = (elements, names) => {
   if (!found) return false;
   found.click();
   return true;
+};
+const point = node => {
+  if (!node) return null;
+  node.scrollIntoView({block:'center',inline:'nearest'});
+  const r = node.getBoundingClientRect();
+  const x=r.left+r.width/2, y=r.top+r.height/2;
+  let actual=document.elementFromPoint(x,y);
+  while (actual?.shadowRoot) {
+    const next=actual.shadowRoot.elementFromPoint(x,y);
+    if (!next || next===actual) break;
+    actual=next;
+  }
+  return within(actual,node) ? {x,y} : null;
+};
+const button = (nodes, names) => point(nodes.find(el=>control(el) && names.includes(label(el))));
+const within = (node, parent) => {
+  for (let el=node;el;el=el.parentElement || el.getRootNode().host) if (el===parent) return true;
+  return false;
 };
 """
 
@@ -97,20 +115,37 @@ class DevTools:
             raise ExportPaused(LOGIN_REQUIRED)
         return value
 
-    async def wait_ui(self, session, expression, data=None, *, seconds=28):
+    async def wait_ui(self, session, expression, data=None, *, seconds=28, required=True):
         deadline = asyncio.get_running_loop().time() + seconds
         while asyncio.get_running_loop().time() < deadline:
             value = await self.evaluate(session, expression, data)
             if value:
                 return value
             await asyncio.sleep(0.6)
-        raise ExportPaused("卖家后台未显示所需报表控件，请核对账号权限和页面")
+        if required:
+            raise ExportPaused("卖家后台未显示所需报表控件，请核对账号权限和页面")
+        return None
 
     async def frame_id(self, session):
         tree = await self.call("Page.getFrameTree", session=session)
         return tree["frameTree"]["frame"]["id"]
 
-    async def wait_download(self, folder, frame_id=None):
+    async def click(self, session, point):
+        for event in ("mousePressed", "mouseReleased"):
+            await self.call("Input.dispatchMouseEvent", {"type":event, **point, "button":"left", "clickCount":1}, session)
+
+    async def download_origin(self, params, frame_id, opener):
+        frame = params.get("frameId")
+        if frame_id is None or frame == frame_id:
+            return True
+        url = urlsplit(params.get("url", ""))
+        if not opener or url.scheme != "https" or not (url.hostname or "").endswith(".amazonaws.com"):
+            return False
+        targets = (await self.call("Target.getTargets")).get("targetInfos", [])
+        return any(target.get("type") == "page" and target.get("targetId") == frame
+                   and target.get("openerId") == opener for target in targets)
+
+    async def wait_download(self, folder, frame_id=None, opener=None):
         download = None
         deadline = asyncio.get_running_loop().time() + 90
         while asyncio.get_running_loop().time() < deadline:
@@ -123,7 +158,7 @@ class DevTools:
                     continue
             params = event.get("params") or {}
             if (event.get("method") == "Browser.downloadWillBegin" and download is None
-                    and (frame_id is None or params.get("frameId") == frame_id)):
+                    and await self.download_origin(params, frame_id, opener)):
                 download = params.get("guid")
             elif download and event.get("method") == "Browser.downloadProgress" and params.get("guid") == download:
                 if max(params.get("receivedBytes", 0), params.get("totalBytes", 0)) > DOWNLOAD_LIMIT:
@@ -223,7 +258,7 @@ class SellerCentralBrowser:
                   /此细分市场中的搜索词|Search terms in this niche/i.test(text)
                   && /美国|United States/.test(text)
                   && action(elements, ['下载','Download']);
-                """)
+                """, seconds=50)
             return await control.wait_download(folder, frame)
         finally:
             await control.call("Target.closeTarget", {"targetId": page})
@@ -233,7 +268,7 @@ class SellerCentralBrowser:
         dates = [start.replace("-", "/"), end.replace("-", "/"), start, end]
         matcher = r"""
 const signature = el => {
-  const cells = [...el.querySelectorAll('td,[role=cell]')];
+  const cells = [...el.children];
   return cells.slice(0,-1).map(label).join('|') || label(el);
 };
 const rows = elements.filter(el => el.matches('tr,[role=row]') && visible(el)
@@ -249,49 +284,66 @@ const rows = elements.filter(el => el.matches('tr,[role=row]') && visible(el)
               return /下载管理器|Download Manager/i.test(text)
                 && elements.some(el=>el.matches('table,[role=table],kat-table'));
               """)
-            if job.get("download_before") is None:
+            if not job.get("download_confirmed"):
                 before = await control.evaluate(ms, matcher + "return rows.map(signature);", dates)
                 target = ANALYTICS + "?" + urlencode({"view-id":"top-search-terms-default-view",
                     "reporting-range":"weekly", "weekly-week": end, "country-id":"us"})
                 page, session = await control.page(target)
                 try:
+                    await control.call("Target.activateTarget", {"targetId": page})
                     await control.wait_ui(session, """
                       const box = elements.find(el=>el.matches('input') && visible(el) &&
-                        /按关键字搜索|search by keyword|search terms?/i.test(el.placeholder || el.getAttribute('aria-label') || ''));
-                      if (!box || !/热门搜索词|Top Search Terms/i.test(text) || !text.includes(data.end)) return false;
-                      const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;
-                      set.call(box,data.term); box.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
-                      box.dispatchEvent(new Event('change',{bubbles:true,composed:true}));
+                        /按关键[字词]搜索|search by keyword|search terms?/i.test(el.placeholder || el.getAttribute('aria-label') || ''));
+                      const choices = elements.filter(el=>el.matches('kat-dropdown,select,[role=combobox]') && visible(el));
+                      const values = new Set(choices.map(el=>el.value || el.getAttribute('value')));
+                      if (!box || !/热门搜索词|Top Search Terms/i.test(text) || ![data,'weekly','us'].every(v=>values.has(v))) return false;
+                      if (!elements.some(el=>el.matches('a[href*="amazon.com/s?"]') && visible(el))) return false;
+                      box.focus(); box.select();
                       return true;
-                      """, dict(end=end,term=term))
-                    await control.wait_ui(session, "return action(elements, ['细化结果','Refine results','Refine Results']);")
+                      """, end, seconds=50)
+                    await control.call("Input.insertText", {"text": term}, session)
+                    refine = await control.wait_ui(session, "return button(elements, ['细化结果','Refine results','Refine Results']);")
+                    await control.click(session, refine)
                     await control.wait_ui(session, """
-                      const shown = elements.filter(e=>e.matches('a[href*="amazon.com/s?"]') && visible(e));
-                      return shown.length && shown.every(e=>label(e).toLowerCase().includes(data));
-                      """, normalized(term))
-                    if not await control.evaluate(session, "return elements.some(el=>control(el) && ['生成下载项','Generate Download'].includes(label(el)));"):
-                        raise ExportPaused("未找到热门搜索词的生成下载项按钮")
-                    checkpoint(download_before=before)
-                    if not await control.evaluate(session, "return action(elements,['生成下载项','Generate Download']);"):
-                        checkpoint(download_before=None)
-                        raise ExportPaused("未提交周报下载请求，可重试")
-                    await control.evaluate(session, """
-                      const dialogs = elements.filter(el=>el.matches('[role=dialog],dialog,kat-modal') && visible(el));
-                      return dialogs.some(dialog=>action(elements.filter(el=>dialog.contains(el)),['生成下载项','Generate Download']));
-                      """)
+                      const shown = elements.filter(el=>el.matches('a[href*="amazon.com/s?"]') && visible(el));
+                      const terms = shown.map(el=>new URL(el.href).searchParams.get('k'));
+                      return terms.length > 0 && terms.every(term=>term && term.toLowerCase().includes(data));
+                      """, normalized(term), seconds=50)
+                    generate = await control.wait_ui(session, "return button(elements,['生成下载项','Generate Download']);")
+                    await control.click(session, generate)
+                    confirmation = await control.wait_ui(session, """
+                      const dialog = elements.find(el=>el.matches('[role=dialog],dialog,kat-modal') && visible(el)
+                        && /选择下载类型|Select download type/i.test(label(el))
+                        && /热门搜索词|Top Search Terms/i.test(label(el)));
+                      if (!dialog) return false;
+                      const controls = elements.filter(el=>within(el,dialog));
+                      const simple = controls.some(el=>el.matches('input[type=radio]') && el.value==='SIMPLE' && el.checked);
+                      return simple && button(controls,['生成下载项','Generate Download']);
+                      """, seconds=45)
+                    checkpoint(download_before=before, download_confirmed=True)
+                    await control.click(session, confirmation)
+                    await control.wait_ui(session, """
+                      const dialog = elements.find(el=>el.matches('[role=dialog],dialog,kat-modal') && visible(el)
+                        && /选择下载类型|Select download type/i.test(label(el)));
+                      return !!dialog && elements.some(el=>within(el,dialog) && control(el)
+                        && ['打开下载管理器','Open Download Manager'].includes(label(el)));
+                      """, seconds=45)
                 finally:
                     await control.call("Target.closeTarget", {"targetId": page})
-                job["download_before"] = before
+                return None
             before = job["download_before"]
-            await control.call("Page.reload", {}, ms)
-            new_file = await control.evaluate(ms, matcher + """
+            await control.call("Target.activateTarget", {"targetId": manager})
+            new_file = await control.wait_ui(ms, matcher + """
                 const fresh = rows.filter(el=>!data[4].includes(signature(el)));
                 if (fresh.length !== 1) return false;
-                return action([...fresh[0].querySelectorAll('a,button,kat-button,[role=button]')],['下载','Download']);
-                """, [*dates, before])
+                const choices = elements.filter(el=>within(el,fresh[0]) && visible(el) &&
+                  el.matches('span,a,button,kat-button,[role=button]') && ['下载','Download'].includes(label(el)));
+                return point(choices.at(-1));
+                """, [*dates, before], seconds=15, required=False)
             if not new_file:
                 return None
-            return await control.wait_download(folder, frame)
+            await control.click(ms, new_file)
+            return await control.wait_download(folder, frame, opener=manager)
         finally:
             await control.call("Target.closeTarget", {"targetId": manager})
 

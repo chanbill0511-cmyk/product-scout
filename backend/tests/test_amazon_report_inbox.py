@@ -57,9 +57,13 @@ def test_weekly_web_csv_percent_points_and_export_range_validation():
     assert word["products"][1]["click_share"] == pytest.approx(.008)
     assert word["products"][1]["conversion_share"] == 0
     with pytest.raises(ReportFormatError, match="范围外关键词"):
-        parse(raw, focus=["cable management"], require_all=True)
+        parse(raw, focus=["cable management"], minimum_scope_share=.9)
     with pytest.raises(ReportFormatError, match="周期"):
         parse(raw, expected_week=("2026-11-15","2026-11-21"))
+    scoped = parse(weekly_csv([f"cable management {index}" for index in range(9)] + ["other product"]),
+                   focus=["cable management"], minimum_scope_share=.9)
+    assert scoped["filter_verified"] and scoped["matched_rows"] == 9
+    assert all("cable management" in fact["keyword"] for fact in scoped["facts"])
 
 
 def test_sp_api_gzip_stream_validates_spec_and_keeps_fractional_shares():
@@ -128,7 +132,7 @@ def test_inspiration_shows_distinct_verified_scopes_from_the_same_week(tmp_path)
     service = ReportInbox(SelectionDB(tmp_path / "selection.sqlite3"), tmp_path)
     with service.db.write() as tx:
         for term in ("cable management", "under desk drawer"):
-            record = parse(weekly_csv([term]), focus=[term], require_all=True)
+            record = parse(weekly_csv([term]), focus=[term], minimum_scope_share=.9)
             tx.insert(REPORTS, term, dict(record, owner="owner", marketplace="US"),
                       created_at="2026-12-05T02:00:00+00:00")
     groups = service.source_groups("owner")
@@ -143,7 +147,8 @@ async def test_inbox_requires_owner():
     assert response.status_code == 401
 
 
-async def test_browser_download_limit_cancels_only_the_browser_export(tmp_path):
+@pytest.mark.parametrize("popup", [False, True])
+async def test_browser_download_limit_cancels_only_the_browser_export(tmp_path, popup):
     from app.services.amazon_report_browser import DOWNLOAD_LIMIT, DevTools, ExportPaused
 
     class Transport:
@@ -151,7 +156,8 @@ async def test_browser_download_limit_cancels_only_the_browser_export(tmp_path):
             self.events = [
                 {"method":"Browser.downloadWillBegin","params":{"guid":"other-guid","frameId":"other-frame"}},
                 {"method":"Browser.downloadProgress","params":{"guid":"other-guid","totalBytes":DOWNLOAD_LIMIT+1}},
-                {"method":"Browser.downloadWillBegin","params":{"guid":"report-guid","frameId":"report-frame"}},
+                {"method":"Browser.downloadWillBegin","params":{"guid":"report-guid",
+                    "frameId":"report-popup" if popup else "report-frame", "url":"https://fixture.s3.amazonaws.com/report.csv"}},
                 {"method":"Browser.downloadProgress","params":{"guid":"report-guid","totalBytes":DOWNLOAD_LIMIT+1}},
             ]
             self.sent=[]
@@ -159,15 +165,16 @@ async def test_browser_download_limit_cancels_only_the_browser_export(tmp_path):
         async def send(self, data):
             query=json.loads(data)
             self.sent.append(query)
-            self.events.append({"id":query["id"],"result":{}})
+            result = {"targetInfos":[{"type":"page","targetId":"report-popup","openerId":"manager"}]} if query["method"] == "Target.getTargets" else {}
+            self.events.append({"id":query["id"],"result":result})
 
         async def recv(self):
             return json.dumps(self.events.pop(0))
 
     wire = Transport()
     with pytest.raises(ExportPaused, match="64 MiB"):
-        await DevTools(wire).wait_download(tmp_path, "report-frame")
-    assert [(p["method"],p["params"]) for p in wire.sent] == [("Browser.cancelDownload",{"guid":"report-guid"})]
+        await DevTools(wire).wait_download(tmp_path, "report-frame", opener="manager")
+    assert [p["params"] for p in wire.sent if p["method"] == "Browser.cancelDownload"] == [{"guid":"report-guid"}]
 
 
 async def test_planner_prefers_filtered_browser_scope_over_full_api(tmp_path):

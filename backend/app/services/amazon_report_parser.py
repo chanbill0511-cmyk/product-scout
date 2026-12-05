@@ -222,7 +222,7 @@ def json_entries(binary, metadata, expected_week):
     metadata.update(period_start=start, period_end=end)
 
 
-def parse_report(binary, *, focus=(), expected_week=None, require_all=False):
+def parse_report(binary, *, focus=(), expected_week=None, minimum_scope_share=None):
     stream, prefix = report_reader(binary)
     if prefix.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"{"):
         if prefix.startswith(b"\xef\xbb\xbf"):
@@ -247,8 +247,6 @@ def parse_report(binary, *, focus=(), expected_week=None, require_all=False):
             continue
         valid += 1
         if metadata["kind"] == SEARCH_TERMS and matcher and not matcher.search(normalized(fact["keyword"])):
-            if require_all:
-                raise ReportFormatError("下载文件含筛选范围外关键词，已暂停此下载方案")
             continue
         matched += 1
         key = normalized(fact["keyword"]), fact.get("department") or ""
@@ -266,8 +264,10 @@ def parse_report(binary, *, focus=(), expected_week=None, require_all=False):
             facts = dict(sorted(facts.items(), key=lambda item: order(item[1]))[:MAX_FACTS])
     if total and not valid:
         raise ReportFormatError("报表没有可识别的搜索词")
+    if minimum_scope_share is not None and (not matcher or not valid or matched / valid < minimum_scope_share):
+        raise ReportFormatError("下载文件含过多筛选范围外关键词，已暂停此下载方案")
     selected = sorted(facts.values(), key=order)[:MAX_FACTS]
     selected_terms = [normalized(fact["keyword"]) for fact in selected]
     covered = [phrase for phrase in phrases if any(phrase in term for term in selected_terms)]
     return {**metadata, "rows": total, "valid_rows": valid, "matched_rows": matched, "phrases": phrases,
-            "filter_verified": bool(require_all and matcher and valid), "facts": selected, "covered_phrases": covered}
+            "filter_verified": minimum_scope_share is not None, "facts": selected, "covered_phrases": covered}
