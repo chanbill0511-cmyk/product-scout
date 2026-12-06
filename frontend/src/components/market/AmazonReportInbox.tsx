@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiRequest, ApiError } from "@/lib/api";
 import { categoryPath, hasUntranslatedPoeCategories, type CategoryName, type ResearchCategory } from "@/lib/amazonKeywordCategories";
 import AmazonCategoryPicker from "@/components/market/AmazonCategoryPicker";
@@ -11,35 +11,64 @@ type Settings = {
   focus: string[]; poe_urls: string[]; monitor_scope: string; clicked_filter: string;
 };
 type Download = { source_id: string; name: string; kind: string; size: number };
-type Job = { job_id: string; channel: string; name: string; status: string; error?: string; report_id?: string };
+type Permission = {status: "ok" | "denied" | "error"; message: string; request_id?: string; error_code?: string; checked_at: string};
+type Job = { job_id: string; channel: string; name: string; status: string; error?: string; report_id?: string;
+  action?: "check_permission" | "reapply" | "retry" | "configure"; failed_stage?: string; request_id?: string;
+  error_code?: string; period_end?: string; updated_at?: string };
 type Report = { report_id: string; kind: string; display_name: string; niche?: string; size: number;
   period_start?: string; period_end: string; rows: number; retained: number; filter_verified: boolean;
-  original_state?: string; clicked_filter?: string };
+  original_state?: string; clicked_filter?: string; source?: string; imported_at?: string };
 type Fact = { keyword: string; row: number; frequency_rank?: number; search_volume?: number;
   products: {asin: string; click_rank?: number}[]; category?: ResearchCategory; clicked_categories?: string[] };
 type Inbox = { settings: Settings; inbox_path: string; sources: Download[]; jobs: Job[]; reports: Report[]; week: string[];
   scopes: CategoryName[]; aba_categories: {en: string; zh: string}[];
+  permission?: Permission | null; last_success?: Record<string, string>;
   storage: {weekly_limit: number; weekly_used: number; original_limit: number; original_days: number; structured_weeks: number} };
 type Summary = {periods: string[]; terms: number; trends: {rising: number; falling: number; stable: number; insufficient: number};
   rising: {keyword: string; trend: {prior_rank: number; recent_rank: number}}[];
   poe: {keyword: string; poe: {search_volume: number; growth90: number | null; date: string}}[] };
 const path = "/api/v1/amazon-reports";
 const statusLabels: Record<string,string> = {queued:"待处理",working:"处理中",waiting:"等待 Amazon",
-  finished:"已入库",blocked:"待处理授权或导出",failed:"处理失败"};
+  finished:"已入库",blocked:"待处理",failed:"处理失败",archived:"已归档"};
+const permissionLabels = {ok:"列表访问通过",denied:"列表访问被拒绝",error:"未能完成检测"};
+const stageLabels: Record<string,string> = {list:"列出报告",create:"创建报告",status:"查询报告进度",
+  document:"获取下载地址",download:"下载报告",lwa:"LWA 认证"};
+const timestamp = new Intl.DateTimeFormat("zh-CN", {
+  year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", timeZone:"Asia/Shanghai",
+});
 
 function size(bytes: number) {
   return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(2)} GiB` :
     bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MiB` : `${(bytes / 1024).toFixed(1)} KiB`;
 }
 
+function dateTime(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : timestamp.format(date);
+}
+
+function lastSuccess(data: Inbox, channel: string) {
+  const recorded = data.last_success?.[channel];
+  if (recorded) return `最近入库 ${dateTime(recorded)}`;
+  const sources = [
+    ...data.reports.filter(report => report.source === channel).map(report => report.imported_at),
+    ...data.jobs.filter(job => job.channel === channel && job.status === "finished").map(job => job.updated_at),
+  ];
+  const latest = sources.filter(Boolean).sort().at(-1);
+  return latest ? `最近入库 ${dateTime(latest)}` : "近期未见成功入库";
+}
+
 export default function AmazonReportInbox() {
   const [data, setData] = useState<Inbox>();
+  const readOrder = useRef({issued: 0, applied: 0});
   const [draft, setDraft] = useState<Settings>();
   const [focus, setFocus] = useState("");
   const [niches, setNiches] = useState("");
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const permissionPanel = useRef<HTMLDetailsElement>(null);
   const [detailId, setDetailId] = useState("");
   const [keyword, setKeyword] = useState("");
   const [archiveScope, setArchiveScope] = useState("");
@@ -54,8 +83,12 @@ export default function AmazonReportInbox() {
     setDraft(settings); setFocus(settings.focus.join("\n")); setNiches(settings.poe_urls.join("\n"));
   }
   async function read(signal?: AbortSignal) {
+    const order = ++readOrder.current.issued;
     const next = await apiRequest<Inbox>(path, {signal});
-    if (!signal?.aborted) setData(next);
+    if (!signal?.aborted && order > readOrder.current.applied) {
+      readOrder.current.applied = order;
+      setData(next);
+    }
     return next;
   }
   useEffect(() => {
@@ -99,23 +132,34 @@ export default function AmazonReportInbox() {
     return () => controller.abort();
   }, [detailId, keyword, archiveScope]);
 
-  async function submit(action: string, route: string, payload?: object, method = "POST") {
+  async function submit<T = unknown>(action: string, route: string, payload?: object, method = "POST", onResult?: (value: T) => void) {
     setBusy(action); setError(""); setNotice("");
     try {
-      const response = await apiRequest<Settings>(path + route, { method,
+      const response = await apiRequest<T>(path + route, { method,
         ...(payload ? { body: JSON.stringify(payload) } : {}) });
-      if (route === "/settings") setSettings(response);
+      onResult?.(response);
       setNotice(action === "browser" ? "请在打开的专用 Chrome 完成 Seller Central 登录。" :
+        action === "permissions" ? "" :
+        action === "archive" ? "失败任务已归档。" :
         route === "/taxonomy/sync" ? "已同步当前 POE 类目。缺少的中文名称由本机模型分批补齐，保存后自动显示。" :
         route === "/taxonomy/label" ? "已保存中文名称。" :
         method === "PUT" ? "设置已保存。" : "报表请求已提交，进度会在下方更新。");
-      await read();
+      await read().catch(() => setError("暂时无法刷新报表状态，稍后会自动刷新。"));
     } catch (failure) {
       const message = failure instanceof ApiError ? (failure.detail as {detail?: {message?: string}})?.detail?.message : undefined;
-      setError(message || "操作未完成，请核对报表状态后重试。");
+      setError(message || (action === "permissions" ? "权限检测未完成，请稍后再试。" : "操作未完成，请核对报表状态后重试。"));
     } finally { setBusy(""); }
   }
+  function checkPermission() {
+    setAdvancedOpen(true);
+    void submit<Permission>("permissions", "/permissions", undefined, "POST", permission => {
+      readOrder.current.applied = readOrder.current.issued;
+      setData(current => current ? {...current, permission} : current);
+    });
+  }
   const week = data?.week[1];
+  const permission = data?.permission;
+  const remaining = data?.storage ? Math.max(0, data.storage.weekly_limit - data.storage.weekly_used) : undefined;
   const scopes = data?.scopes ?? [];
   const scopeNode = scopes.find(node => node.id === draft?.monitor_scope);
   const chineseName = zh ?? scopeNode?.zh ?? "";
@@ -135,8 +179,8 @@ export default function AmazonReportInbox() {
       <summary className="cursor-pointer font-medium">报表获取设置</summary>
       <form className="mt-3 space-y-3" onSubmit={event => {
         event.preventDefault();
-        void submit("settings", "/settings", {...draft, focus: focus.split("\n").map(s=>s.trim()).filter(Boolean),
-          poe_urls:niches.split("\n").map(s=>s.trim()).filter(Boolean)}, "PUT");
+        void submit<Settings>("settings", "/settings", {...draft, focus: focus.split("\n").map(s=>s.trim()).filter(Boolean),
+          poe_urls:niches.split("\n").map(s=>s.trim()).filter(Boolean)}, "PUT", setSettings);
       }}>
         <div className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
           {([["watch_downloads","自动导入收件箱的小报表"],["browser_poe","每周下载 POE"],
@@ -176,17 +220,50 @@ export default function AmazonReportInbox() {
         <button type="submit" className="btn-dark" disabled={!!busy}>保存设置</button>
       </form>
     </details>}
-    <div className="flex flex-wrap gap-2">
-      <button type="button" className="btn-light" disabled={!!busy || !data}
-        onClick={() => void submit("poe", "/browser/download", {kind:"poe"})}>下载 POE</button>
-      <button type="button" className="btn-light" disabled={!!busy || !week}
-        onClick={() => void submit("weekly", "/browser/download", {kind:"search_terms"})}>下载筛选周报</button>
-      <button type="button" className="btn-light" disabled={!!busy || !week}
-        onClick={() => void submit("api", "/weekly", {period_end:week})}>申请 API 全量周报</button>
+    <div className="space-y-2">
+      <h4 className="font-medium">卖家后台下载</h4>
+      <p className="text-xs text-slate-600">筛选周报使用报表获取设置中的研究词或最高点击分类。</p>
+      <div className="flex flex-wrap gap-x-4 gap-y-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="btn-light" disabled={!!busy || !data}
+            onClick={() => void submit("poe", "/browser/download", {kind:"poe"})}>下载 POE</button>
+          {data && <span className="text-xs text-slate-600">{lastSuccess(data, "browser_poe")}</span>}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="btn-light" disabled={!!busy || !week}
+            onClick={() => void submit("weekly", "/browser/download", {kind:"search_terms"})}>下载筛选周报</button>
+          {data && <span className="text-xs text-slate-600">{lastSuccess(data, "browser_weekly")}</span>}
+        </div>
+      </div>
     </div>
+    <details id="amazon-report-permissions" className="rounded-lg border border-slate-200 p-3" ref={permissionPanel} open={advancedOpen}
+      onToggle={event => setAdvancedOpen(event.currentTarget.open)}>
+      <summary className="cursor-pointer font-medium">SP-API 全量周报（高级）</summary>
+      <div className="mt-2 space-y-2">
+        <p className="text-sm text-slate-600">向 Amazon 申请美国站全量 Search Terms 周报。全量文件可能超过下载容量，日常研究可用上方的筛选周报。</p>
+        {remaining !== undefined && <p className="text-sm text-amber-900">本周下载容量剩余 {size(remaining)}，超过容量会停止下载。</p>}
+        <p className="text-xs text-slate-600">权限检测只读取报告列表。列表访问成功，创建周报仍可能被 Amazon 拒绝。</p>
+        {permission && <div role="status" className={`rounded-md px-3 py-2 text-sm ${permission.status === "ok" ? "bg-teal-50 text-teal-900" : "bg-amber-50 text-amber-900"}`}>
+          <p className="font-medium">{permissionLabels[permission.status]}</p>
+          <p>{permission.message}</p>
+          <p className="mt-1 break-all text-xs">检测于 {dateTime(permission.checked_at)}
+            {permission.error_code && ` · ${permission.error_code}`}
+            {permission.request_id && ` · 请求 ID ${permission.request_id}`}</p>
+        </div>}
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="btn-light" disabled={!!busy || !data} onClick={checkPermission}>
+            {busy === "permissions" ? "检测中…" : "检测 API 报表权限"}
+          </button>
+          <button type="button" className="btn-light" disabled={!!busy || !week}
+            onClick={() => void submit("api", "/weekly", {period_end:week})}>申请 API 全量周报</button>
+          {data && <span className="text-xs text-slate-600">{lastSuccess(data, "api")}</span>}
+        </div>
+      </div>
+    </details>
     {data && <div>
       <h4 className="mb-1 font-medium">本机报表收件箱</h4>
       <p className="break-all text-xs text-slate-600">手动下载的 Amazon 报表可存到 <code>{data.inbox_path}</code></p>
+      <p className="mt-1 text-xs text-slate-600">{lastSuccess(data, "downloads")}</p>
       {data.sources.length > 0 && <ul className="divide-y divide-slate-200">{data.sources.slice(0,8).map(file => <li key={file.source_id}
         className="flex flex-wrap items-center justify-between gap-2 py-2">
         <span className="min-w-0 break-all text-sm">{file.name} · {size(file.size)}</span>
@@ -196,15 +273,36 @@ export default function AmazonReportInbox() {
     </div>}
     {!!data?.jobs.length && <div>
       <h4 className="mb-1 font-medium">报表任务</h4>
-      <ul className="divide-y divide-slate-200">{data.jobs.slice(0,8).map(job => <li key={job.job_id}
-        className="flex flex-wrap items-center justify-between gap-2 py-2">
-        <div className="min-w-0 text-sm"><span className="break-all">{job.name}</span>
-          <span className="ml-2 text-slate-600">{statusLabels[job.status] || job.status}</span>
-          {job.error && <p className="text-xs text-amber-800">{job.error}</p>}
-        </div>
-        {job.status === "blocked" || job.status === "failed" ? <button type="button" className="btn-light" disabled={!!busy}
-          onClick={() => void submit(job.job_id,`/jobs/${job.job_id}/retry`)}>重试</button> : null}
-      </li>)}</ul>
+      <ul className="divide-y divide-slate-200">{data.jobs.slice(0,8).map(job => {
+        const failed = job.status === "blocked" || job.status === "failed";
+        const apiJob = job.channel === "api";
+        const jobPath = `/jobs/${encodeURIComponent(job.job_id)}`;
+        const diagnostic = [job.failed_stage && `阶段 ${stageLabels[job.failed_stage] || job.failed_stage}`,
+          job.error_code, job.request_id && `请求 ID ${job.request_id}`].filter(Boolean).join(" · ");
+        return <li key={job.job_id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+          <div className="min-w-0 text-sm"><span className="break-all">{job.name}</span>
+            <span className="ml-2 text-slate-600">{statusLabels[job.status] || job.status}</span>
+            {job.error && <p className="text-xs text-amber-800">{job.error}</p>}
+            {diagnostic && <p className="break-all text-xs text-slate-600">{diagnostic}</p>}
+          </div>
+          {failed && <div className="flex flex-wrap gap-2">
+            {job.action === "check_permission" && <button type="button" className="btn-light" disabled={!!busy}
+              aria-controls="amazon-report-permissions" onClick={() => {
+                checkPermission();
+                permissionPanel.current?.scrollIntoView({block: "nearest"});
+              }}>检测权限</button>}
+            {job.action === "configure" && <Link className="btn-light" href="/settings">检查 SP-API 配置</Link>}
+            {job.action === "reapply" && job.period_end && <button type="button" className="btn-light" disabled={!!busy}
+              onClick={() => void submit("reapply", "/weekly", {period_end:job.period_end})}>按原周重新申请</button>}
+            {(!job.action || job.action === "retry" || job.action === "check_permission") && <button type="button"
+              className="btn-light" disabled={!!busy} onClick={() => void submit(job.job_id, `${jobPath}/retry`)}>
+              {job.action === "check_permission" ? "核对权限后重试" : "重试"}
+            </button>}
+            {apiJob && <button type="button" className="btn-light" disabled={!!busy}
+              onClick={() => void submit("archive", `${jobPath}/archive`)}>归档失败任务</button>}
+          </div>}
+        </li>;
+      })}</ul>
     </div>}
     {archivePage && <div>
       <h4 className="mb-1 font-medium">已归档报告</h4>

@@ -34,12 +34,13 @@ from app.services.amazon_report_archive import CHUNK, MAX_BYTES, EncryptedReport
 from app.services.amazon_report_parser import POE, SEARCH_TERMS, SP_TYPE, US, ReportFormatError, normalized, parse_report, visible_csv_header
 
 LOG = logging.getLogger(__name__)
+PERMISSIONS = "amazon_report_permissions"
 JOBS = "amazon_report_jobs"
 REPORTS = "amazon_keyword_report_snapshots"
 SETTINGS = "amazon_report_settings"
 TAXONOMY = "amazon_report_taxonomy"
 ROOT_PATH = "/reports/2021-06-30"
-AGENT = "ProductScout/1.3.42 (Language=Python) Agent/ProductScout"
+AGENT = "ProductScout/1.3.43 (Language=Python) Agent/ProductScout"
 MINIMUM_BROWSER_SCOPE_SHARE = 0.9
 BASENAME = re.compile(r"search[ _-]*terms?|热门搜索词|搜索词|搜索术语|opportunity[ _-]*explorer|niche", re.I)
 DEFAULT_FOCUS = ("cable management", "under desk drawer", "under sink organizer", "drawer dividers",
@@ -48,7 +49,7 @@ DEFAULT_FOCUS = ("cable management", "under desk drawer", "under sink organizer"
 DEFAULT_NICHES = [POE_CABLE_URL]
 NICHE_LINK = re.compile(r"https://sellercentral\.amazon\.com/opportunity-explorer/explore/niche/([0-9a-f-]{32,36})(?:/search-queries)?/?\Z")
 PUBLIC_JOBS = ("job_id", "channel", "name", "status", "error", "period_end", "next_check",
-               "created_at", "updated_at", "size", "report_id")
+               "created_at", "updated_at", "size", "report_id", "error_code", "request_id", "failed_stage")
 PUBLIC_REPORTS = ("kind", "display_name", "report_id", "sha256", "size", "period_start", "period_end", "window_days",
                   "niche", "rows", "valid_rows", "matched_rows", "retained", "phrases", "source", "filter_verified", "marketplace", "imported_at",
                   "categories", "original_state", "original_expires_at", "requested_scope", "clicked_filter")
@@ -93,6 +94,7 @@ class ReportInbox:
         self.stopping = False
         self.maintained_on = None
         self.sync_guard = Lock()
+        self.probe_guard = Lock()
 
     def settings(self, owner):
         with self.db.read() as tx:
@@ -299,9 +301,13 @@ class ReportInbox:
         with self.db.write() as tx:
             latest = tx.get(JOBS, job_id)
             if latest:
-                return _public(latest.payload, PUBLIC_JOBS)
-            value = dict(job_id=job_id, owner=owner, status="queued", created_at=stamp, updated_at=stamp, **payload)
-            tx.insert(JOBS, job_id, value, created_at=stamp)
+                if latest.payload["status"] != "archived" or payload["channel"] != "api" or payload.get("scheduled"):
+                    return self._public_job(latest.payload)
+                # Explicitly requesting the same week resumes the original report or ambiguous POST.
+                value = self._requeue(tx, latest, stamp)
+            else:
+                value = dict(job_id=job_id, owner=owner, status="queued", created_at=stamp, updated_at=stamp, **payload)
+                tx.insert(JOBS, job_id, value, created_at=stamp)
         self.kick()
         return _public(value, PUBLIC_JOBS)
 
@@ -349,20 +355,95 @@ class ReportInbox:
                 name=f"POE · {NICHE_LINK.fullmatch(url)[1][:8]} · {end}.csv", niche_id=NICHE_LINK.fullmatch(url)[1],
                 focus=[], period_end=end, scheduled=scheduled, requested_scope=scope)) for url in urls]
 
+    def _public_job(self, job):
+        result = _public(job, PUBLIC_JOBS)
+        if job["channel"] != "api" or job["status"] not in {"blocked", "failed"}:
+            return result
+        current = self.client.credential_scope
+        if not current or job.get("failed_stage") == "lwa" and current == job.get("generation"):
+            result["action"] = "configure"
+        elif current != job.get("generation"):
+            result["action"] = "reapply"
+        elif job.get("failed_stage") != "download" and (
+                job.get("http_status") in (401, 403) or
+                re.fullmatch(r"Amazon 周报 API 授权失败（HTTP 40[13]）", job.get("error") or "")):
+            result["action"] = "check_permission"
+            if not job.get("failed_stage"):
+                result["error"] = "全量周报 API 访问被拒，历史任务未保存详细原因。请核对品牌分析权限。" + (
+                    "（HTTP 403）" if "403" in job["error"] else "（HTTP 401）")
+        else:
+            result["action"] = "retry"
+        return result
+
+    async def probe_permission(self, owner):
+        from app.services.amazon_report_permissions import check_permission
+        if external_calls_disabled():
+            raise ReportFormatError("恢复会话已暂停外部请求")
+        generation = self.client.credential_scope
+        if not generation:
+            raise ReportFormatError("请先配置 Amazon SP-API")
+        if not self.probe_guard.acquire(blocking=False):
+            raise ReportFormatError("正在检查周报权限，请稍后再试")
+        try:
+            result = await check_permission(self.client)
+            if generation != self.client.credential_scope:
+                raise ReportFormatError("授权已变更，请重新检测")
+            stamp = now().isoformat()
+            with self.db.write() as tx:
+                previous = tx.get(PERMISSIONS, owner)
+                value = {"generation": generation, "result": result}
+                if previous:
+                    tx.replace(PERMISSIONS, owner, value, expected_revision=previous.revision, updated_at=stamp)
+                else:
+                    tx.insert(PERMISSIONS, owner, value, created_at=stamp)
+            return result
+        finally:
+            self.probe_guard.release()
+
+    def archive_job(self, owner, job_id):
+        with self.db.write() as tx:
+            row = tx.get(JOBS, job_id)
+            if (not row or row.payload["owner"] != owner or row.payload["channel"] != "api"
+                    or row.payload["status"] not in {"blocked", "failed"}):
+                raise ReportFormatError("只能归档已失败或暂停的全量 API 任务")
+            stamp = now().isoformat()
+            value = {**row.payload, "status": "archived", "updated_at": stamp}
+            tx.replace(JOBS, job_id, value, expected_revision=row.revision, updated_at=stamp)
+        return _public(value, PUBLIC_JOBS)
+
+    @staticmethod
+    def _requeue(tx, row, stamp):
+        value = {**row.payload, "status": "queued", "next_check": None, "error": None,
+                 "manager_attempts": 0, "updated_at": stamp}
+        for field in ("error_code", "request_id", "failed_stage", "http_status"):
+            value.pop(field, None)
+        tx.replace(JOBS, row.id, value, expected_revision=row.revision, updated_at=stamp)
+        return value
+
     def retry(self, owner, job_id):
         with self.db.write() as tx:
             row = tx.get(JOBS, job_id)
             if not row or row.payload["owner"] != owner or row.payload["status"] not in {"failed", "blocked"}:
                 raise ReportFormatError("此任务无法重试")
-            stamp = now().isoformat()
-            value = {**row.payload, "status": "queued", "next_check": None, "error": None, "manager_attempts": 0, "updated_at": stamp}
-            tx.replace(JOBS, job_id, value, expected_revision=row.revision, updated_at=stamp)
+            if row.payload["channel"] == "api" and row.payload["generation"] != self.client.credential_scope:
+                raise ReportFormatError("Amazon 授权已变更，请按原周重新申请")
+            value = self._requeue(tx, row, now().isoformat())
         self.kick()
         return _public(value, PUBLIC_JOBS)
 
     def status(self, owner):
         with self.db.read() as tx:
-            jobs = tx.list_fields(JOBS, tuple(f"$.{key}" for key in PUBLIC_JOBS), where={"$.owner": owner}, limit=20)
+            permission = tx.get(PERMISSIONS, owner)
+            jobs = []
+            last_success = {}
+            for row in tx.list(JOBS):
+                job = row.payload
+                if job["owner"] != owner or job["status"] == "archived":
+                    continue
+                if job["status"] == "finished":
+                    last_success.setdefault(job["channel"], row.updated_at)
+                if len(jobs) < 20:
+                    jobs.append(self._public_job(job))
             reports = tx.list_fields(REPORTS, tuple(f"$.{key}" for key in PUBLIC_REPORTS), where={"$.owner": owner}, limit=16)
         return {"settings": self.public_settings(owner), "scopes": scope_options(self.taxonomy(owner)), "inbox_path": str(self.downloads),
                 "aba_categories": [{"en": en, "zh": zh} for en, zh in ABA_CATEGORIES.items()],
@@ -370,7 +451,9 @@ class ReportInbox:
                             "original_limit": ARCHIVE_BYTES, "original_days": ORIGINAL_DAYS,
                             "structured_weeks": STRUCTURED_WEEKS},
                 "sources": self.list_sources(), "week": list(latest_ready_week()),
-                "jobs": [dict(zip(PUBLIC_JOBS, body[1:])) for body in jobs],
+                "jobs": jobs, "last_success": last_success,
+                "permission": permission.payload["result"] if permission and
+                    permission.payload["generation"] == self.client.credential_scope else None,
                 "reports": [dict(zip(PUBLIC_REPORTS, body[1:])) for body in reports]}
 
     def report(self, owner, report_id):
@@ -651,6 +734,8 @@ class ReportInbox:
     async def _sp_request(self, job, method, path, **kwargs):
         if self.client.credential_scope != job["generation"]:
             raise ReportFormatError("Amazon 账号或授权已变更，请重新申请")
+        job["_stage"] = ("create" if method == "POST" else "list" if path.endswith("/reports")
+                         else "document" if "/documents/" in path else "status")
         return await self.client._official_request(method, path, single_attempt=True,
             _business_operation="search_terms_report", _marketplace_id=US,
             headers={"User-Agent": AGENT}, **kwargs)
@@ -709,6 +794,7 @@ class ReportInbox:
         if limit <= 0:
             raise ExportPaused("报表下载或原件归档配额已用完")
         with EncryptedReport(self.root) as archive:
+            job["_stage"] = "download"
             async with httpx.AsyncClient(timeout=45, follow_redirects=False) as downloader:
                 async with downloader.stream("GET", url.geturl(), headers={"User-Agent": AGENT}) as response:
                     response.raise_for_status()
@@ -838,16 +924,20 @@ class ReportInbox:
             self.update(job, status="blocked", error=str(exc))
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            if status in {401, 403}:
-                self.update(job, status="blocked", error=f"Amazon 周报 API 授权失败（HTTP {status}）")
-            elif status == 429:
+            if status == 429:
                 try:
                     delay = min(300, max(60, float(exc.response.headers.get("Retry-After", "60"))))
                 except ValueError:
                     delay = 60
                 self.update(job, status="waiting", next_check=(now() + timedelta(seconds=delay)).isoformat())
             else:
-                self.update(job, status="failed", error=f"Amazon 报表服务返回 HTTP {status}")
+                if job["channel"] == "api":
+                    from app.services.amazon_report_permissions import describe_error
+                    stage = "lwa" if exc.request.url.path.endswith("/auth/o2/token") else job.get("_stage", "create")
+                    self.update(job, status="blocked" if status in {401, 403} else "failed",
+                                http_status=status, **describe_error(exc, stage))
+                else:
+                    self.update(job, status="failed", error=f"Amazon 报表服务返回 HTTP {status}")
         except ReportFormatError as exc:
             self.update(job, status="failed", error=str(exc))
         except (InvalidTag, UnicodeError, ValueError, OSError):

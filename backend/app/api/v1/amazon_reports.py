@@ -82,6 +82,24 @@ async def pickup(payload: DesktopImport, owner: User = Depends(require_owner)):
     return APIResponse(data=value, source="real")
 
 
+@router.post("/permissions")
+async def check_reports_permission(owner: User = Depends(require_owner)):
+    try:
+        value = await report_inbox.probe_permission(str(owner.id))
+    except ReportFormatError as exc:
+        raise invalid(exc) from exc
+    return APIResponse(data=value, source="real")
+
+
+@router.post("/jobs/{job_id}/archive")
+def archive_job(job_id: str, owner: User = Depends(require_owner)):
+    try:
+        value = report_inbox.archive_job(str(owner.id), job_id)
+    except ReportFormatError as exc:
+        raise invalid(exc) from exc
+    return APIResponse(data=value, source="real")
+
+
 @router.post("/weekly", status_code=202)
 async def request_week(payload: WeeklyImport, owner: User = Depends(require_owner)):
     try:
