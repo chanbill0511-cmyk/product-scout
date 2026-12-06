@@ -19,6 +19,16 @@ type PageObservation = {
   captured_at: string;
   amazon_badge: {asin: string; label: string | null; regular_price_usd: number | null; member_price_usd: number | null; promo_price_usd: number | null};
 };
+function coverage(result?: PoolResult) {
+  if (!result) return "查询完成";
+  const rows = references(result);
+  const states = rows.map(row => currentPrice(row.price, Date.now()).state);
+  const priced = states.filter(state => state === "observed").length;
+  const empty = states.filter(state => state === "no_price").length;
+  return `已查 ${rows.length} 件 · 有效报价 ${priced} 件` +
+    (empty ? ` · 无新品报价 ${empty} 件` : "") +
+    (priced + empty < rows.length ? ` · 待补 ${rows.length - priced - empty} 件` : "");
+}
 const sessionKey = "productscout.multi-discovery.v1";
 const money = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const errors: Record<string, string> = {
@@ -380,9 +390,9 @@ const MultiKeywordDiscovery = forwardRef<MultiKeywordActions, Props>(function Mu
     {batches.length > 0 && <>
       <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600" role="status">
         {batches.map(batch => <span key={batch.keyword}>{batch.keyword} · {batch.keyword === running ? (batch.retryAt
-          ? `Amazon 限流，预计 ${new Date(batch.retryAt).toLocaleTimeString("zh-CN")} 后自动重试`
+          ? `等待 Amazon 报价额度，预计 ${new Date(batch.retryAt).toLocaleTimeString("zh-CN")} 后自动继续`
           : batch.pendingPricing ? "后台核价中" : "查询目录中") :
-          batch.error || (batch.done ? `已查 ${batch.result?.catalog_snapshot.sample_count ?? 0} 件` : "等待查询")}</span>)}
+          batch.error || (batch.done ? coverage(batch.result) : "等待查询")}</span>)}
       </div>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-lg font-semibold">跨词筛选结果</h2>

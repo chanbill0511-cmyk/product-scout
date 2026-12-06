@@ -30,7 +30,7 @@ type Report = OfficialReport & {
   snippet_coverage?: { returned?: number | null; cloud_signals?: number; entries: { id: string; topic_id: string; status: "cited" | "read" | "waiting" | "excluded" }[] };
   snapshot_id: string; report_id: string; mode: "rules" | "ai"; model?: string; model_state?: string;
   generated_at?: string; summary: string; strengths: ReportRow[]; pain_points: ReportRow[];
-  statuses: Record<string, string>; can_generate: boolean; available_topics: number;
+  listing_schema_status?: string; statuses: Record<string, string>; can_generate: boolean; available_topics: number;
 };
 type ResearchJob = { job_id: string; status: string; phase?: string; result_available?: boolean; operation?: string; parameters?: { asins?: string[] }; error_code?: string; binding_status?: string };
 type Scope = { asin: string; opportunity_id?: string; catalog_job_id?: string; job_id?: string };
@@ -82,7 +82,7 @@ function ReportGroup({ title, rows, adopt, selected }: { title: string; rows: Re
         </p>
         {row.action && <p className="rounded-lg bg-slate-50 p-2.5 leading-relaxed text-slate-700"><b>样品核验</b>　{row.action}</p>}
         {(row.insight || row.hypothesis) && row.evidence_level !== "limited" && row.evidence_level !== "unknown" &&
-          <details className="text-slate-700"><summary className="cursor-pointer">展开本地 AI 解读</summary>
+          <details className="text-slate-700"><summary className="cursor-pointer">{row.insight ? "展开买家原文" : "查看待验证方向"}</summary>
             {row.insight && <p className="mt-1 leading-relaxed">{row.insight}</p>}
             {row.hypothesis && <p className="mt-1 leading-relaxed">待验证方向　{row.hypothesis}</p>}
           </details>}
@@ -295,6 +295,10 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
         <p>ASIN {asin} · Amazon 美国站{review?.archived && " · 已归档至此机会"}</p>
         {observed && <p>商品主题观察于 {observed}</p>}
       </div>
+      {report && <div className="text-xs text-slate-600">
+        <p>商品评论主题 {report.statuses.review_topics === "observed" ? "已取得" : "暂无当前证据"} · 片段为 Amazon 节选，不能推算全部评论。</p>
+        {report.listing_schema_status === "unresolved" && <p className="mt-1 text-amber-800">上架条件尚未全部解析，请在卖家后台核对。已取得的买家反馈仍可查看。</p>}
+      </div>}
       <ProductOverview product={report?.product} asin={asin} image={productImage} evidence={report ? () => showEvidence() : undefined} />
       <div className="review-tools">
         {report && <div role="tablist" aria-label="评论报告内容" className="review-tabs">
@@ -317,7 +321,7 @@ function ReviewPanel({ asin, onClose, scope, pending, actionError, actions, coll
       </div>
       <div className="review-model-actions">
         {report && <span className="flex items-center gap-2 text-xs font-medium text-teal-800">
-          {report.mode === "ai" && <Sparkles size={14} />}{report.mode === "ai" ? "本地 AI 评论报告" : "官方证据快览"}
+          {report.mode === "ai" && <Sparkles size={14} />}{report.mode === "ai" ? "本机分析 · 官方证据" : "官方证据快览"}
           {report.model && ` · ${report.model}`}{report.model_state === "partial" && " · 已保留可核对的内容"}
         </span>}
         <div className="flex flex-wrap items-center gap-2">

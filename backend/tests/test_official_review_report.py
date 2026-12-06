@@ -81,7 +81,8 @@ async def test_legacy_report_upgrades_from_archive_and_cites_actual_snippets(mon
     original = reports.read_report(db, "owner", authority, review)
     assert original["report_id"] == identity
     assert original["mode"] == "ai" and original["snippet_analysis"]["pending"]
-    assert original["topics"][0]["feedback_label"] == legacy["label"]
+    assert original["topics"][0]["feedback_label"] == "正向主题 · 收纳整理"
+    assert original["topics"][0]["insight"] == item["text"]
     calls = []
 
     async def interpret(facts):
@@ -108,7 +109,8 @@ async def test_legacy_report_upgrades_from_archive_and_cites_actual_snippets(mon
     assert upgraded["report_id"] == original["report_id"]
     assert upgraded["snippet_analysis"] == {"available": 2, "analyzed": 2, "pending": False}
     assert upgraded["insights"]["snippets"][0]["snippet_refs"] == ["fragment"]
-    assert upgraded["topics"][0]["feedback_label"] == "高瓶和刷具能放在一起"
+    assert upgraded["topics"][0]["feedback_label"] == "正向主题 · 收纳整理"
+    assert upgraded["insights"]["snippets"][0]["observation"] == item["text"]
     assert upgraded["topics"][0]["label"] == "收纳整理"
     assert not upgraded["topics"][1].get("feedback_label")
     assert upgraded["buyer_summary"] == {
@@ -382,3 +384,16 @@ def test_deep_report_keeps_full_topic_banks_disagreement_and_only_local_dimensio
     assert {"id": "S1", "dimension": "尺寸与适配", "cue": "有正负反馈，负向依据有限"} in outgoing["signals"]
     assert len(refs["S1"]) == 2
     assert not any(value in str(outgoing) for value in (ASIN, "Size-Overall", "13.1", strong["evidence_id"], pair["positive"]["id"]))
+
+
+def test_reversed_model_claim_is_never_rendered_as_customer_evidence():
+    review = feedback()
+    clip = {"id": "sticky", "text": "The tape is still holding strong.", "subtopic": "Tape"}
+    review["topics"][0]["review_snippets"] = [clip]
+    topic_id = reports._rows(review)[0]["id"]
+    wrong = dict(id=topic_id, label="胶带不牢", insight="胶带不牢", hypothesis="胶带不牢",
+                 action="胶带不牢", snippet_refs=["sticky"])
+    result = reports._render(review, [wrong])
+    assert "胶带不牢" not in str(result)
+    assert result["insights"]["snippets"][0]["observation"] == clip["text"]
+    assert not reports._render(review, [dict(wrong, snippet_refs=["missing"])])["insights"]["snippets"]

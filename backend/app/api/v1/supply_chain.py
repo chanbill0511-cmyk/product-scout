@@ -755,7 +755,7 @@ async def get_1688_search_task(task_id: str):
             "result": supplier_result,
             "raw_quality": (raw_result or {}).get("quality"),
         },
-        source="real",
+        source=supplier_search_source(supplier_result) if supplier_result else "missing",
         data_timestamp=(supplier_result or {}).get("captured_at"),
     )
 
@@ -814,6 +814,7 @@ async def scraper_status():
     profile_enrichment = None
     detail_enrichment = None
     site_session = {"state": "unknown"}
+    blocked_until = None
     if available:
         health = await scraper_1688.get_health()
         browser_ready = health.get("browser_ready", False) if health else False
@@ -821,6 +822,10 @@ async def scraper_status():
         detail_enrichment = await scraper_1688.get_product_detail_status()
         try:
             site_session = await scraper_1688.runtime_request("GET", "/runtime/site-session")
+            runtime = await scraper_1688.runtime_request("GET", "/runtime")
+            until = _parse_iso_datetime((runtime.get("state") or {}).get("blocked_until"))
+            if until and until > datetime.now(timezone.utc):
+                blocked_until = until.isoformat()
         except (httpx.HTTPError, ValueError, AttributeError):
             pass
     return APIResponse(
@@ -832,6 +837,7 @@ async def scraper_status():
             "profile_enrichment": profile_enrichment,
             "detail_enrichment": detail_enrichment,
             "site_session": site_session,
+            "blocked_until": blocked_until,
         },
         source="real",
     )

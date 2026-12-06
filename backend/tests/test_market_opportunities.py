@@ -377,6 +377,72 @@ async def test_capture_match_validates_real_history_before_transaction_and_repla
         assert captured.status_code == 200, captured.text
         draft = captured.json()["data"]["opportunity"]["sourcing_matches"][-1]
         detail = draft["source_evidence"]["detail_observation"]
-        assert (detail["price"], detail["currency"], detail["moq"], draft["supplier_name"]) == (10.2, "CNY", 1, "Fixture supplier")
+        assert (detail["display_price_cny"], detail["moq"], draft["supplier_name"]) == (10.2, 1, "Fixture supplier")
+        assert detail["price"] is None and detail["currency"] is None and not detail["tiers"]
         assert detail["observed_at"] == "2026-12-03T13:13:33+00:00"
         assert not draft["quotes"] and not draft["is_supplier_verified"]
+
+
+def test_confirmed_tier_cannot_cross_supplier_or_be_relabelled(opportunity):
+    store, value = opportunity
+    op = _match(store, _concept(store, _reference(store, value)))
+    oid = op["opportunity_id"]
+    mid = op["sourcing_matches"][0]["match_id"]
+    with pytest.raises(OpportunityError) as caught:
+        store.add_quote(oid, mid, dict(_quote(), supplier_name="Other"), expected_revision=op["revision"], request_id="wrong")
+    assert caught.value.code == "QUOTE_SUPPLIER_MISMATCH"
+    op = store.add_quote(oid, mid, _quote(), expected_revision=op["revision"], request_id="valid")["opportunity"]
+    for name in ("Elsewhere", None):
+        with pytest.raises(OpportunityError) as caught:
+            store.update_sourcing_match(oid, mid, {"supplier_name": name}, expected_revision=op["revision"])
+        assert caught.value.code == "QUOTE_SUPPLIER_MISMATCH"
+    assert store.get(oid)["revision"] == op["revision"]
+
+
+def test_detail_observation_requires_unambiguous_complete_evidence():
+    from app.services.sourcing_detail_observation import detail_observation
+    run = dict(task_id="detail", source_task_id="list", selected_offer_id="12345",
+               enrichment_section="detail", task_type="enrich", status="succeeded")
+    offer = dict(offer_id="12345", price_range=dict(min=10, max=20, unit="元"), moq=5,
+                 quote_evidence={"source": "sku_dom", "moq_explicit": False})
+    result = dict(source="1688", products=[offer], captured_at="2026-12-03T13:13:33Z")
+    def check(**kw):
+        return detail_observation(dict(run=run, result={**result, **kw}), "detail", "list", "12345")
+    assert check()["price"] is None and check()["moq"] is None
+    assert not check(products=[offer, offer]) and not check(quality={"partial": True})
+    assert not check(source="unknown") and not check(source="mock")
+
+
+def test_listing_price_does_not_override_selected_sku_and_detail_time():
+    from app.services.sourcing_detail_observation import detail_observation
+    run = dict(task_id="detail", source_task_id="list", selected_offer_id="12345",
+               enrichment_section="detail", task_type="enrich", status="succeeded")
+    offer = dict(offer_id="12345", price_range=dict(min=4.38, max=4.38, unit="元"), moq=1,
+                 detail_enrichment=dict(observed_at="2026-12-06T12:01:00Z", source_task_id="list"),
+                 quote_evidence=dict(status="listing_only", source="sku_dom", moq_explicit=True))
+    result = dict(source="1688", products=[offer], captured_at="2026-12-06T12:00:00Z")
+    def check():
+        return detail_observation(dict(run=run, result=result), "detail", "list", "12345")
+    assert check()["display_price_cny"] == 4.38 and check()["price"] is None
+    assert check()["observed_at"] == "2026-12-06T12:01:00+00:00"
+    tier = dict(quantity=10, sku_id="abc", unit="套", unit_price=9.5, currency="CNY")
+    offer.update(price_tiers=[tier])
+    assert not check()["tiers"]
+    offer["quote_evidence"]["status"] = "reviewable"
+    assert check()["price"] == 9.5 and check()["tiers"] == [tier]
+    offer["price_tiers"].append(dict(tier, quantity=50, unit_price=8.5))
+    assert len(check()["tiers"]) == 2 and check()["price"] is None
+    offer["price_tiers"].append(tier)
+    assert not check()["tiers"] and check()["price"] is None
+    offer["detail_enrichment"]["source_task_id"] = "other"
+    assert check() is None
+
+
+def test_detail_link_alone_is_not_a_supplier_quote(opportunity):
+    store, value = opportunity
+    op = _match(store, _concept(store, _reference(store, value)))
+    with pytest.raises(OpportunityError) as caught:
+        store.add_quote(op["opportunity_id"], op["sourcing_matches"][0]["match_id"],
+                        dict(_quote(), quote_reference="1688 商品详情 https://detail.1688.com/offer/12345678.html · 采集 task · 2026-12-06"),
+                        expected_revision=op["revision"], request_id="no-supplier-proof")
+    assert caught.value.code == "QUOTE_REFERENCE_REQUIRED"

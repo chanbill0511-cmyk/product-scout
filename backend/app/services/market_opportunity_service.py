@@ -65,6 +65,17 @@ def _key(value):
     return " ".join(unicodedata.normalize("NFKC", str(value or "")).casefold().split())
 
 
+def check_quote_supplier(match, quote):
+    if not quote or not quote.get("match_confirmed"):
+        return
+    reference = str(quote.get("quote_reference") or "").strip()
+    if reference.startswith("1688 商品详情 ") and " · 采集 " in reference:
+        raise OpportunityError("QUOTE_REFERENCE_REQUIRED", "请提供实际供应商报价依据，不能直接确认自动带入的详情记录")
+    supplier = _key(match.get("supplier_name"))
+    if supplier and supplier != _key(quote.get("supplier_name")):
+        raise OpportunityError("QUOTE_SUPPLIER_MISMATCH", "已核对报价的供应商须与货源一致，请为其他供应商另建货源")
+
+
 def opportunity_research_scope(opportunity):
     return {"opportunity_id": opportunity["opportunity_id"], "marketplace": "US",
             "keyword": _key(opportunity["keyword"]), "category": _key(opportunity.get("category") or "general"),
@@ -700,6 +711,11 @@ class MarketOpportunityStore:
                 raise OpportunityError("MATCH_REASON_REQUIRED", "确认匹配需要规格核对说明")
             if data.get("match_status", match["match_status"]) is None:
                 raise OpportunityError("INVALID_MATCH_STATUS", "匹配状态不能为 null")
+            if _key(match.get("supplier_name")) != _key(proposed.get("supplier_name")):
+                for quote in match.get("quotes", []):
+                    if quote.get("match_confirmed") and not _key(proposed.get("supplier_name")):
+                        raise OpportunityError("QUOTE_SUPPLIER_MISMATCH", "已有核对报价，不能清空货源供应商")
+                    check_quote_supplier(proposed, quote)
             changed = any(match.get(key) != item for key, item in data.items())
             match.update(data)
             if changed: match["updated_at"] = _now()
@@ -713,6 +729,12 @@ class MarketOpportunityStore:
             match = find_sourcing_match(value, match_id)
             if match is None: raise OpportunityError("SOURCE_MATCH_NOT_FOUND", "供货匹配不存在", 404)
             if match["scope"] != opportunity_research_scope(value): raise OpportunityError("CONCEPT_SCOPE_STALE", "旧范围报价只能保留历史，请选择当前方案")
+            check_quote_supplier(match, data)
+            if data.get("match_confirmed") and not _key(match.get("supplier_name")):
+                # Older URL-only matches may have no supplier recorded yet.
+                for existing in match.get("quotes", []):
+                    check_quote_supplier(data, existing)
+                match["supplier_name"] = data["supplier_name"]
             quoted_unit = data.get("quote_sales_unit") or {}
             same_unit = (_key(quoted_unit.get("label")) == _key(match["sales_unit"]["label"])
                          and quoted_unit.get("units_per_sale") == match["sales_unit"]["units_per_sale"])

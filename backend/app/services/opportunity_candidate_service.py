@@ -13,7 +13,7 @@ from app.core.selection_db import SelectionDB, RevisionConflict, SelectionDataba
 from app.services.market_opportunity_service import (
     OPPORTUNITIES, OpportunityError, _hash, _now, opportunity_from_document,
     opportunity_storage_payload, opportunity_research_scope, find_concept_version,
-    find_sourcing_match, find_opportunity_quote,
+    find_sourcing_match, find_opportunity_quote, check_quote_supplier,
 )
 from app.services.candidate_project_service import (
     CandidateProjectStore, CANDIDATE_NAMESPACE, CANDIDATE_SOURCE_INDEX,
@@ -239,6 +239,7 @@ class OpportunityCandidateStore:
         quote = find_opportunity_quote(opportunity, data.get("quote_id")) if data.get("quote_id") else None
         if data.get("quote_id") and (not quote or quote.get("match_id") != match["match_id"] or quote.get("concept_version_id") != version["version_id"] or quote.get("scope") != scope):
             raise OpportunityError("QUOTE_SCOPE_MISMATCH", "报价须属于所选方案与货源匹配")
+        check_quote_supplier(match, quote)
         source = {"kind": "OFFER_URL", "offer_id": match["offer_id"], "offer_url": match["offer_url"]}
         if match["source"]["kind"] == "CAPTURE":
             source = deepcopy(match.get("source_evidence") or {})
@@ -359,6 +360,7 @@ class OpportunityCandidateStore:
             if payload["quote_id"] and (not quote or not match or quote["match_id"] != match["match_id"]
                     or quote["concept_version_id"] != version["version_id"] or quote["scope"] != scope):
                 raise OpportunityError("QUOTE_SCOPE_MISMATCH", "报价须属于所选方案与供货匹配")
+            check_quote_supplier(match, quote)
             project = self.candidates._new_project({"name": payload["name"] or version["name"],
                 "keyword": opportunity["keyword"], "category": opportunity["category"], "target_market": "US",
                 "asin": reference["asin"] if reference else "", "target_price": version.get("target_price_usd")})

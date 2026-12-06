@@ -238,8 +238,14 @@ async def cancel_catalog_job(job_id: str, owner: User = Depends(require_owner)):
 
 
 @router.get("")
-async def list_opportunities(status: Optional[str] = Query(default=None, pattern="^(active|watch|archived)$")):
-    return APIResponse(data={"opportunities": market_opportunity_store.list_opportunities(status=status)}, source="real")
+def list_opportunities(status: Optional[str] = Query(default=None, pattern="^(active|watch|archived)$"),
+                       compact: bool = False):
+    items = market_opportunity_store.list_opportunities(status=status)
+    if compact:
+        fields = ("opportunity_id", "revision", "keyword", "status", "presentation", "summary",
+                  "readiness", "decision_next_step", "profit_screen_summary", "profit_threshold_summary")
+        items = [{field: item.get(field) for field in fields} for item in items]
+    return APIResponse(data={"opportunities": items}, source="real")
 
 
 @router.post("")

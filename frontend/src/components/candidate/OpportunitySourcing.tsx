@@ -46,6 +46,16 @@ export default function OpportunitySourcing(props: any) {
     confirmed,
     setQuote,
   } = props;
+  const detail = matchObj?.source_evidence?.detail_observation;
+  const normalizedName = (value?: string) => (value || "").normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
+  const supplierMismatch = Boolean(matchObj?.supplier_name) && normalizedName(supplier) !== normalizedName(matchObj?.supplier_name);
+  const tierError = minQty && maxQty && Number(minQty) > Number(maxQty) ? "数量档下限不能大于上限" :
+    moq && [minQty, maxQty].some(v => v && Number(v) < Number(moq)) ? "数量档不能低于起订量" : "";
+  const confirmationError = !confirmed ? "" : matchObj?.match_status !== "confirmed" ? "请先核对货源规格" :
+    supplierMismatch ? "供应商与当前货源不一致，请另建货源" :
+    reference.trim().startsWith("1688 商品详情 ") && reference.includes(" · 采集 ") ? "请用实际报价依据替换自动带入的详情记录" :
+    !(Number(price) > 0 && currency && Number(moq) > 0 && date && reference.trim().length >= 4)
+      ? "确认报价需要正数价格、币种、起订量、日期和报价依据" : "";
   const comparableIds = new Set(selected?.comparable_reference_ids || []);
   const comparableAsins = new Set((o.references || []).filter((item: any) => comparableIds.has(item.reference_id) && item.role === "direct" && sameOpportunityScope(item.scope, o.research_scope)).map((item: any) => item.asin));
   const peerPrices = (o.decision_analysis?.competitors || []).filter((row: any) => comparableAsins.has(row.asin) && row.price.price_min_usd != null);
@@ -109,7 +119,7 @@ export default function OpportunitySourcing(props: any) {
         <input
           className={input}
           value={supplier}
-          onChange={(e) => setSupplier(e.target.value)}
+          onChange={(e) => { setSupplier(e.target.value); setConfirmed(false); }}
         />
       </label>
       <button
@@ -156,7 +166,13 @@ export default function OpportunitySourcing(props: any) {
       {matchObj && (
         <>
           {matchObj.source_evidence?.detail_observation && <div className="flex flex-wrap items-center gap-2 text-sm">
-            <span>已归档 1688 详情观测，规格与数量档待核对。</span>
+            <div className="space-y-1">
+              <p>已归档 1688 详情观测 · {new Date(detail.observed_at).toLocaleString("zh-CN")}</p>
+              {detail.display_price_cny != null && <p>商品展示价 ¥{detail.display_price_cny}，不能当作供应商确认价。</p>}
+              {detail.tiers?.length ? <ul>{detail.tiers.map((t: any) =>
+                <li key={JSON.stringify([t.sku_id,t.quantity])}>SKU {t.sku_id} · {t.quantity} {t.unit}起 · ¥{t.unit_price}/{t.unit} · 待核对</li>)}</ul>
+                : <p className="text-amber-800">缺少可核验的 SKU 数量档，请另填供应商报价依据。</p>}
+            </div>
             <button className="btn-light" type="button" disabled={busy} onClick={() => fillDetailObservation(matchObj)}>带入详情观测</button>
           </div>}
           <div className="flex items-center gap-4 border-y border-slate-200 py-3">
@@ -307,11 +323,12 @@ export default function OpportunitySourcing(props: any) {
               checked={confirmed}
               onChange={(e) => setConfirmed(e.target.checked)}
             />
-            我已核对报价与销售规格
+            我已核对供应商、报价、数量档和销售规格
           </label>
+          {(tierError || confirmationError) && <p role="alert" className="text-sm text-amber-900">{tierError || confirmationError}</p>}
           <button
             className="btn-dark"
-            disabled={busy || reason.length < 2 || !supplier}
+            disabled={busy || reason.trim().length < 2 || !supplier.trim() || Boolean(tierError || confirmationError)}
             onClick={async () => {
               const x = await write(`/sourcing-matches/${match}/quotes`, {
                 supplier_name: supplier,
@@ -340,7 +357,7 @@ export default function OpportunitySourcing(props: any) {
           <div className="divide-y">
             {(matchObj.quotes || []).map((q: any) => (
               <p className="py-2 text-sm" key={q.quote_id}>
-                {q.quote_currency || "未知币种"} {q.quoted_price ?? "未知"} ·
+                {q.supplier_name} · {q.quote_currency || "未知币种"} {q.quoted_price ?? "未知"} ·
                 起订 {q.moq ?? "未知"} · 数量档 {q.quantity_min ?? "未知"}–
                 {q.quantity_max ?? "未知"} ·{" "}
                 {q.match_confirmed ? "已核对" : "待核对"}

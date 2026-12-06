@@ -14,11 +14,11 @@ type Download = { source_id: string; name: string; kind: string; size: number };
 type Permission = {status: "ok" | "denied" | "error"; message: string; request_id?: string; error_code?: string; checked_at: string};
 type Job = { job_id: string; channel: string; name: string; status: string; error?: string; report_id?: string;
   action?: "check_permission" | "reapply" | "retry" | "configure"; failed_stage?: string; request_id?: string;
-  error_code?: string; updated_at?: string };
+  error_code?: string; updated_at?: string; period_end?: string; requested_scope?: string; focus?: string[] };
 type ReportCategory = CategoryName & {search_term?: string | null};
 type BrowserReportKind = "poe" | "search_terms";
 type Report = { report_id: string; kind: string; display_name: string; niche?: string; size: number;
-  period_start?: string; period_end: string; rows: number; retained: number; filter_verified: boolean;
+  matched_rows?: number; valid_rows?: number; period_start?: string; period_end: string; rows: number; retained: number; filter_verified: boolean;
   original_state?: string; clicked_filter?: string; source?: string; imported_at?: string; requested_scope?: string };
 type Fact = { keyword: string; row: number; frequency_rank?: number; search_volume?: number;
   products: {asin: string; click_rank?: number}[]; category?: ResearchCategory; clicked_categories?: string[] };
@@ -268,6 +268,7 @@ export default function AmazonReportInbox() {
     <div className="space-y-3 rounded-lg border border-teal-100 bg-teal-50/40 p-3">
       <div>
         <h4 className="font-medium">细分市场搜索词周报</h4>
+        {permission?.status === "denied" && <p className="mt-1 text-sm text-amber-900">全量 API 访问被拒。仍可使用下方网页筛选下载，结果仅覆盖所选搜索词。</p>}
         <p className="mt-1 text-xs text-slate-600">卖家后台按关键词近似匹配搜索词。筛选结果可能跨商品类目，同一细分市场的部分词也可能没有命中。</p>
       </div>
       {draft && <dl className="grid gap-2 text-sm sm:grid-cols-3">
@@ -306,6 +307,8 @@ export default function AmazonReportInbox() {
           <button type="button" className="btn-light" disabled={!!busy || !data} onClick={checkPermission}>
             {busy === "permissions" ? "检测中…" : "检测 API 报表权限"}
           </button>
+          {permission?.status === "ok" && week && <button type="button" className="btn-light" disabled={!!busy}
+            onClick={() => void submit("weekly","/weekly",{period_end:week})}>申请全量周报（{week}）</button>}
           {data && <span className="text-xs text-slate-600">{lastSuccess(data, "api")}</span>}
         </div>
       </div>
@@ -333,6 +336,8 @@ export default function AmazonReportInbox() {
           <div className="min-w-0 text-sm"><span className="break-all">{job.name}</span>
             <span className="ml-2 text-slate-600">{statusLabels[job.status] || job.status}</span>
             {job.error && <p className="text-xs text-amber-800">{job.error}</p>}
+            {job.status === "finished" && job.channel === "browser_weekly" && job.report_id && job.focus?.[0] &&
+              <Link className="ml-2 text-teal-800 underline" href={`/opportunities?${new URLSearchParams({keyword:job.focus[0], category_scope:job.requested_scope || ""})}`}>用本次搜索词发现商品</Link>}
             {diagnostic && <p className="break-all text-xs text-slate-600">{diagnostic}</p>}
           </div>
           {failed && <div className="flex flex-wrap gap-2">
@@ -342,7 +347,9 @@ export default function AmazonReportInbox() {
                 permissionPanel.current?.scrollIntoView({block: "nearest"});
               }}>检测权限</button>}
             {job.action === "configure" && <Link className="btn-light" href="/settings">检查 SP-API 配置</Link>}
-            {!apiJob && <button type="button" className="btn-light" disabled={!!busy}
+            {apiJob && job.action === "reapply" && permission?.status === "ok" && job.period_end &&
+              <button type="button" className="btn-light" disabled={!!busy} onClick={() => void submit(job.job_id,"/weekly",{period_end:job.period_end})}>按原周重新申请</button>}
+            {(!apiJob || (job.action === "retry" && permission?.status !== "denied")) && <button type="button" className="btn-light" disabled={!!busy}
               onClick={() => void submit(job.job_id, `${jobPath}/retry`)}>重试</button>}
             {apiJob && <button type="button" className="btn-light" disabled={!!busy}
               onClick={() => void submit("archive", `${jobPath}/archive`)}>归档失败任务</button>}
@@ -377,7 +384,8 @@ export default function AmazonReportInbox() {
         return <li key={item.report_id} className="flex flex-wrap items-center justify-between gap-2 py-2">
         <div className="min-w-0 break-all text-sm">{item.niche || item.display_name}
           <span className="ml-2 text-slate-600">{item.period_end} · 入库 {item.retained}/{item.rows} 行 · {size(item.size)}
-            {item.filter_verified ? " · 搜索条件已核验" : ""}</span>
+            {item.filter_verified ? " · 搜索条件已核验" : ""}
+            {item.matched_rows != null && ` · 匹配 ${item.matched_rows} 行`}</span>
           {item.original_state && item.original_state !== "managed" && <span className="ml-2 text-slate-600">
             {item.original_state === "source_only" ? "原件在收件箱" : item.original_state === "expired" ? "原件保留期已结束" : "结构化记录"}</span>}
           {item.clicked_filter && <span className="block text-xs text-slate-600">Amazon 最高点击分类筛选 · {item.clicked_filter}</span>}

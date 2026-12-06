@@ -1064,6 +1064,7 @@ export default function SupplyChainPage() {
   };
 
   // 仅在用户主动检查时访问本地采集服务，不在页面加载时探测。
+  const [blockedUntil, setBlockedUntil] = useState<string>();
   const [siteSession, setSiteSession] = useState<SiteObservation>({});
   const checkScraperStatus = async () => {
     try {
@@ -1075,6 +1076,7 @@ export default function SupplyChainPage() {
       setProfileEnrichment(d?.profile_enrichment ?? null);
       setDetailEnrichment(d?.detail_enrichment ?? null);
       setSiteSession(d?.site_session ?? {});
+      setBlockedUntil(d?.blocked_until || undefined);
     } catch { setScraperOnline(false); setBrowserReady(false); setSiteSession({}); }
   };
 
@@ -1288,6 +1290,7 @@ export default function SupplyChainPage() {
         refreshProfileEnrichmentStatus();
         setBudgetRefresh(n=>n+1);
         const reason=crawlReason(task.completed_reason || task.error_category);
+        if (["AUTH_REQUIRED", "ANTI_BOT"].includes(task.error_category || "")) void checkScraperStatus();
         setErrorCode(task.error_category === "ANTI_BOT" ? "AUTH_REQUIRED" : task.error_category || null);
         setHistoryNotice(`${task.status === "partial" ? "本次采集部分完成" : task.status === "cancelled" ? "采集任务已取消" : task.status === "interrupted" ? "采集任务已中断" : "采集任务未完成"}：${reason}。${hasCheckpoint ? "已保留取得的列表，缺失字段需核验。" : "此前可见结果不会因此清空。"}`);
         setSearchLoading(false);
@@ -1298,8 +1301,18 @@ export default function SupplyChainPage() {
     return;
   };
 
+  useEffect(() => {
+    if (!blockedUntil) return;
+    const timer = setTimeout(() => setBlockedUntil(undefined), Math.max(0, Date.parse(blockedUntil) - Date.now()));
+    return () => clearTimeout(timer);
+  }, [blockedUntil]);
   const handleSupplierSearch = async (source: "1688" | "alibaba", forceRefresh = false) => {
     if (source === "1688" && (activeTaskRef.current || searchLoading)) return;
+    if (source === "1688" && blockedUntil && forceRefresh) {
+      setErrorCode("AUTH_REQUIRED");
+      setError(`平台验证冷却至 ${new Date(blockedUntil).toLocaleString("zh-CN")}。仍可查看采集记录。`);
+      return;
+    }
     if (source === "1688" && navigationRemaining === 0) {setError("当日导航额度已用完；仍可查看历史和已有任务。");setErrorCode("PAGE_BUDGET_EXCEEDED");return;}
     if (source === "1688" && (!Number.isInteger(Number(targetResults)) || Number(targetResults) < 1 || Number(targetResults) > 180)) {setError("目标商品数须为 1 至 180 的整数。");return;}
     if (!searchKeyword.trim()) return;
@@ -1667,6 +1680,7 @@ export default function SupplyChainPage() {
               <button type="button" onClick={checkScraperStatus} className="text-xs text-slate-600 underline" title="只检查本地采集服务状态">检查本地服务</button>
               <span role="status" className="border-l pl-2 text-xs text-slate-700">
                 1688 会话 · {siteLabels[siteSession.state || "unknown"] || "未知"}
+                {blockedUntil && <b className="text-amber-900"> · 冷却至 {new Date(blockedUntil).toLocaleTimeString("zh-CN")}</b>}
                 {siteSession.observed_at && ` · ${formatSnapshotTime(siteSession.observed_at)} 观测`}
               </span>
               <StartScraperService serviceOnline={scraperOnline === true} onReady={result=>{setScraperOnline(result.service_ready);setBrowserReady(result.browser_ready);setBudgetRefresh(n=>n+1);}} />
@@ -2528,7 +2542,7 @@ export default function SupplyChainPage() {
               {errorCode && SCRAPER_SETTINGS_CODES.has(errorCode) && <Link href={errorCode === "INTEGRATION_DISABLED" ? "/settings#runtime-scraper_1688" : "/settings#scraper-control"} className="px-4 py-2 bg-slate-100 text-slate-700 rounded-lg text-sm hover:bg-slate-200">查看许可与额度</Link>}
               {errorCode === "SCRAPER_SERVICE_UNAVAILABLE" && <StartScraperService serviceOnline={scraperOnline === true} onReady={result=>{setScraperOnline(result.service_ready);setBrowserReady(result.browser_ready);}} />}
             </div>
-            {errorCode === "AUTH_REQUIRED" && <p className="mt-3 text-xs text-amber-800">完成验证后仍需等待冷却结束；系统不会自动清除冷却或重试。</p>}
+            {errorCode === "AUTH_REQUIRED" && <p className="mt-3 text-xs text-amber-800">{blockedUntil ? `冷却至 ${new Date(blockedUntil).toLocaleString("zh-CN")}，完成验证后可重新搜索。` : "浏览器连接不代表搜索页已通过验证。请在固定窗口完成验证后重新搜索。"}</p>}
           </div>
         ) : (
           <ErrorState message={error} onRetry={() => handleSupplierSearch(activeTab === "supplier1688" ? "1688" : "alibaba")} />

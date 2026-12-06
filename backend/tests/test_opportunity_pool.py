@@ -244,6 +244,9 @@ async def test_pricing_jobs_wait_for_retry_after_and_only_requery_throttled_asin
     assert timedelta(seconds=44) <= retry - started <= timedelta(seconds=45)
     previous = discovery.pricing_records(queue._get(first["job_id"]))[0]
     second = queue.submit_pricing("owner", catalog["job_id"], [ASINS[2]], "next-pricing")
+    assert queue.get("owner", second["job_id"])["retry_not_before"] == queued["retry_not_before"]
+    assert queue.get("owner", first["job_id"])["pricing_coverage"] == {
+        "requested": 2, "priced": [ASINS[0]], "no_price": [], "missing": [ASINS[1]], "retrying": [ASINS[1]]}
     assert await queue.run_one(second["job_id"]) is None
     assert queue.peek_queued() is None
     other = await run_lookup(queue, request="catalog-during-cooldown")

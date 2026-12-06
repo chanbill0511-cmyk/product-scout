@@ -70,3 +70,22 @@ async def test_owner_required_for_diagnostic_and_archive():
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
         for path in ('permissions', 'jobs/id/archive'):
             assert (await client.post('/api/v1/amazon-reports/'+path)).status_code == 401
+
+
+async def test_permission_denial_blocks_new_and_retried_jobs_until_rechecked(tmp_path, monkeypatch):
+    service, job = setup(tmp_path)
+    await service.run_once()
+    probe = await service.probe_permission("owner")
+    assert probe["status"] == "denied"
+    with pytest.raises(ReportFormatError, match="网页|筛选"):
+        service.enqueue_week("owner", job["period_end"])
+    with pytest.raises(ReportFormatError):
+        service.retry("owner", job["job_id"])
+    assert service.enqueue_browser("owner", inbox.SEARCH_TERMS, scope="under_desk_drawers")[0]["focus"] == ["under desk drawer"]
+    async def allowed(*args, **kwargs):
+        return {"reports": []}
+    monkeypatch.setattr(service.client, "_official_request", allowed)
+    assert (await service.probe_permission("owner"))["status"] == "ok"
+    prior = next(j for j in service.status("owner")["jobs"] if j["channel"] == "api")
+    assert prior["action"] == "retry"
+    assert service.retry("owner", job["job_id"])["status"] == "queued"

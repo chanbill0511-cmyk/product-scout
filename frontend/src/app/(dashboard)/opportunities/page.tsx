@@ -56,7 +56,7 @@ export default function Opportunities() {
   const listRequest = useRef(0);
   const loadItems = useCallback(() => {
     const request = ++listRequest.current;
-    apiRequest<{ opportunities: Opportunity[] }>("/api/v1/opportunities")
+    apiRequest<{ opportunities: Opportunity[] }>("/api/v1/opportunities?compact=true")
       .then((x) => { if (request === listRequest.current) setItems(x.opportunities); })
       .catch(() => { if (request === listRequest.current) setError("机会列表暂时不可用"); });
   }, []);
@@ -116,7 +116,7 @@ export default function Opportunities() {
       const statuses = Object.values(results);
       setCoverNotice(`已补图 ${statuses.filter(result => result.status === "filled").length} 条，目录无图 ${statuses.filter(result => result.status === "no_image").length} 条，资料变化或已跳过 ${statuses.filter(result => ["changed", "skipped"].includes(result.status)).length} 条。`);
       if (statuses.some(result => result.status === "changed")) {
-        const { opportunities } = await apiRequest<{opportunities: Opportunity[]}>("/api/v1/opportunities");
+        const { opportunities } = await apiRequest<{opportunities: Opportunity[]}>("/api/v1/opportunities?compact=true");
         setItems(opportunities);
       }
     } catch (error) {

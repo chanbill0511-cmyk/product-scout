@@ -1,6 +1,7 @@
 """Short-lived catalog results on the shared Amazon research dispatcher."""
 
 from copy import deepcopy
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -201,6 +202,23 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
             self._wake.set()
         return self.public(record)
 
+    def get(self, owner, job_id):
+        # A fresh batch may wait on the previous batch's seller cooldown.
+        # Expose that wait without incrementing the retry count or mutating storage.
+        with self.db.read() as tx:
+            job = self._owned_result(owner, job_id, tx=tx)
+            public = self.public(job)
+            if job["operation"] == "pricing" and job["status"] == "queued":
+                waits = [job.get("retry_not_before") or ""]
+                waits.extend(until for _, until, account, generation in tx.list_fields(
+                    self.namespace, ("$.pricing_next_at", "$.account_scope", "$.credential_generation"),
+                    where={"$.operation": "pricing"}, limit=10000)
+                    if until and generation == job["credential_generation"]
+                    and account and json.loads(account) == job["account_scope"])
+                if max(waits) > now():
+                    public["retry_not_before"] = max(waits)
+            return public
+
     def queued_jobs(self, tx):
         records = [row.payload for row in tx.list(self.namespace)]
         cooldowns = {}
@@ -352,6 +370,21 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
         value.pop("pricing_next_at", None)
         value.pop("pricing_retry_asins", None)
         value.pop("pricing_prior_results", None)
+        if row["operation"] == "pricing":
+            requested = set(row["parameters"]["asins"])
+            observed, priced = set(), set()
+            for result in pricing_records(row):
+                component = (result.get("components") or {}).get("competitive_summary") or {}
+                for asin, _, amounts in pricing_response_rows(component, requested):
+                    observed.add(asin)
+                    if amounts:
+                        priced.add(asin)
+            value["pricing_coverage"] = {
+                "requested": len(requested), "priced": sorted(priced),
+                "no_price": sorted(observed - priced), "missing": sorted(requested - observed),
+                "retrying": sorted(set(row.get("pricing_retry_asins") or []) - observed)
+                            if row["status"] == "queued" else [],
+            }
         if "page_token" in value.get("parameters", {}):
             value["parameters"].pop("page_token")
         if (value["phase"] == "collected" and value["status"] in {"succeeded", "partial"}

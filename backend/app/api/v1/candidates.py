@@ -454,7 +454,8 @@ async def _resolve_candidate_source(source: CandidateSource) -> dict:
     quality = result.get("quality") or {}
     if (
         run.get("task_id") != source.capture_task_id or run.get("status") != "succeeded"
-        or result.get("source") in {"mock", "simulated", "mock_fallback"} or "MOCK_DATA" in (quality.get("warnings") or [])
+        or run.get("task_type", "search") != "search" or quality.get("partial") is True
+        or result.get("source") not in {"1688", "real", "1688_snapshot"} or "MOCK_DATA" in (quality.get("warnings") or [])
     ):
         raise HTTPException(status_code=422, detail="找不到已成功保存的 1688 采集记录")
     offer = next((item for item in result.get("products") or [] if str(item.get("offer_id")) == source.offer_id), None)

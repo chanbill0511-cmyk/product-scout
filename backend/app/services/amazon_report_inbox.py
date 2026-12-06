@@ -40,7 +40,7 @@ REPORTS = "amazon_keyword_report_snapshots"
 SETTINGS = "amazon_report_settings"
 TAXONOMY = "amazon_report_taxonomy"
 ROOT_PATH = "/reports/2021-06-30"
-AGENT = "ProductScout/1.3.45 (Language=Python) Agent/ProductScout"
+AGENT = "ProductScout/1.3.46 (Language=Python) Agent/ProductScout"
 BROWSER_WEEKLY_LIMIT = 2 * 1024**2
 MINIMUM_BROWSER_SCOPE_SHARE = 0.9
 BASENAME = re.compile(r"search[ _-]*terms?|热门搜索词|搜索词|搜索术语|opportunity[ _-]*explorer|niche", re.I)
@@ -339,9 +339,19 @@ class ReportInbox:
         return self._submit(owner, identity, dict(channel="downloads", focus=focus, clicked_filter=clicked,
                             requested_scope=config["monitor_scope"], **selection))
 
+    def _check_report_access(self, owner, *, tx=None):
+        if tx is None:
+            with self.db.read() as reader:
+                return self._check_report_access(owner, tx=reader)
+        probe = tx.get(PERMISSIONS, owner)
+        if (probe and probe.payload["generation"] == self.client.credential_scope
+                and probe.payload["result"].get("status") == "denied"):
+            raise ReportFormatError("当前授权无法读取全量周报。请重新检测权限，或使用卖家后台筛选周报。")
+
     def enqueue_week(self, owner, end, *, scheduled=False):
         if not self.client.is_configured:
             raise ReportFormatError("请先配置 Amazon SP-API")
+        self._check_report_access(owner)
         start, end = _report_week(end)
         config = self.settings(owner)
         generation = self.client.credential_scope
@@ -480,6 +490,8 @@ class ReportInbox:
                 raise ReportFormatError("此任务无法重试")
             if row.payload["channel"] == "api" and row.payload["generation"] != self.client.credential_scope:
                 raise ReportFormatError("Amazon 授权已变更，请按原周重新申请")
+            if row.payload["channel"] == "api" and not row.payload.get("amazon_report_id"):
+                self._check_report_access(owner, tx=tx)
             value = self._requeue(tx, row, now().isoformat())
         self.kick()
         return _public(value, PUBLIC_JOBS)
@@ -496,7 +508,13 @@ class ReportInbox:
                 if job["status"] == "finished":
                     last_success.setdefault(job["channel"], row.updated_at)
                 if len(jobs) < 20:
-                    jobs.append(self._public_job(job))
+                    public = self._public_job(job)
+                    if (public.get("action") == "check_permission" and permission
+                            and permission.payload["generation"] == self.client.credential_scope
+                            and permission.payload["result"].get("status") == "ok"
+                            and permission.payload["result"]["checked_at"] > row.updated_at):
+                        public["action"] = "retry"
+                    jobs.append(public)
             reports = tx.list_fields(REPORTS, tuple(f"$.{key}" for key in PUBLIC_REPORTS), where={"$.owner": owner}, limit=16)
         return {"settings": self.public_settings(owner), "scopes": scope_options(self.taxonomy(owner)), "inbox_path": str(self.downloads),
                 "aba_categories": [{"en": en, "zh": zh} for en, zh in ABA_CATEGORIES.items()],
@@ -906,7 +924,9 @@ class ReportInbox:
             except DownloadBudgetExceeded:
                 self.charge(job, limit)
                 raise
-            self.charge(job, path.stat().st_size)
+            size = path.stat().st_size
+            self.charge(job, size)
+            self.update(job, size=size)
             await asyncio.to_thread(self._store_browser_file, job, path)
 
     def _store_browser_file(self, job, path):

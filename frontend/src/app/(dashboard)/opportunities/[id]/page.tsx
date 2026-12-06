@@ -482,9 +482,9 @@ export default function OpportunityDetail() {
       date.getFullYear(), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0"),
     ].join("-") : "";
     setSupplier(source.supplier_name || detail.supplier_name || "");
-    setPrice(detail.price == null ? "" : String(detail.price));
+    setPrice(detail.tiers?.length === 1 && detail.price != null ? String(detail.price) : "");
     setMoq(detail.moq == null ? "" : String(detail.moq));
-    setCurrency(detail.currency || "");
+    setCurrency(detail.tiers?.length === 1 ? detail.currency || "" : "");
     setDate(localDate);
     setMinQty(""); setMaxQty(""); setLead("");
     setReference(`1688 商品详情 ${source.offer_url} · 采集 ${detail.task_id} · ${detail.observed_at}`);

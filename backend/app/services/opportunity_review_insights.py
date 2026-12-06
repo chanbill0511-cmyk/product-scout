@@ -154,6 +154,7 @@ def _project(record, asin, now, *, archived=False):
     statuses["review_trends"] = "observed" if trends else "empty" if trend_component.get("status") == "empty" else "unavailable"
     return {"asin": asin, "snapshot_id": record.get("snapshot_id"), "component_key": key, "archived": archived,
             "topics": topics, "trends": trends, "statuses": statuses, "errors": errors, "returned_snippets": sum(returned),
+            "listing_schema_status": ((bundle.get("components") or {}).get("product_type_definition") or {}).get("status"),
             "product": _catalog_product(bundle, asin, now), "partial": component.get("status") == "partial"}
 
 
