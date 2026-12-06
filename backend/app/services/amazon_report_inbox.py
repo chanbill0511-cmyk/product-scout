@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import time
 from threading import Lock
 from urllib.parse import quote, urlsplit
 from urllib.parse import unquote
@@ -38,7 +39,7 @@ REPORTS = "amazon_keyword_report_snapshots"
 SETTINGS = "amazon_report_settings"
 TAXONOMY = "amazon_report_taxonomy"
 ROOT_PATH = "/reports/2021-06-30"
-AGENT = "ProductScout/1.3.41 (Language=Python) Agent/ProductScout"
+AGENT = "ProductScout/1.3.42 (Language=Python) Agent/ProductScout"
 MINIMUM_BROWSER_SCOPE_SHARE = 0.9
 BASENAME = re.compile(r"search[ _-]*terms?|热门搜索词|搜索词|搜索术语|opportunity[ _-]*explorer|niche", re.I)
 DEFAULT_FOCUS = ("cable management", "under desk drawer", "under sink organizer", "drawer dividers",
@@ -86,6 +87,7 @@ class ReportInbox:
         self.root = self.db.path.parent / "import_archives/amazon-keyword-reports"
         self.client = client or sp_api
         self.task = None
+        self.translation_task = None
         self.wake = None
         self.lease = None
         self.stopping = False
@@ -152,7 +154,10 @@ class ReportInbox:
             nodes = dict(previous)
             for identity, node in changes.items():
                 saved = previous.get(identity, {})
-                if saved.get("zh") and saved.get("zh_source") != "glossary" and not manual:
+                if (not manual and saved.get("zh_source") in {"glossary", "local_model"}
+                        and any(saved.get(k) != node.get(k) for k in ("en", "kind", "parent_id"))):
+                    node = {**node, "zh": None, "zh_source": None}
+                elif saved.get("zh") and saved.get("zh_source") != "glossary" and not manual:
                     node = {**node, "zh": saved["zh"], "zh_source": saved.get("zh_source")}
                 nodes[identity] = node
             if len(nodes) > 1000:
@@ -164,6 +169,69 @@ class ReportInbox:
                 tx.replace(TAXONOMY, owner, {"nodes": nodes}, expected_revision=row.revision, updated_at=stamp)
             else:
                 tx.insert(TAXONOMY, owner, {"nodes": nodes}, created_at=stamp)
+
+    def pending_translations(self, cooldown):
+        from app.services.amazon_poe_translation import BATCH_SIZE
+        with self.db.read() as tx:
+            rows = tx.list(TAXONOMY)
+        for row in rows:
+            nodes = {**official_nodes(), **row.payload["nodes"]}
+            batch = []
+            for key, node in row.payload["nodes"].items():
+                if (row.id, key) in cooldown or localize_node(node).get("zh"):
+                    continue
+                parent = " > ".join(part["en"] for part in trail(nodes, key)[:-1])
+                batch.append({**node, "parent": parent})
+                if len(batch) == BATCH_SIZE:
+                    break
+            if batch:
+                return row.id, batch
+        return None
+
+    def apply_translations(self, owner, entries, labels):
+        from app.services.amazon_poe_translation import valid_translation
+        with self.db.write() as tx:
+            row = tx.get(TAXONOMY, owner)
+            if not row:
+                return 0
+            nodes = dict(row.payload["nodes"])
+            changed = 0
+            for entry in entries:
+                key = entry["id"]
+                node = nodes.get(key)
+                name = valid_translation(labels.get(key))
+                if not name or not node or localize_node(node).get("zh"):
+                    continue
+                if any(node.get(k) != entry.get(k) for k in ("en", "kind", "parent_id")):
+                    continue
+                nodes[key] = {**node, "zh": name, "zh_source": "local_model"}
+                changed += 1
+            if changed:
+                tx.replace(TAXONOMY, owner, {**row.payload, "nodes": nodes},
+                           expected_revision=row.revision, updated_at=now().isoformat())
+            return changed
+
+    async def _run_translations(self):
+        from app.services.amazon_poe_translation import translate_category_batch
+        cooldown = {}
+        while not self.stopping:
+            delay = 10
+            try:
+                cooldown = {k: end for k, end in cooldown.items() if end > time.monotonic()}
+                pending = None if external_calls_disabled() else await asyncio.to_thread(
+                    self.pending_translations, cooldown)
+                if pending:
+                    owner, entries = pending
+                    labels = await translate_category_batch(entries)
+                    await asyncio.to_thread(self.apply_translations, owner, entries, labels)
+                    for entry in entries:
+                        if entry["id"] not in labels:
+                            cooldown[owner, entry["id"]] = time.monotonic() + 600
+                    delay = 1
+            except Exception as exc:
+                LOG.warning("Local POE translation paused (%s), retrying in 60s", type(exc).__name__)
+                delay = 60
+            await asyncio.sleep(delay)
 
     async def sync_branch(self, owner, scope):
         nodes = self.taxonomy(owner)
@@ -716,7 +784,7 @@ class ReportInbox:
             with self.db.read() as tx:
                 current = tx.list_fields(REPORTS, ("$.covered_phrases", "$.facts", "$.clicked_filter"),
                     where={"$.owner": row.id, "$.kind": SEARCH_TERMS, "$.period_end": end}, limit=32)
-                jobs = tx.list_fields(JOBS, ("$.status",),
+                jobs = tx.list_fields(JOBS, ("$.status", "$.download_confirmed"),
                     where={"$.owner": row.id, "$.channel": "browser_weekly", "$.period_end": end}, limit=4)
             clicked = policy.get("clicked_filter")
             if clicked:
@@ -728,7 +796,11 @@ class ReportInbox:
             if need is None:
                 continue
             if policy.get("browser_weekly"):
-                if len(jobs) < 3 and all(status == "finished" for _, status in jobs):
+                # An earlier filter may have failed before requesting an export.
+                # Keep confirmed requests serialized so manager rows remain unambiguous.
+                if len(jobs) < 3 and all(status == "finished" or (
+                    status in {"blocked", "failed"} and not confirmed
+                ) for _, status, confirmed in jobs):
                     self.enqueue_browser(row.id, SEARCH_TERMS, scheduled=True, term=need)
                 # A selected targeted route wins against scheduled full downloads.
                 continue
@@ -808,6 +880,7 @@ class ReportInbox:
         self.stopping = False
         self.wake = asyncio.Event()
         self.task = asyncio.create_task(self._run())
+        self.translation_task = asyncio.create_task(self._run_translations())
 
     def kick(self):
         if self.wake is not None:
@@ -820,6 +893,11 @@ class ReportInbox:
             with suppress(asyncio.CancelledError):
                 await self.task
             self.task = None
+        if self.translation_task:
+            self.translation_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self.translation_task
+            self.translation_task = None
         if self.lease is not None:
             os.close(self.lease)
             self.lease = None

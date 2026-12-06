@@ -1,10 +1,10 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { apiRequest } from "@/lib/api";
 import { opportunityError } from "@/lib/useDiscoveryJob";
-import { categoryPath, type CategoryName, type ResearchCategory } from "@/lib/amazonKeywordCategories";
+import { categoryPath, hasUntranslatedPoeCategories, type CategoryName, type ResearchCategory } from "@/lib/amazonKeywordCategories";
 import AmazonCategoryPicker from "@/components/market/AmazonCategoryPicker";
 
 type Source = { asin: string; title?: string; brand?: string; observed_at: string };
@@ -50,6 +50,8 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
   const category: Category = scope ? "storage_organization" : "recent";
   const [trend, setTrend] = useState("");
   const [scopes, setScopes] = useState<CategoryName[]>([]);
+  const taxonomyRevision = useRef(0);
+  const hasPendingLabels = hasUntranslatedPoeCategories(scopes);
   const [seed, setSeed] = useState(initialSeed);
   const [groups, setGroups] = useState<Group[]>([]);
   const [selected, setSelected] = useState<string[]>([]);
@@ -65,14 +67,43 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
   useEffect(() => {
     const controller = new AbortController();
     const query = new URLSearchParams({category, keyword: seed, category_scope: scope, trend});
+    const currentTaxonomyRevision = taxonomyRevision.current;
     setLoading(true);
     setError("");
     apiRequest<{groups: Group[]; scopes: CategoryName[]}>(`/api/v1/opportunities/discover/inspiration?${query}`, {signal: controller.signal})
-      .then(value => { if (!controller.signal.aborted) { setGroups(value.groups); setScopes(value.scopes ?? []); } })
+      .then(value => {
+        if (controller.signal.aborted) return;
+        setGroups(value.groups);
+        if (taxonomyRevision.current === currentTaxonomyRevision) setScopes(value.scopes ?? []);
+      })
       .catch(failure => { if (!controller.signal.aborted) setError(opportunityError(failure, "暂时无法读取目录样本。")); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [category, seed, scope, trend, revision, retry]);
+
+  useEffect(() => {
+    if (!hasPendingLabels) return;
+    const controller = new AbortController();
+    let timeout = window.setTimeout(refresh, 4000);
+
+    async function refresh() {
+      try {
+        const nextScopes = await apiRequest<CategoryName[]>("/api/v1/amazon-reports/taxonomy", {signal: controller.signal});
+        if (controller.signal.aborted) return;
+        taxonomyRevision.current += 1;
+        setScopes(nextScopes);
+        if (!hasUntranslatedPoeCategories(nextScopes)) return;
+      } catch {
+        // Keep the current options and retry when background reads fail.
+      }
+      if (!controller.signal.aborted) timeout = window.setTimeout(refresh, 4000);
+    }
+
+    return () => {
+      controller.abort();
+      window.clearTimeout(timeout);
+    };
+  }, [hasPendingLabels]);
 
   return <section id={inspirationPanelId} aria-label="关键词灵感" className="my-4 rounded-xl border border-teal-200 bg-teal-50/40">
     <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
@@ -91,8 +122,11 @@ export default function KeywordInspiration({initialSeed, revision, disabled, can
         </label>
       </div>
     </div>
-    <div className="px-4 pb-3"><AmazonCategoryPicker options={scopes} value={scope} label="Amazon 类目"
-      onChange={value => { setScope(value); setSelected([]); }} /></div>
+    <div className="px-4 pb-3">
+      <AmazonCategoryPicker options={scopes} value={scope} label="Amazon 类目"
+        onChange={value => { setScope(value); setSelected([]); }} />
+      {hasPendingLabels && <p className="mt-1 text-xs text-slate-600">本机模型分批补齐中文名称，保存后自动显示。也可在「类目汇总与报表」中手工调整。</p>}
+    </div>
     <label className="flex flex-wrap items-center gap-2 px-4 pb-2 text-sm">筛选关键词
       <input type="search" className="field max-w-72" value={seed} maxLength={200}
         placeholder="买家原词或中文释义" onChange={event => { setSeed(event.target.value); setSelected([]); }} />

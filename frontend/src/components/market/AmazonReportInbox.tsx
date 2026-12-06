@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { apiRequest, ApiError } from "@/lib/api";
-import { categoryPath, type CategoryName, type ResearchCategory } from "@/lib/amazonKeywordCategories";
+import { categoryPath, hasUntranslatedPoeCategories, type CategoryName, type ResearchCategory } from "@/lib/amazonKeywordCategories";
 import AmazonCategoryPicker from "@/components/market/AmazonCategoryPicker";
 import Link from "next/link";
 
@@ -106,7 +106,8 @@ export default function AmazonReportInbox() {
         ...(payload ? { body: JSON.stringify(payload) } : {}) });
       if (route === "/settings") setSettings(response);
       setNotice(action === "browser" ? "请在打开的专用 Chrome 完成 Seller Central 登录。" :
-        route === "/taxonomy/sync" ? "已同步当前 POE 类目，并补齐词表中已有的中文名称。" :
+        route === "/taxonomy/sync" ? "已同步当前 POE 类目。缺少的中文名称由本机模型分批补齐，保存后自动显示。" :
+        route === "/taxonomy/label" ? "已保存中文名称。" :
         method === "PUT" ? "设置已保存。" : "报表请求已提交，进度会在下方更新。");
       await read();
     } catch (failure) {
@@ -115,7 +116,8 @@ export default function AmazonReportInbox() {
     } finally { setBusy(""); }
   }
   const week = data?.week[1];
-  const scopeNode = data?.scopes?.find(node => node.id === draft?.monitor_scope);
+  const scopes = data?.scopes ?? [];
+  const scopeNode = scopes.find(node => node.id === draft?.monitor_scope);
   const chineseName = zh ?? scopeNode?.zh ?? "";
   return <section id="amazon-reports" className="space-y-4 rounded-xl border border-teal-200 bg-white p-4">
     <header className="flex flex-wrap items-start justify-between gap-3">
@@ -125,6 +127,7 @@ export default function AmazonReportInbox() {
     </header>
     {notice && <p role="status" className="text-sm text-teal-800">{notice}</p>}
     {error && <p role="alert" className="text-sm text-red-700">{error}</p>}
+    {hasUntranslatedPoeCategories(scopes) && <p className="text-xs text-slate-600">本机模型分批补齐中文名称，保存后自动显示。也可在报表获取设置中选中类目并手工调整。</p>}
     {data?.storage && <p className="rounded border border-teal-100 bg-teal-50 px-3 py-2 text-sm text-teal-950">
       本周自动报表已用 {size(data.storage.weekly_used)} / {size(data.storage.weekly_limit)}。新增小报表原件保留 {data.storage.original_days} 天，合计上限 {size(data.storage.original_limit)}。结构化记录保留 {data.storage.structured_weeks} 周。
     </p>}
@@ -141,11 +144,11 @@ export default function AmazonReportInbox() {
             <label key={key} className="flex items-center gap-2"><input type="checkbox" checked={draft[key]}
               onChange={event => setDraft({...draft,[key]:event.target.checked})}/>{label}</label>)}
         </div>
-        <AmazonCategoryPicker options={data?.scopes ?? []} value={draft.monitor_scope ?? ""} label="监测类目"
+        <AmazonCategoryPicker options={scopes} value={draft.monitor_scope ?? ""} label="监测类目"
           emptyLabel="自定义研究词" onChange={scope => { setDraft({...draft,monitor_scope:scope}); setZh(null); }} />
         {scopeNode?.kind === "browse" && <button type="button" className="btn-light" disabled={!!busy}
           onClick={() => void submit("sync", "/taxonomy/sync", {scope:scopeNode.id})}>同步 POE 子类目和细分市场</button>}
-        {scopeNode && scopeNode.kind !== "research" && <details key={scopeNode.id} open={!scopeNode.zh}>
+        {scopeNode && scopeNode.kind !== "research" && <details key={scopeNode.id} open={!scopeNode.zh || zh !== null}>
           <summary className="cursor-pointer text-sm">调整中文名称</summary>
           <div className="mt-2 flex flex-wrap items-end gap-2">
             <label className="text-sm">中文名称
@@ -205,7 +208,7 @@ export default function AmazonReportInbox() {
     </div>}
     {archivePage && <div>
       <h4 className="mb-1 font-medium">已归档报告</h4>
-      <AmazonCategoryPicker options={data?.scopes ?? []} value={archiveScope} label="归档与汇总类目"
+      <AmazonCategoryPicker options={scopes} value={archiveScope} label="归档与汇总类目"
         onChange={scope => { setArchiveScope(scope); setArchiveOffset(0); setDetailId(""); }} />
       {summary && <div className="my-3 space-y-2 rounded-md border border-teal-100 bg-teal-50/40 p-3 text-sm">
         <h5 className="font-semibold">类目趋势汇总</h5>

@@ -16,7 +16,7 @@ from app.services.amazon_report_browser import ExportPaused, seller_central_brow
 from app.services.integration_runtime_service import external_calls_disabled
 from typing import Literal
 from app.services.amazon_report_parser import ReportFormatError
-from app.services.amazon_keyword_monitor import matches_scope, term_category
+from app.services.amazon_keyword_monitor import matches_scope, scope_options, term_category
 
 router = APIRouter()
 
@@ -55,6 +55,11 @@ def invalid(exc):
 @router.get("")
 def inbox(owner: User = Depends(require_owner)):
     return APIResponse(data=report_inbox.status(str(owner.id)), source="real")
+
+
+@router.get("/taxonomy")
+def category_options(owner: User = Depends(require_owner)):
+    return APIResponse(data=scope_options(report_inbox.taxonomy(str(owner.id))), source="real")
 
 
 @router.put("/settings")

@@ -332,6 +332,8 @@ class SellerCentralBrowser:
         end, start = job["period_end"], job["period_start"]
         term = next(iter(job["focus"]), "")
         clicked_category = job.get("clicked_filter")
+        if not clicked_category and not re.search(r"[^\W_]", term):
+            raise ExportPaused("请选择搜索词或点击量最高的分类，禁止全量下载")
         dates = [start.replace("-", "/"), end.replace("-", "/"), start, end]
         matcher = r"""
 const signature = el => {
@@ -373,14 +375,20 @@ const rows = elements.filter(el => el.matches('tr,[role=row]') && visible(el)
                     selected = await self.select_clicked_category(control, session, clicked_category) if clicked_category else None
                     refine = await control.wait_ui(session, "return button(elements, ['细化结果','Refine results','Refine Results']);")
                     await control.click(session, refine)
-                    await control.wait_ui(session, """
+                    await control.wait_ui(session, r"""
                       const shown = elements.filter(el=>el.matches('a[href*="amazon.com/s?"]') && visible(el));
                       const terms = shown.map(el=>new URL(el.href).searchParams.get('k'));
                       const ddl=elements.find(el=>el.matches('kat-dropdown')&&visible(el)&&/^(点击量最高的分类|Top Clicked Categor)/i.test(label(el.parentElement)));
-                      if (!data[1]) return terms.length > 0 && terms.every(term=>term && term.toLowerCase().includes(data[0]));
-                      const tokens=value=>value.toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
+                      const tokens=value=>value.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) || [];
                       const requested=tokens(data[0]);
-                      return ddl?.value===data[1] && terms.some(term=>term && requested.every(word=>tokens(term).includes(word)));
+                      // Amazon also returns "travel size essentials" for "travel essentials".
+                      // Verify every visible result before allowing SIMPLE export.
+                      const matches=term=>term && (term.normalize('NFKC').toLowerCase().includes(data[0])
+                        || requested.every(word=>tokens(term).includes(word)));
+                      const box=elements.find(el=>el.matches('input') && visible(el) &&
+                        /按关键[字词]搜索|search by keyword|search terms?/i.test(el.placeholder || el.getAttribute('aria-label') || ''));
+                      return (requested.length>0 || !!data[1]) && (!data[1] || ddl?.value===data[1])
+                        && box?.value.trim().toLowerCase()===data[0] && terms.length>0 && terms.every(matches);
                       """, [normalized(term), selected], seconds=50)
                     generate = await control.wait_ui(session, "return button(elements,['生成下载项','Generate Download']);")
                     await control.click(session, generate)

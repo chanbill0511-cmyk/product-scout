@@ -17,6 +17,14 @@ BROWSE_LABELS_ZH = {
     "Event & Party Supplies": "活动与派对用品",
     "Furniture": "家具",
     "Games & Accessories": "游戏与配件",
+    "Legacy Systems": "经典游戏主机",
+    "Mac": "Mac 电脑",
+    "Nintendo Switch": "Nintendo Switch 游戏主机",
+    "Nintendo Switch 2": "Nintendo Switch 2 游戏主机",
+    "PC": "PC 电脑",
+    "PlayStation 4": "PlayStation 4 游戏主机",
+    "PlayStation 5": "PlayStation 5 游戏主机",
+    "Xbox One": "Xbox One 游戏主机",
     "Hardware": "五金配件",
     "Heating, Cooling & Air Quality": "供暖、制冷与空气质量",
     "Home Décor Products": "家居装饰用品",
@@ -52,6 +60,10 @@ BROWSE_LABELS_ZH = {
     "Vehicles": "交通工具",
     "Wall Art": "墙面艺术装饰",
     "Welding & Soldering": "焊接与钎焊",
+    "Food Service Equipment & Supplies": "餐饮服务设备与用品",
+    "Home Audio": "家庭音响",
+    "Electronic Protection Plans": "电子产品保护计划",
+    "Portable Audio & Video": "便携式音视频设备",
 }
 
 NICHE_LABELS_ZH = {
@@ -103,6 +115,21 @@ NICHE_LABELS_ZH = {
     "wall hangers without nails": "免钉墙面挂钩",
     "water filter": "滤水器",
     "wireless bluetooth printer": "无线蓝牙打印机",
+    "airtag": "苹果 AirTag 防丢器",
+    "ray ban stories": "雷朋 Stories 智能眼镜",
+    "apple vision pro": "苹果 Vision Pro 头显",
+    "gta 6": "《侠盗猎车手 VI》（GTA 6）",
+    "nintendo switch": "Nintendo Switch 游戏主机",
+    "psp": "PSP 掌上游戏机",
+    "x boxseries x": "Xbox Series X 游戏主机",
+    "xbox series s": "Xbox Series S 游戏主机",
+    "xbox series x": "Xbox Series X 游戏主机",
+    "kirke tiziana terenzi": "Kirke Tiziana Terenzi 香水",
+    "2024 topps series 2": "2024 Topps Series 2 收藏卡",
+    "palworld": "《幻兽帕鲁》（Palworld）",
+    "handheld pc": "掌上 PC",
+    "alcohol for nails": "美甲用酒精",
+    "ninja slushie machine": "Ninja 雪泥机",
 }
 
 # These US POE titles are ambiguous without their source niche. The display

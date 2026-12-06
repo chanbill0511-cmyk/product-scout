@@ -85,7 +85,7 @@ _NICHE_ZH = {label_key(en): zh for en, zh in NICHE_LABELS_ZH.items()}
 
 
 def localize_node(node):
-    if node.get("zh") and node.get("zh_source") != "glossary":
+    if node.get("zh") and node.get("zh_source") not in {"glossary", "local_model"}:
         return node
     english = label_key(node["en"])
     if node["kind"] == "niche":

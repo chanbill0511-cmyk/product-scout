@@ -240,9 +240,10 @@ def parse_report(binary, *, focus=(), expected_week=None, minimum_scope_share=No
     matcher = re.compile("|".join(re.escape(word) for word in phrases)) if phrases else None
     category = normalized(clicked_filter)
     tokens = re.compile(r"[^\W_]+", re.UNICODE)
-    query_tokens = [set(tokens.findall(word)) for word in phrases] if category else []
+    query_tokens = {word: set(tokens.findall(word)) for word in phrases} if category or minimum_scope_share is not None else {}
+    query_tokens = {word: parts for word, parts in query_tokens.items() if parts}
     facts = {}
-    total = valid = matched = category_matches = 0
+    total = valid = matched = 0
 
     def order(fact):
         return fact.get("frequency_rank") or math.inf, fact["row"]
@@ -256,10 +257,9 @@ def parse_report(binary, *, focus=(), expected_week=None, minimum_scope_share=No
         valid += 1
         if category and category not in {normalized(value) for value in fact.get("clicked_categories", [])}:
             continue
-        category_matches += 1
         term = normalized(fact["keyword"])
         if metadata["kind"] == SEARCH_TERMS and matcher and not matcher.search(term):
-            if not query_tokens or not any(words.issubset(set(tokens.findall(term))) for words in query_tokens):
+            if not query_tokens or not any(words.issubset(set(tokens.findall(term))) for words in query_tokens.values()):
                 continue
         matched += 1
         key = normalized(fact["keyword"]), fact.get("department") or ""
@@ -277,12 +277,13 @@ def parse_report(binary, *, focus=(), expected_week=None, minimum_scope_share=No
             facts = dict(sorted(facts.items(), key=lambda item: order(item[1]))[:MAX_FACTS])
     if total and not valid:
         raise ReportFormatError("报表没有可识别的搜索词")
-    eligible = category_matches if category else matched
-    if minimum_scope_share is not None and (not (matcher or category) or not valid or not matched or eligible / valid < minimum_scope_share):
+    if minimum_scope_share is not None and (not (matcher or category) or not valid or not matched or matched / valid < minimum_scope_share):
         raise ReportFormatError("下载文件含过多筛选范围外关键词，已暂停此下载方案")
     selected = sorted(facts.values(), key=order)[:MAX_FACTS]
     selected_terms = [normalized(fact["keyword"]) for fact in selected]
-    covered = [phrase for phrase in phrases if any(phrase in term for term in selected_terms)]
+    covered = [phrase for phrase in phrases if any(
+        phrase in term or (phrase in query_tokens and query_tokens[phrase].issubset(tokens.findall(term)))
+        for term in selected_terms)]
     return {**metadata, "rows": total, "valid_rows": valid, "matched_rows": matched, "phrases": phrases,
             "filter_verified": minimum_scope_share is not None, "facts": selected, "covered_phrases": covered,
             **({"clicked_filter": clicked_filter} if category else {})}

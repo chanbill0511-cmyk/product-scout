@@ -10,6 +10,10 @@ export type ResearchCategory = {
 
 export const displayCategory = (name: CategoryName) => `${name.zh || "待补中文"} / ${name.en}`;
 
+export function hasUntranslatedPoeCategories(options: CategoryName[]) {
+  return options.some(node => (node.kind === "browse" || node.kind === "niche") && !node.zh?.trim());
+}
+
 export function categoryPath(category: ResearchCategory) {
   return (category.path ?? [category.parent, category.niche].filter(name => name !== null)).map(displayCategory).join(" › ");
 }
