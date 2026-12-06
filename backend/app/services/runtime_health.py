@@ -1,0 +1,247 @@
+"""Local health history. No product content, credentials, or request bodies are logged."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import subprocess
+import time
+from urllib.request import build_opener, ProxyHandler
+
+INTERVAL = 30
+MAX_GAP = 2 * INTERVAL + 5
+RETENTION = 7 * 86400
+PORTS = {"web": (3000, "api/v1/auth/status"), "api": (8000, "ready"), "scraper": (8002, "api/v1/health")}
+
+
+def probe(name):
+    port, route = PORTS[name]
+    start = time.monotonic()
+    try:
+        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/{route}", timeout=3) as r:
+            data = json.load(r)
+            if name == "web":
+                ok = data["data"]["initialized"] is True and r.headers.get("X-Workspace-Scope") == "test"
+            elif name == "api":
+                ok = data["status"] == "ok" and data["workspace"] == "test"
+            else:
+                ok = data["status"] == "ok"
+        return {"ok": ok, "ms": round((time.monotonic()-start)*1000, 1),
+                "version": data.get("version"), "cache": data.get("cache_connected")}
+    except Exception:
+        return {"ok": False, "ms": None}
+
+
+def frontend_ready(port, build):
+    if type(port) is not int or not 1 <= port <= 65535 or not build:
+        return False
+    try:
+        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/opportunities", timeout=3) as r:
+            return build.encode() in r.read(2_000_000)
+    except Exception:
+        return False
+
+
+def collect(root):
+    with ThreadPoolExecutor(3) as pool:
+        ports = dict(zip(PORTS, pool.map(probe, PORTS)))
+    try:
+        free = round(shutil.disk_usage(root).free/2**30, 2)
+    except OSError:
+        free = None
+    data = dict(at=int(time.time()), ports=ports, disk_gib=free,
+                worker_age=None, rss_mb=None, queued=None, running=None, redis=False, slot=None,
+                deployment_ok=False, standby=False, frontend=False, standby_web=False)
+    try:
+        slot = (root/"active").read_text().strip()
+        cfg = json.loads((root/"deployment.json").read_text())
+        if slot not in ("blue", "green"):
+            raise ValueError("Unknown active slot")
+        meta = cfg[slot]
+        data["slot"] = slot
+        data["deployment_ok"] = bool(meta["version"] and ports["api"].get("version") == meta["version"])
+        data["frontend"] = frontend_ready(PORTS["web"][0], meta.get("build"))
+        other = cfg["green" if slot == "blue" else "blue"]
+        data["standby_web"] = frontend_ready(other["ports"][0], other.get("build"))
+        port = other["ports"][1]
+        if (type(port) is not int or not 1 <= port <= 65535 or
+                port in (meta["ports"][1], PORTS["api"][0]) or not other["version"]):
+            raise ValueError("Invalid standby endpoint")
+        with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/ready", timeout=2) as r:
+            standby = json.load(r)
+            data["standby"] = (standby.get("status") == "ok" and standby.get("workspace") == "test"
+                               and standby.get("version") == other["version"])
+    except Exception:
+        pass
+    try:
+        worker = json.loads((root/"worker.json").read_text())
+        if worker["slot"] == data["slot"] and worker["stamp"] <= time.time()+2:
+            data["worker_age"] = max(0, int(time.time()-worker["stamp"]))
+            data["rss_mb"] = round(int(subprocess.check_output(
+                ["ps","-o","rss=","-p",str(int(worker["pid"]))], timeout=2))/1024, 1)
+    except Exception:
+        pass
+    try:
+        import redis
+        with redis.Redis.from_url(os.environ["REDIS_URL"], socket_timeout=.4,
+                                  socket_connect_timeout=.4) as client:
+            data["redis"] = bool(client.ping())
+    except Exception:
+        pass
+    try:
+        db = (Path(meta["source"])/"backend/data/selection.sqlite3").resolve()
+        with closing(sqlite3.connect(db.as_uri()+"?mode=ro", uri=True, timeout=1)) as conn:
+            counts = {}
+            for status in ("queued","running"):
+                counts[status] = conn.execute("""SELECT count(*) FROM documents
+                    WHERE namespace IN ('amazon_refresh_jobs','opportunity_research_jobs','opportunity_discovery_jobs')
+                    AND json_extract(payload,'$.status')=? AND json_type(payload,'$._trashed_at') IS NULL""",
+                    (status,)).fetchone()[0]
+            data.update(counts)
+    except Exception:
+        pass
+    return data
+
+
+def alarms(data):
+    issues = []
+    for key, port in data["ports"].items():
+        if not port["ok"]:
+            issues.append(key)
+        elif port["ms"] > 1000:
+            issues.append(key+"_slow")
+    if not data["redis"] or not data["ports"]["scraper"].get("cache"):
+        issues.append("cache")
+    if data["worker_age"] is None or data["worker_age"] > 30 or data["rss_mb"] is None:
+        issues.append("worker")
+    elif data["rss_mb"] >= 1536:
+        issues.append("memory")
+    if data["disk_gib"] is None or data["disk_gib"] < 8:
+        issues.append("disk")
+    if data["queued"] is None or data["running"] is None:
+        issues.append("store")
+    elif data["queued"] >= 10:
+        issues.append("queue")
+    if not data["deployment_ok"]:
+        issues.append("version")
+    if data.get("frontend") is False:
+        issues.append("frontend")
+    if data.get("standby_web") is False:
+        issues.append("standby_web")
+    if not data["standby"]:
+        issues.append("standby")
+    return sorted(issues)
+
+
+def record(root, data):
+    issues = alarms(data)
+    stamp = data["at"]
+    with closing(sqlite3.connect(root/"health.sqlite3", timeout=3)) as db, db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS samples(at INTEGER PRIMARY KEY, data TEXT NOT NULL, faults INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY, code TEXT NOT NULL, opened INTEGER, closed INTEGER);
+            CREATE UNIQUE INDEX IF NOT EXISTS open_issue ON incidents(code) WHERE closed IS NULL;
+        """)
+        db.execute("BEGIN IMMEDIATE")
+        previous = db.execute("SELECT MAX(at) FROM samples").fetchone()[0]
+        if previous is not None:
+            if stamp <= previous:
+                return  # Duplicate or delayed deliveries must not rewrite incident history.
+            if stamp - previous > MAX_GAP:
+                db.execute("INSERT INTO incidents(code,opened,closed) VALUES('monitor',?,?)",
+                           (previous + MAX_GAP + 1, stamp))
+        db.execute("INSERT INTO samples VALUES(?,?,?)",(stamp,json.dumps(data),len(issues)))
+        active = {r[0] for r in db.execute("SELECT code FROM incidents WHERE closed IS NULL")}
+        for code in set(issues)-active:
+            db.execute("INSERT INTO incidents(code,opened) VALUES(?,?)",(code,stamp))
+        for code in active-set(issues):
+            db.execute("UPDATE incidents SET closed=? WHERE code=? AND closed IS NULL",(stamp,code))
+        db.execute("DELETE FROM samples WHERE at<?",(stamp-RETENTION,))
+        db.execute("DELETE FROM incidents WHERE closed<?",(stamp-RETENTION,))
+
+
+def window(rows, hours, now):
+    start = now-hours*3600
+    selected = [(t,n) for t,n in rows if start <= t <= now + 2]
+    # Include the actual observation before the boundary. A synthetic sample at
+    # start would hide outages spanning that boundary.
+    anchor = next((r[0] for r in reversed(rows) if r[0] <= start), None)
+    times = [anchor if anchor is not None else start] + [t for t,_ in selected] + [now]
+    gap = max(b-a for a,b in zip(times,times[1:]))
+    count = sum(n>0 for _,n in selected)
+    complete = anchor is not None and gap <= MAX_GAP and rows[-1][0] <= now + 2
+    return dict(hours=hours, samples=len(selected), max_gap=gap, abnormal=count,
+                state="incomplete" if not complete else "attention" if count else "passed")
+
+
+def snapshot(root, now=None):
+    now = int(time.time()) if now is None else now
+    missing = dict(latest=None, alerts=["monitor"], incidents=[], history=[], windows=[], events=[])
+    if root is None:
+        return missing
+    try:
+        with closing(sqlite3.connect((root/"health.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=1)) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN")
+            # Read the existing JSON payload so historical databases need no migration.
+            rows = list(db.execute("""SELECT at,faults,json_extract(data,'$.ports.api.version')
+                                      FROM samples ORDER BY at DESC"""))
+            recent = [json.loads(r[0]) for r in db.execute("SELECT data FROM samples ORDER BY at DESC LIMIT 60")][::-1]
+            incidents = [dict(r) for r in db.execute("SELECT * FROM incidents ORDER BY closed IS NULL DESC, id DESC LIMIT 20")]
+        if not recent:
+            return missing
+        latest = recent[-1]
+        alerts = alarms(latest)
+        if latest["at"] != rows[0][0]:
+            return missing
+        version = rows[0][2]
+        current = []
+        if isinstance(version, str) and version.strip():
+            for stamp, faults, observed in rows:
+                if observed != version:
+                    break
+                current.append((stamp, faults))
+            current.reverse()
+        # A switch may already have happened since the most recent probe.
+        if (root/"active").exists() or (root/"deployment.json").exists():
+            try:
+                slot = (root/"active").read_text().strip()
+                expected = json.loads((root/"deployment.json").read_text())[slot]["version"]
+                matches = slot == latest["slot"] and expected == version
+            except (OSError, ValueError, KeyError, TypeError):
+                matches = False
+            if not matches:
+                current.clear()
+                if "version" not in alerts:
+                    alerts.append("version")
+        if not -2 <= now-latest["at"] <= MAX_GAP:
+            alerts.append("monitor")
+        events = []
+        try:
+            with (root/"events.jsonl").open("rb") as stream:
+                stream.seek(max(0,os.fstat(stream.fileno()).st_size-16384))
+                for line in stream.readlines()[-10:]:
+                    event = json.loads(line)
+                    events.append({k:event[k] for k in ("time","action","slot")})
+        except (OSError, ValueError, KeyError):
+            pass
+        return dict(latest=latest,alerts=alerts,incidents=incidents,
+                    history=[{"at":r["at"], "ms":r["ports"]["api"]["ms"],"rss_mb":r["rss_mb"]} for r in recent],
+                    windows=[dict(window(current,h,now), version=version,
+                                  version_since=current[0][0] if current else None) for h in (24,72)],events=events[::-1])
+    except (sqlite3.Error,OSError,ValueError,KeyError,TypeError,AttributeError,IndexError):
+        return missing
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    directory = Path(os.environ["SCOUT_CONTROL"])
+    while True:
+        start = time.monotonic()
+        try:
+            record(directory, collect(directory))
+        except Exception as exc:
+            print(type(exc).__name__, flush=True)
+        time.sleep(max(1,INTERVAL-time.monotonic()+start))

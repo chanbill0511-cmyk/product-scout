@@ -22,7 +22,8 @@ def prepare(args):
         raise SystemExit("Expected the existing local account database")
     env.update(SCOUT_CONTROL=str(ROOT), PYTHONDONTWRITEBYTECODE="1", NEXT_TELEMETRY_DISABLED="1")
     controller = ROOT/"rolling.py"
-    shutil.copyfile(Path(__file__).with_name("rolling.py"), controller)
+    for script in ("rolling.py", "rolling_stage.py"):
+        shutil.copyfile(Path(__file__).with_name(script), ROOT/script)
     python = sys.executable
     nginx, node = shutil.which("nginx"), shutil.which("node")
     if not nginx or not node:

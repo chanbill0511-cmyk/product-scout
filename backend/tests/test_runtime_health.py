@@ -1,0 +1,152 @@
+"""Synthetic timestamps only. Never contact the installed stack or Redis."""
+from contextlib import closing
+import io
+import json
+from pathlib import Path
+import plistlib
+import runpy
+import sqlite3
+import subprocess
+
+import pytest
+
+from app.services import runtime_health as health
+
+pytestmark = pytest.mark.owner_auth_boundary
+
+
+def sample(at, version="v1", **fields):
+    ports = {name: dict(ok=True, ms=5, version=version, cache=True) for name in health.PORTS}
+    return dict(dict(at=at, ports=ports, disk_gib=20, worker_age=2, rss_mb=40, queued=0,
+                     running=0, redis=True, slot="blue", deployment_ok=True, standby=True), **fields)
+
+
+@pytest.mark.parametrize("hours", [24, 72])
+def test_boundaries(hours):
+    end = hours * 3600
+    rows = [(t, 0) for t in range(0, end+31, 30)]
+    def state(items, now=end):
+        return health.window(items, hours, now)["state"]
+    assert state(rows[:-2], end-1) == "incomplete"
+    assert state(rows[:-1]) == "passed"
+    assert state(rows, end+31) == "passed"
+    assert state(rows[:-1], end+65) == "passed"
+    assert state(rows[:-1], end+66) == "incomplete"
+    assert state(rows) == "incomplete"  # Future clock
+    assert state(rows[:3]+rows[5:-1]) == "incomplete"
+    assert state([(-90, 0)]+rows[1:-1]) == "incomplete"
+    assert state([(0, 1)]+rows[1:-1]) == "attention"
+
+
+def test_legacy_database_version_change_and_rollback(tmp_path):
+    end = 73 * 3600
+    health.record(tmp_path, sample(0))
+    with closing(sqlite3.connect(tmp_path/"health.sqlite3")) as db, db:
+        db.executemany("INSERT INTO samples VALUES(?,?,0)",
+                       ((t,json.dumps(sample(t))) for t in range(30,end+1,30)))
+    def windows():
+        return health.snapshot(tmp_path, end)["windows"]
+    assert [w["state"] for w in windows()] == ["passed", "passed"]
+    with closing(sqlite3.connect(tmp_path/"health.sqlite3")) as db, db:
+        t = end - 25 * 3600
+        db.execute("UPDATE samples SET data=? WHERE at=?", (json.dumps(sample(t,"v2")), t))
+    assert [w["state"] for w in windows()] == ["passed","incomplete"]
+    assert windows()[1]["version_since"] == t+30
+    (tmp_path/"active").write_text("green")
+    (tmp_path/"deployment.json").write_text('{"green":{"version":"v2"}}')
+    assert "version" in health.snapshot(tmp_path,end)["alerts"]
+    assert all(w["state"] == "incomplete" for w in windows())
+
+
+def test_incidents_and_retention(tmp_path):
+    record = lambda t, **kw: health.record(tmp_path, sample(t, **kw))
+    read = lambda t: health.snapshot(tmp_path,t)
+    assert read(0)["alerts"] == ["monitor"]
+    assert not (tmp_path/"health.sqlite3").exists()
+    record(0, standby=False, redis=False)
+    record(30, standby=False, redis=False)
+    record(30)
+    record(10)
+    assert len(read(30)["incidents"]) == 2
+    record(60, standby=False)
+    assert read(125)["alerts"] == ["standby"]
+    assert "monitor" in read(126)["alerts"]
+    record(150, standby=False)
+    incidents = {i["code"]:i for i in read(150)["incidents"]}
+    assert incidents["monitor"]["opened"] == 126 and incidents["monitor"]["closed"] == 150
+    assert incidents["cache"]["closed"] == 60
+    assert incidents["standby"]["closed"] is None
+    record(180, standby=False, redis=False)
+    assert len([i for i in read(180)["incidents"] if i["code"] == "cache"]) == 2
+    now = health.RETENTION+61
+    record(now, standby=False)
+    result = read(now)
+    assert min(i["at"] for i in result["history"]) == 150
+    assert len([i for i in result["incidents"] if i["code"] == "cache"]) == 1
+    assert any(i["opened"] == 0 and i["closed"] is None for i in result["incidents"])
+
+
+@pytest.mark.parametrize("response,ready", [(b"bad",False), (b'{"status":"ok","workspace":"live","version":"v2"}',False),
+    (b'{"status":"ok","workspace":"test","version":"v1"}',False),
+    (b'{"status":"ok","workspace":"test","version":"v2"}',True)])
+def test_collect_isolated(tmp_path,monkeypatch,response,ready):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.setattr(health,"probe",lambda key: sample(0)["ports"][key])
+    monkeypatch.setattr(health,"build_opener",lambda *_: type("Fake",(),{"open":lambda *a,**k:io.BytesIO(response)})())
+    monkeypatch.setattr(health.shutil,"disk_usage",lambda *_: (_ for _ in ()).throw(OSError()))
+    (tmp_path/"active").write_text("blue")
+    (tmp_path/"deployment.json").write_text(json.dumps({
+        "blue":dict(version="v1",source=str(tmp_path),ports=[13001,18001]),
+        "green":dict(version="v2",ports=[13002,18002])}))
+    result = health.collect(tmp_path)
+    assert result["standby"] is ready and result["deployment_ok"]
+    assert {"cache","disk","store","worker"} <= set(health.alarms(result))
+    assert not (tmp_path/"backend").exists()
+
+
+def test_installer_reloads_changed_environment(tmp_path,monkeypatch):
+    monkeypatch.setenv("HOME",str(tmp_path))
+    monkeypatch.setenv("SCOUT_CONTROL",str(tmp_path))
+    tmp_path.chmod(0o700)
+    calls = []
+    def fake(args,**kw):
+        calls.append(args[1])
+        return subprocess.CompletedProcess(args, int(args[1]=="print" and len(calls)==1))
+    monkeypatch.setattr(subprocess,"run",fake)
+    script = Path(__file__).resolve().parents[2]/"scripts/install_observer.py"
+    for interpreter in ("a","a","b"):
+        (tmp_path/"com.productscout.jobs.plist").write_bytes(plistlib.dumps(dict(
+            ProgramArguments=[interpreter],EnvironmentVariables=dict(SECRET="hidden",SCOUT_CONTROL="/wrong"))))
+        runpy.run_path(str(script))
+    assert calls == ["print","bootstrap","print","kickstart","print","bootout","bootstrap"]
+    agent = tmp_path/"Library/LaunchAgents/com.productscout.observer.plist"
+    assert plistlib.loads(agent.read_bytes())["EnvironmentVariables"] == {"SCOUT_CONTROL":str(tmp_path.resolve())}
+
+
+def test_unavailable_probes_and_damaged_history(tmp_path, monkeypatch):
+    class Offline:
+        def open(self, *args, **kwargs):
+            raise TimeoutError
+    monkeypatch.setattr(health,"build_opener",lambda *_: Offline())
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    result = health.collect(tmp_path)
+    assert set(health.PORTS) | {"standby","version","worker","store","cache"} <= set(health.alarms(result))
+    (tmp_path/"health.sqlite3").write_bytes(b"damaged")
+    assert health.snapshot(tmp_path)["alerts"] == ["monitor"]
+
+
+def test_alarm_thresholds():
+    data = sample(1, disk_gib=8, worker_age=30, rss_mb=1535, queued=9)
+    data["ports"]["api"]["ms"] = 1000
+    assert health.alarms(data) == []
+    data.update(disk_gib=7.99, rss_mb=1536, queued=10)
+    data["ports"]["api"]["ms"] = 1001
+    assert health.alarms(data) == ["api_slow","disk","memory","queue"]
+
+
+def test_html_build_does_not_pass_from_account_status(monkeypatch):
+    monkeypatch.setattr(health,"build_opener",lambda *_: type("Fake",(),{"open":lambda *a,**k:io.BytesIO(b"<html>build-ok</html>")})())
+    assert health.frontend_ready(3000,"build-ok")
+    assert not health.frontend_ready(3000,"wrong")
+    assert not health.frontend_ready(3000,"")
+    assert set(health.alarms(sample(0,frontend=False,standby_web=False))) == {"frontend","standby_web"}

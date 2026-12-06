@@ -40,7 +40,7 @@ REPORTS = "amazon_keyword_report_snapshots"
 SETTINGS = "amazon_report_settings"
 TAXONOMY = "amazon_report_taxonomy"
 ROOT_PATH = "/reports/2021-06-30"
-AGENT = "ProductScout/1.3.50 (Language=Python) Agent/ProductScout"
+AGENT = "ProductScout/1.3.51 (Language=Python) Agent/ProductScout"
 BROWSER_WEEKLY_LIMIT = 2 * 1024**2
 MINIMUM_BROWSER_SCOPE_SHARE = 0.9
 BASENAME = re.compile(r"search[ _-]*terms?|热门搜索词|搜索词|搜索术语|opportunity[ _-]*explorer|niche", re.I)

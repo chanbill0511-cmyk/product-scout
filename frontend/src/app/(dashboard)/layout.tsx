@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import HealthSignal from "@/components/runtime/HealthSignal";
 import Link from "next/link";
 import { useRouter, usePathname } from "next/navigation";
 import { ChevronDown, LogOut, Settings, SlidersHorizontal } from "lucide-react";
@@ -14,6 +15,7 @@ const navItems = [
   { label: "待办", href: "/today" },
 ];
 const secondaryNavItems = [
+  { label: "运行监控与准入", href: "/operations" },
   { label: "评论分析", href: "/review-analyzer" },
   { label: "资料管理", href: "/data-import" },
   { label: "候选比较", href: "/compare" },
@@ -28,7 +30,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const toolButton = useRef<HTMLButtonElement>(null);
   const [toolsOpen, setToolsOpen] = useState(false);
   const accountMenu = useRef<HTMLDetailsElement>(null);
-  const { user, loading, logout, checkAuth, requirePasswordChange } = useAuthStore();
+  const { user, loading, logout, expireSession, checkAuth, requirePasswordChange } = useAuthStore();
   const router = useRouter();
   const pathname = usePathname();
 
@@ -49,9 +51,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
   useEffect(() => {
     window.addEventListener("productscout:password-change-required",requirePasswordChange);
-    window.addEventListener("productscout:authentication-required",logout);
-    return () => {window.removeEventListener("productscout:password-change-required",requirePasswordChange);window.removeEventListener("productscout:authentication-required",logout);};
-  }, [requirePasswordChange,logout]);
+    window.addEventListener("productscout:authentication-required",expireSession);
+    return () => {window.removeEventListener("productscout:password-change-required",requirePasswordChange);window.removeEventListener("productscout:authentication-required",expireSession);};
+  }, [requirePasswordChange,expireSession]);
 
   useEffect(() => {
     if (!loading && (!user || user.setup_required)) {
@@ -111,7 +113,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           </div>
         </div>
       </header>
-      <WorkspaceProvider><WorkspaceNotice/><div className="app-main">{children}</div></WorkspaceProvider>
+      <WorkspaceProvider><WorkspaceNotice/>{pathname!=="/operations"&&<HealthSignal/>}<div className="app-main">{children}</div></WorkspaceProvider>
     </div>
   );
 }

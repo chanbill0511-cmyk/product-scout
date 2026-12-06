@@ -1346,3 +1346,25 @@ async def platform_fee_check(project_id: str, expected_revision: ExpectedRevisio
     except ValueError as exc:
         raise HTTPException(502, detail=str(exc)) from exc
     return APIResponse(data=result, source="derived")
+
+
+class WriteCheck(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    kind: Literal["tasks", "execution-records", "reviews"]
+    original_revision: int = Field(gt=0, strict=True)
+    payload: dict[str, Any]
+
+
+@router.post("/{project_id}/write-check")
+def check_candidate_write(project_id: str, request: WriteCheck):
+    from app.services.candidate_project_service import reconcile_write
+    project = candidate_project_store.get(project_id)
+    if not project:
+        raise HTTPException(404, detail="候选不存在")
+    model = {"tasks": CandidateTaskCreate, "execution-records": ExecutionRecordCreate, "reviews": ReviewCreate}[request.kind]
+    try:
+        payload = model.model_validate(request.payload).model_dump(mode="json")
+        result = reconcile_write(project, request.kind, payload, request.original_revision)
+    except ValueError as exc:
+        raise HTTPException(422, detail="原始请求内容或编号无效，不能自动重试") from exc
+    return APIResponse(data=result, source="derived")

@@ -54,3 +54,98 @@ class RollingTests(unittest.TestCase):
         self.assertIn("default 127.0.0.1:18002; GET api_read; HEAD api_read;",body)
         self.assertNotIn("non_idempotent",body)
         self.assertNotIn("0.0.0.0",body)
+
+    def test_legacy_interruption_and_committed_interruption(self):
+        with patch.object(rolling, "healthy", return_value=True), \
+             patch.object(rolling, "render", side_effect=lambda slot: slot), \
+             patch.object(rolling, "reload_proxy") as reload, patch.object(rolling.time, "sleep"):
+            rolling.save("transition", "blue")
+            rolling.guard_tick(None, 0)
+            reload.assert_called_with("blue")
+            rolling.save("active", "green")
+            rolling.save("transition", json.dumps(dict(old="blue", before={}, after={"blocked":"blue"})))
+            rolling.guard_tick(None, 0)
+            reload.assert_called_with("green")
+            self.assertEqual(rolling.read_state("guard.json"), {"blocked": "blue"})
+            self.assertFalse((self.root/"transition").exists())
+
+    def test_interruption_never_restores_dead_predecessor(self):
+        rolling.save("transition", "blue")
+        with patch.object(rolling, "healthy", side_effect=lambda slot, **kw: slot == "green"), \
+             patch.object(rolling, "render", side_effect=lambda slot: slot), \
+             patch.object(rolling, "reload_proxy") as reload, patch.object(rolling.time, "sleep"):
+            rolling.guard_tick(None, 0)
+            reload.assert_called_once_with("green")
+            self.assertEqual(rolling.active(), "green")
+
+    def test_worker_drain_then_missing_heartbeat_rolls_back_once(self):
+        with patch.object(rolling, "healthy", return_value=True), \
+             patch.object(rolling, "render", return_value="new"), patch.object(rolling.time, "sleep"), \
+             patch.object(rolling, "reload_proxy") as reload, patch.object(rolling.time, "time") as now:
+            now.return_value = 1000
+            rolling.save("worker.json", json.dumps(dict(slot="blue", stamp=1000)))
+            rolling.switch("green")
+            with rolling.exclusive("worker.lock"):
+                now.return_value = 2000
+                rolling.guard_tick(None, 0)
+                self.assertNotIn("missing", rolling.read_state("guard.json"))
+            rolling.guard_tick(None, 0)
+            now.return_value = 2089
+            rolling.guard_tick(None, 0)
+            self.assertEqual(rolling.active(), "green")
+            now.return_value = 2091
+            rolling.guard_tick(None, 0)
+            self.assertEqual(rolling.active(), "blue")
+            with patch.object(rolling, "healthy", side_effect=lambda slot, **kw: slot == "green"):
+                rolling.guard_tick("blue", 10)
+                rolling.switch("green", automatic=True)
+            self.assertEqual(reload.call_count, 2)
+
+    def test_worker_recovery_resets_failure_and_observation_expires(self):
+        with patch.object(rolling.time, "time") as now:
+            state = {"observe": "blue"}
+            now.return_value = 1000
+            self.assertFalse(rolling.worker_failed("blue", state))
+            rolling.save("worker.json", json.dumps(dict(slot="blue", stamp=1091)))
+            now.return_value = 1091
+            self.assertFalse(rolling.worker_failed("blue", state))
+            self.assertNotIn("missing", state)
+            now.return_value = 1601
+            self.assertFalse(rolling.worker_failed("blue", state))
+            self.assertEqual(state, {})
+
+    def test_staging_recovery_retries_and_refuses_changed_ownership(self):
+        import sys
+        stage_spec = importlib.util.spec_from_file_location("rolling_stage", Path(__file__).parents[1]/"rolling_stage.py")
+        stage = importlib.util.module_from_spec(stage_spec)
+        with patch.dict(sys.modules, rolling=rolling, rolling_stage=stage):
+            stage_spec.loader.exec_module(stage)
+            prior = {"source": "/prior"}
+            cfg = {"blue": {"source": "/live"}, "green": {"source": "/candidate"}}
+            rolling.save("deployment.json", json.dumps(cfg))
+            rolling.save("staging.json", json.dumps(dict(slot="green", live=cfg["blue"], prior=prior,
+                                                          candidate=cfg["green"])))
+            with patch.object(stage, "healthy", return_value=True), patch.object(stage, "update_agents", side_effect=[RuntimeError, None]) as update, \
+                 patch.object(rolling, "healthy", return_value=True):
+                rolling.save("active", "green")
+                with self.assertRaises(RuntimeError):
+                    rolling.guard_tick(None, 0)
+                update.assert_not_called()
+                rolling.save("active", "blue")
+                with self.assertRaises(RuntimeError):
+                    rolling.guard_tick(None, 0)
+                self.assertTrue((self.root/"staging.json").exists())
+                rolling.guard_tick(None, 0)
+                update.assert_called_with("green", Path("/prior"))
+                self.assertEqual(rolling.config(), {"blue": cfg["blue"], "green": prior})
+                self.assertFalse((self.root/"staging.json").exists())
+
+    def test_failed_automatic_publication_does_not_repeat_reloads(self):
+        with patch.object(rolling, "healthy", side_effect=lambda slot, public=False: slot == "green" and not public), \
+             patch.object(rolling, "render", return_value="new"), patch.object(rolling.time, "sleep"), \
+             patch.object(rolling, "reload_proxy") as reload:
+            with self.assertRaises(RuntimeError):
+                rolling.guard_tick("blue", 2)
+            rolling.guard_tick("blue", 3)
+            self.assertEqual(reload.call_count, 2)
+            self.assertEqual(rolling.read_state("guard.json"), {"blocked": "green"})

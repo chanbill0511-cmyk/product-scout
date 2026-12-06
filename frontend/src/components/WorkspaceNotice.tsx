@@ -4,6 +4,8 @@ import { apiFetch } from "@/lib/api";
 
 const Scope = createContext("unknown");
 
+export function useWorkspaceScope() { return useContext(Scope); }
+
 export function WorkspaceProvider({children}: {children: ReactNode}) {
   const [scope, setScope] = useState("unknown");
   useEffect(() => {

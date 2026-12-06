@@ -250,3 +250,23 @@ async def refresh_dashboard_cache():
     if not await cache.delete("dashboard:overview:default"):
         raise HTTPException(503, detail="缓存暂不可用，未确认清除")
     return APIResponse(data={"message": "缓存已清除"}, message="OK")
+
+
+@router.get("/operations")
+def operations():
+    import os
+    from pathlib import Path
+    from app.core.workspace import workspace_scope
+    from app.services.runtime_health import snapshot
+    from app.services.integration_runtime_service import external_calls_disabled
+    folder = os.getenv("SCOUT_CONTROL")
+    root = Path(folder) if folder and not external_calls_disabled() and workspace_scope()=="test" else None
+    return APIResponse(data=snapshot(root), source="derived", data_timestamp=now_iso())
+
+
+@router.get("/admission")
+def admission():
+    from app.core.selection_db import SelectionDB
+    from app.core.workspace import workspace_scope
+    from app.services.admission_audit import audit
+    return APIResponse(data=audit(SelectionDB(), workspace_scope()), source="derived", data_timestamp=now_iso())

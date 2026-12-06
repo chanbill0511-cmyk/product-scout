@@ -97,6 +97,9 @@ async def test_tracked_order_rejects_failures_and_freezes_launch(client, monkeyp
     body["supersedes_review_id"] = short["reviews"][-1]["review_id"]
     result = await post(client, reviews, body)
     head = result["reviews"][-1]
+    check = await client.post(path+"/write-check", json={"kind":"reviews","original_revision":result["revision"]-1,"payload":body})
+    assert check.json()["data"]["status"] == "committed"
+    assert check.json()["data"]["record_id"] == head["review_id"]
     assert head["completed"] and head["settlement_summary"]["net_profit"] == 25
     assert head["actual_metrics"]["net_profit_per_unit"] == 5
     assert head["variance"]["selling_price"]["delta"] == -2

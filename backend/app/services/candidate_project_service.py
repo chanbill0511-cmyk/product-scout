@@ -113,6 +113,86 @@ def _canonical_hash(payload: dict) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _task_inputs(payload: dict):
+    action_key = payload.get("action_key")
+    task_inputs = {
+        "type": str(payload.get("type") or "DATA").upper(),
+        "title": str(payload.get("title") or "待办任务").strip(),
+        "due_at": payload.get("due_at"),
+        "details": payload.get("details") or {},
+        "action_key": action_key,
+    }
+    return task_inputs
+
+
+def _event_inputs(payload: dict):
+    record_type = str(payload.get("type") or "NOTE").strip().upper()
+    if record_type not in EXECUTION_RECORD_TYPES:
+        raise ValueError("执行记录类型无效")
+    request_id = payload.get("request_id")
+    occurred_at = payload.get("occurred_at")
+    if occurred_at is not None:
+        parsed = _aware_timestamp(occurred_at)
+        if parsed is None:
+            raise ValueError("执行时间须为带时区的 ISO 时间")
+        occurred_at = parsed.isoformat()
+    launch_timezone = None
+    if record_type == "LAUNCH":
+        if not request_id:
+            raise ValueError("上架记录须提供 request_id")
+        launch_timezone = payload.get("timezone") or DEFAULT_REVIEW_TIMEZONE
+        try:
+            ZoneInfo(launch_timezone)
+        except (TypeError, ValueError, ZoneInfoNotFoundError) as exc:
+            raise ValueError("上架时区须为有效 IANA 时区") from exc
+
+    fields = {
+        "type": record_type, "occurred_at": occurred_at, "data": payload.get("data") or {},
+        "notes": str(payload.get("notes") or ""),
+    }
+    return fields, launch_timezone
+
+
+def _review_inputs(payload: dict):
+    launch_id, horizon = payload.get("launch_id"), payload.get("horizon_days")
+    inputs = {
+        "launch_id": launch_id, "horizon_days": horizon,
+        "actual": deepcopy(payload["actual"]), "supersedes_review_id": payload.get("supersedes_review_id"),
+        "failure_reasons": payload.get("failure_reasons") or [], "lessons": payload.get("lessons") or "",
+        "rule_feedback": payload.get("rule_feedback") or "",
+    }
+    return inputs
+
+
+def reconcile_write(project, kind, payload, original_revision):
+    """Read-only receipt lookup. Revision checks still apply on the actual retry."""
+    if kind == "tasks":
+        collection, identity, inputs = "tasks", "task_id", _task_inputs(payload)
+    elif kind == "execution-records":
+        fields, zone = _event_inputs(payload)
+        collection, identity, inputs = "execution_records", "record_id", {**fields, "timezone": zone}
+    elif kind == "reviews":
+        collection, identity, inputs = "reviews", "review_id", _review_inputs(payload)
+    else:
+        raise ValueError("不支持的操作")
+    key = payload.get("request_id")
+    if not key:
+        raise ValueError("缺少请求编号")
+    matches = [r for r in project[collection] if r.get("request_id") == key]
+    receipt = {"revision": project["revision"], "request_id": key, "kind": kind}
+    if matches:
+        if len(matches) == 1 and matches[0].get("request_hash") == _canonical_hash(inputs):
+            return dict(receipt, status="committed", record_id=matches[0][identity])
+        return dict(receipt, status="conflict")
+    if kind == "tasks" and inputs["action_key"]:
+        active = next((task for task in project["tasks"]
+                       if task.get("action_key") == inputs["action_key"]
+                       and task.get("status") in {"PENDING", "IN_PROGRESS"}), None)
+        if active:
+            return dict(receipt, status="existing", record_id=active["task_id"])
+    return dict(receipt, status="absent" if project["revision"] == original_revision else "changed")
+
+
 def normalize_source_label(value: Any) -> str:
     return " ".join(unicodedata.normalize("NFKC", str(value or "")).split()).casefold()
 
@@ -435,13 +515,7 @@ class CandidateProjectStore:
     def add_task(self, project_id: str, payload: dict, *, expected_revision: Optional[int] = None) -> Optional[dict]:
         request_id = payload.get("request_id")
         action_key = payload.get("action_key")
-        task_inputs = {
-            "type": str(payload.get("type") or "DATA").upper(),
-            "title": str(payload.get("title") or "待办任务").strip(),
-            "due_at": payload.get("due_at"),
-            "details": payload.get("details") or {},
-            "action_key": action_key,
-        }
+        task_inputs = _task_inputs(payload)
         request_hash = _canonical_hash(task_inputs) if request_id else None
 
         def change(project: dict):
@@ -508,29 +582,9 @@ class CandidateProjectStore:
         record_type = str(payload.get("type") or "NOTE").strip().upper()
 
         def change(project: dict):
-            if record_type not in EXECUTION_RECORD_TYPES:
-                raise ValueError("执行记录类型无效")
+            fields, launch_timezone = _event_inputs(payload)
             request_id = payload.get("request_id")
-            occurred_at = payload.get("occurred_at")
-            if occurred_at is not None:
-                parsed = _aware_timestamp(occurred_at)
-                if parsed is None:
-                    raise ValueError("执行时间须为带时区的 ISO 时间")
-                occurred_at = parsed.isoformat()
-            launch_timezone = None
-            if record_type == "LAUNCH":
-                if not request_id:
-                    raise ValueError("上架记录须提供 request_id")
-                launch_timezone = payload.get("timezone") or DEFAULT_REVIEW_TIMEZONE
-                try:
-                    ZoneInfo(launch_timezone)
-                except (TypeError, ValueError, ZoneInfoNotFoundError) as exc:
-                    raise ValueError("上架时区须为有效 IANA 时区") from exc
-
-            fields = {
-                "type": record_type, "occurred_at": occurred_at, "data": payload.get("data") or {},
-                "notes": str(payload.get("notes") or ""),
-            }
+            occurred_at = fields["occurred_at"]
             request_hash = _canonical_hash({**fields, "timezone": launch_timezone}) if request_id else None
             records = project["execution_records"]
             if request_id:
@@ -579,12 +633,7 @@ class CandidateProjectStore:
             request_id = payload.get("request_id")
             if not launch_id or horizon not in REVIEW_HORIZONS or not request_id:
                 raise ValueError("复盘须指定上架批次、30 / 60 / 90 天周期与 request_id")
-            inputs = {
-                "launch_id": launch_id, "horizon_days": horizon,
-                "actual": deepcopy(payload["actual"]), "supersedes_review_id": payload.get("supersedes_review_id"),
-                "failure_reasons": payload.get("failure_reasons") or [], "lessons": payload.get("lessons") or "",
-                "rule_feedback": payload.get("rule_feedback") or "",
-            }
+            inputs = _review_inputs(payload)
             request_hash = _canonical_hash(inputs)
             reviews = project["reviews"]
             previous = next((item for item in reviews if item.get("request_id") == request_id), None)

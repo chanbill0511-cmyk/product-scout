@@ -136,6 +136,7 @@ def main() -> int:
                     copy_item(ROOT / "backend" / name, target / name)
                 for name in ("workbench_backup.py", "opportunity_backup_validation.py"):
                     copy_item(ROOT / "scripts" / name, target / "support_scripts" / name)
+                copy_item(ROOT / "scripts/install_observer.py", target.parent / "scripts/install_observer.py")
                 copy_item(ROOT / "VERSION", target.parent / "VERSION")
                 command = [python_for(ROOT, backend=True), str(runner), str(target)]
             elif suite == "recovery":

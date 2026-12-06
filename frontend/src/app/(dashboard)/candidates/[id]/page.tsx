@@ -1,5 +1,6 @@
 "use client";
 
+import {useWriteRecovery} from "@/components/candidate/WriteRecovery";
 import {formatOfficialTopicMetrics} from "@/lib/officialTopicMetrics";
 import AuthenticatedLink from "@/components/ui/AuthenticatedLink";
 import OfficialRefreshJobs from "@/components/runtime/OfficialRefreshJobs";
@@ -227,7 +228,7 @@ export default function CandidateDetailPage() {
         if (typeof detail?.result_id === "string") Object.assign(conflictError, {resultId:detail.result_id});
         throw conflictError;
       }
-      if (e instanceof ApiError && typeof detail?.message === "string") throw new Error(detail.message);
+      if (e instanceof ApiError && typeof detail?.message === "string") throw new ApiError(detail.message, e.status, e.requestId, e.detail);
       throw e;
     }
   };
@@ -484,11 +485,15 @@ export default function CandidateDetailPage() {
     });
   };
 
+  const recovery = useWriteRecovery(params.id, project?.revision, candidateWrite);
   const postProject = async (key: string, suffix: string, body: unknown, success: string) => {
-    const data = await run(key, () => candidateWrite<Project>(suffix, {
-      method: "POST", body: JSON.stringify(body),
-    }));
-    if (data) { setCurrentProject(data); setNotice(success); return true; }
+    const data = await run(key, () => recovery.send<Project>(suffix, body));
+    if (data) {
+      const reused = suffix==="/tasks" && data.revision===project?.revision;
+      setCurrentProject(data);
+      setNotice(reused ? "已复用已有任务，未新增。" : success);
+      return true;
+    }
     return false;
   };
   const updateTask = async (taskId: string, status: string) => {
@@ -524,6 +529,7 @@ export default function CandidateDetailPage() {
       <header className="border-b border-slate-200 pb-4"><div className="flex flex-wrap items-center gap-4"><figure className="shrink-0"><ProductImage source={cover?.source || "amazon"} url={cover?.url} fallbackAmazon={cover?.fallbackAmazon} showSource title={project.name} className="h-20 w-20" detail /></figure><div className="flex-1"><p className="text-sm text-slate-500">{project.target_market} · {project.keyword || "未填写关键词"}</p><h1 className="mt-1 text-3xl font-semibold tracking-tight">{project.name}</h1><p className="mt-2 text-sm text-slate-500">执行：{STAGE_LABELS[project.workflow_stage || ""] || "未知"} · 人工决定：{USER_DECISIONS[project.user_decision?.decision || ""] || "未记录"} · ASIN {project.asin || "待绑定"}</p></div><p className="text-sm font-medium">系统评估：{LABELS[assessment?.decision || ""] || assessment?.decision || "未知"}</p></div></header>
 
       {project.opportunity_origin && <details className="rounded-xl border border-slate-200 bg-white p-4 text-sm"><summary className="cursor-pointer">来源方案：{project.opportunity_origin.concept_snapshot?.name || "产品方案"} · 版本 {project.opportunity_origin.concept_snapshot?.version ?? "未知"}</summary><p className="mt-2 text-slate-600">规格：{project.opportunity_origin.concept_snapshot?.variant?.name || "未知"} · 销售单位：{project.opportunity_origin.concept_snapshot?.sales_unit?.label || "未知"}（{project.opportunity_origin.concept_snapshot?.sales_unit?.units_per_sale ?? "未知"}件）</p><p className="mt-1 text-slate-600">差异化：{project.opportunity_origin.concept_snapshot?.differentiation || "未填写"}</p>{project.origin_available === false ? <p className="mt-2 text-slate-600">来源机会已移除，此处保留创建候选时的资料。</p> : <Link className="mt-2 inline-block text-blue-700 underline" href={`/opportunities/${project.opportunity_origin.opportunity_id}`}>返回来源机会</Link>}<OpportunityOriginHistory origins={project.opportunity_origin_history || []} snapshots={project.decision_snapshots || []} /><OpportunityResearchRefs status={opportunityResearchRefsState} refs={opportunityResearchRefs} missingSnapshotIds={opportunityResearchRefsMissing} hydratedLegacy={opportunityResearchRefsLegacy} error={opportunityResearchRefsError} onRetry={() => void loadOpportunityResearchRefs(currentProjectId, originOpportunityId, originConversionId)} /></details>}
+      {recovery.panel}
       {conflict && <div role="alert" className="rounded-2xl border border-amber-300 bg-amber-50 p-5 text-sm text-amber-950"><p className="font-semibold">项目版本冲突</p><p className="mt-2">{conflict.message}</p>{conflict.loaded ? <><p className="mt-2">当前版本 {project.revision} · 系统评估 {LABELS[assessment?.decision || ""] || assessment?.decision || "未知"} · 执行阶段 {STAGE_LABELS[project.workflow_stage || ""] || "未知"}</p><button type="button" className="btn-dark mt-3" onClick={() => { conflictRef.current = false; setConflict(null); }}>我已核对最新项目，允许手动重试</button></> : <button type="button" className="btn-light mt-3" onClick={() => void refreshConflict()}>重新读取最新项目</button>}</div>}
       {(notice || error) && <div className={`flex items-start gap-2 rounded-xl border px-4 py-3 text-sm ${error ? "border-red-200 bg-red-50 text-red-700" : "border-emerald-200 bg-emerald-50 text-emerald-800"}`}>
         {error ? <AlertTriangle size={17} className="mt-0.5 shrink-0" /> : <CheckCircle2 size={17} className="mt-0.5 shrink-0" />}<span>{error || notice}</span>

@@ -20,6 +20,7 @@ interface AuthStore {
   changePassword: (currentPassword:string, newPassword:string) => Promise<{success:boolean;error?:string}>;
   requirePasswordChange: () => void;
   logout: () => void;
+  expireSession: () => void;
   checkAuth: () => Promise<void>;
 }
 
@@ -83,7 +84,17 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   },
   requirePasswordChange: () => set(state => ({user:state.user ? {...state.user,setup_required:true} : null})),
 
+  expireSession: () => {
+    localStorage.removeItem("token");
+    set({ user: null, token: null, loading: false });
+  },
+
   logout: () => {
+    try {
+      for (const key of Object.keys(sessionStorage)) {
+        if (key.startsWith("ps:pending:v1:")) sessionStorage.removeItem(key);
+      }
+    } catch { /* storage may already be unavailable */ }
     localStorage.removeItem("token");
     set({ user: null, token: null, loading: false });
   },

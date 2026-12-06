@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from rolling import ROOT, active, config, exclusive, healthy, other, save, event
+from rolling import ROOT, active, config, exclusive, healthy, other, save, event, read_state, draining
 
 
 def update_agents(slot, source):
@@ -26,6 +26,7 @@ def update_agents(slot, source):
         data = plistlib.dumps(body)
         save(name, data.decode())
         temp = agent.with_suffix(".staging")
+        temp.unlink(missing_ok=True)
         with temp.open("xb") as f:
             f.write(data)
         temp.replace(agent)
@@ -43,6 +44,25 @@ def update_agents(slot, source):
     raise RuntimeError("Standby failed version, build, workspace or authentication checks")
 
 
+def recover_stage():
+    """Run under publish.lock, including on the first guard tick after a crash."""
+    journal = read_state("staging.json")
+    slot = journal["slot"]
+    current = config()
+    prior = journal["prior"]
+    live = active()
+    if (slot != other(live) or (ROOT/"transition").exists() or
+            current[live] != journal["live"] or current[slot] not in (prior, journal["candidate"])):
+        raise RuntimeError("Staging ownership changed")
+    if not healthy(live) and healthy(slot):
+        raise RuntimeError("Keep the only healthy standby running")
+    current[slot] = prior
+    save("deployment.json", json.dumps(current, indent=2))
+    update_agents(slot, Path(prior["source"]))
+    (ROOT/"staging.json").unlink()
+    event("staging-reverted", slot)
+
+
 def stage(source):
     source = source.resolve(strict=True)
     with exclusive("publish.lock"):
@@ -50,7 +70,9 @@ def stage(source):
         cfg = config()
         slot = other(live)
         prior = Path(cfg[slot]["source"])
-        if (ROOT/"transition").exists() or not healthy(live, public=True) or not healthy(live):
+        if ((ROOT/"transition").exists() or (ROOT/"staging.json").exists() or draining(live)
+                or read_state("guard.json").get("observe") == live
+                or not healthy(live, public=True) or not healthy(live)):
             raise RuntimeError("Active version must be healthy and stable")
         if source in (prior, Path(cfg[live]["source"])):
             raise ValueError("Use a new immutable release directory")
@@ -61,17 +83,18 @@ def stage(source):
         for name in ("backend/app/main.py","frontend/node_modules/next/dist/bin/next"):
             if not (source/name).is_file():
                 raise ValueError("Incomplete release: "+name)
-        original = json.dumps(cfg, indent=2)
+        original = cfg[slot].copy()
         cfg[slot].update(source=str(source), version=(source/"VERSION").read_text().strip(),
                          build=(source/"frontend/.next/BUILD_ID").read_text().strip())
+        save("staging.json", json.dumps(dict(slot=slot, live=cfg[live], prior=original, candidate=cfg[slot])))
         try:
             save("deployment.json", json.dumps(cfg, indent=2))
             update_agents(slot, source)
         except BaseException:
-            save("deployment.json", original)
-            update_agents(slot, prior)
-            event("staging-reverted", slot)
+            recover_stage()
             raise
+        (ROOT/"staging.json").unlink()
+        save("guard.json", "{}")
         event("standby-ready", slot)
         print("Standby ready:", slot, cfg[slot]["version"])
 
