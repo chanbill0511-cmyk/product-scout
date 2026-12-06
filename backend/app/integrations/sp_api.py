@@ -727,28 +727,15 @@ class SPAPIClient:
 
     @staticmethod
     def _valid_fee_indices(value, quotes):
-        if not isinstance(value, list): return []
-        expected = {quote['quote_id']: quote for quote in quotes}
-        indices, seen = [], set()
-        for index, response in enumerate(value):
-            result = response.get('FeesEstimateResult') or response
-            identity = result.get('FeesEstimateIdentifier') or {}
-            identifier = identity.get('SellerInputIdentifier')
-            quote = expected.get(identifier)
-            if (not quote or identifier in seen or result.get('Status') != 'Success'
-                    or identity.get('IdType') != 'ASIN' or identity.get('IdValue') != quote['asin']
-                    or identity.get('MarketplaceId') != 'ATVPDKIKX0DER'):
-                continue
-            if 'IsAmazonFulfilled' in identity and identity['IsAmazonFulfilled'] != (quote['fulfillment'] == 'FBA'): continue
-            price = identity.get('PriceToEstimateFees')
-            if price:
-                if any(key in price and ((price.get(key) or {}).get('CurrencyCode') != 'USD' or (price.get(key) or {}).get('Amount') != quote[field])
-                       for key, field in (('ListingPrice', 'selling_price'), ('Shipping', 'shipping_price'))): continue
-            total = (result.get('FeesEstimate') or {}).get('TotalFeesEstimate') or {}
-            amount = total.get('Amount')
-            if total.get('CurrencyCode') != 'USD' or type(amount) not in (int,float) or not math.isfinite(amount): continue
-            indices.append(index); seen.add(identifier)
-        return indices
+        from app.services.platform_fee_check import matched_result
+        if not isinstance(value, list):
+            return []
+        matches = {}
+        for index, row in enumerate(value):
+            for quote in quotes:
+                if matched_result(row, quote):
+                    matches.setdefault(quote["quote_id"], []).append(index)
+        return sorted(items[0] for items in matches.values() if len(items) == 1)
 
     async def get_competitive_summary_official(self, asins, *, single_attempt=False):
         asins = self._research_asins(asins)
@@ -762,6 +749,9 @@ class SPAPIClient:
 
     async def get_product_fees_official(self, quotes):
         if not isinstance(quotes, list) or not 1 <= len(quotes) <= 20: raise ValueError("Fees supports 1–20 quotes")
+        ids = [q.get("quote_id") for q in quotes]
+        if not all(isinstance(i, str) and i.strip() for i in ids) or len(set(ids)) != len(ids):
+            raise ValueError("费用估算请求编号不能为空或重复")
         requests = []
         for quote in quotes:
             asin = self._research_asins([quote['asin']])[0]

@@ -21,6 +21,7 @@ import { candidateImage, type CandidateImageContext } from "@/lib/productImageUr
 import ConceptEconomics, { type ConceptEconomicsData } from "@/components/candidate/ConceptEconomics";
 import { candidateWorkspaceHref } from "@/lib/journeyNavigation";
 import {FulfillmentLedger, ScenarioLedger, statementFields, exactBoundary, localSecond} from "@/components/candidate/FulfillmentLedger";
+import { PlatformFeeCheck } from "@/components/candidate/PlatformFeeCheck";
 import ProfitWorkbench from "@/components/profit/ProfitWorkbench";
 import MarketBinding from "@/components/market/MarketBinding";
 import SourceDetails from "@/components/candidate/SourceDetails";
@@ -782,6 +783,9 @@ function SupplyPanel({ keyword, setKeyword, search, refresh, pendingLink, linkPe
 
 function ProfitRiskPanel({ busy, project, setProject, write, candidateConflict, riskForm, setRiskForm, saveRisk }: any) {
   return <div className="grid gap-5 xl:grid-cols-[1.15fr_.85fr]">
+    <PlatformFeeCheck key={project.project_id + ":" + project.revision} write={write}
+      asin={project.opportunity_origin?.primary_reference_snapshot?.asin}
+      price={project.sections.cost?.scenarios?.base?.selling_price} disabled={!!busy || candidateConflict}/>
     <ScenarioLedger cost={project.sections.cost}/><div id="profit-scenarios" tabIndex={-1}><ProfitWorkbench key={project.project_id} draftContext={profitDraftContext(project)} candidateConflict={candidateConflict} initialCategory={project.category || "general"} planPriceUsd={project.concept_economics?.state === "current" ? project.concept_economics.target_price_usd : null} candidateId={project.project_id} candidateWrite={write} quotes={(project.sections.supply_chain?.supplier_confirmations || []).filter((q: any) => q.quote_id && (project.reference_options?.quote_ids || []).includes(q.quote_id))} evidence={[...((project.sections.market?.market_import_bindings || []) as any[]).map(x=>({id:x.binding_id,label:`市场文件 ${x.display_name || "已绑定证据"}`})),...((project.sections.market?.demand_bundles || []) as any[]).map(x=>({id:x.bundle_id,label:`人工需求证据 ${x.reference || "已记录"}`})),...((project.sections.risk?.manual_reviews || []) as any[]).map(x=>({id:x.review_id,label:`风险复核 ${x.reviewed_at || "已记录"}`}))].filter(x=>(project.reference_options?.evidence_ids || []).includes(x.id))} onProject={setProject} /></div>
     <div id="risk-review" tabIndex={-1}><RiskReview id={project.project_id} reviews={(project.sections.risk?.manual_reviews || []) as any[]} onProject={setProject} write={write} /></div>
   </div>;

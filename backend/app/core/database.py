@@ -36,6 +36,8 @@ class Base(DeclarativeBase):
 async def get_db() -> AsyncSession:
     async with AsyncSessionLocal() as session:
         try:
+            from app.core.workspace import verify_account_scope
+            await verify_account_scope(session)
             yield session
             await session.commit()
         except Exception:

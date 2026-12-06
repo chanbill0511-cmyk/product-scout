@@ -138,16 +138,27 @@ class SelectionDB:
     def _transaction(self, *, write: bool) -> Iterator[DocumentTransaction]:
         connection = None
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(self.path, isolation_level=None, timeout=BUSY_TIMEOUT_SECONDS)
+            from app.core.workspace import guard_selection, check_selection_identity
+            binding = guard_selection(self.path)
+            if binding is None:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+            source = self.path if binding is None else self.path.absolute().as_uri() + "?mode=rw"
+            connection = sqlite3.connect(source, uri=binding is not None, isolation_level=None, timeout=BUSY_TIMEOUT_SECONDS)
             connection.row_factory = sqlite3.Row
             connection.execute("PRAGMA foreign_keys = ON")
             connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_SECONDS * 1000}")
+            if binding is not None and connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                raise SelectionDatabaseError("Active selection database schema changed")
             _initialize(connection)
             if not write:
                 connection.execute("PRAGMA query_only = ON")
             connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            yield DocumentTransaction(connection)
+            tx = DocumentTransaction(connection)
+            if binding is not None:
+                check_selection_identity(tx, binding)
+            yield tx
+            if write and binding is not None:
+                check_selection_identity(tx, binding)
             connection.commit()
         except (sqlite3.Error, OSError) as exc:
             raise SelectionDatabaseError(f"Selection database operation failed: {exc}") from exc

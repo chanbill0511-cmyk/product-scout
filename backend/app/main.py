@@ -9,6 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from app.config import settings
 from app.core.workspace import workspace_scope
+from app.core.selection_db import SelectionDatabaseError
 from app.core.exceptions import ProductScoutException
 from app.core.database import init_db
 from app.core.scheduler import start_amazon_catalog_monitor, start_amazon_feedback_monitor, stop_monitor
@@ -119,6 +120,12 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     )
 
 
+@app.exception_handler(SelectionDatabaseError)
+async def storage_error(request: Request, exc: SelectionDatabaseError):
+    return JSONResponse(status_code=503, content={"success": False, "message": "工作区存储暂不可用，请核对数据库绑定和服务就绪状态",
+                        "error": {"code": "WORKSPACE_UNAVAILABLE", "request_id": request.state.request_id}})
+
+
 @app.exception_handler(Exception)
 async def unexpected_exception_handler(request: Request, exc: Exception):
     request_id = getattr(request.state, "request_id", "")
@@ -140,3 +147,23 @@ async def unexpected_exception_handler(request: Request, exc: Exception):
 @app.get("/health")
 async def health_check():
     return {"status": "ok", "version": settings.APP_VERSION, "app_name": settings.APP_NAME, "workspace": workspace_scope()}
+
+
+@app.get("/ready")
+async def storage_readiness():
+    """Check the bound local stores, separately from liveness or commercial approval."""
+    from fastapi.concurrency import run_in_threadpool
+    from sqlalchemy import text
+    from app.core.database import engine
+    from app.core.workspace import verify_active_selection
+
+    try:
+        async with engine.connect() as conn:
+            row = (await conn.execute(text("SELECT scope,binding FROM workspace_scope WHERE id=1"))).one()
+        await run_in_threadpool(verify_active_selection, row.scope, row.binding)
+    except Exception:
+        logger.warning("workspace_readiness_failed")
+        return JSONResponse(status_code=503, content={"status": "unavailable", "workspace": workspace_scope()},
+                            headers={"Cache-Control": "no-store"})
+    return JSONResponse(content={"status": "ok", "workspace": workspace_scope(), "version": settings.APP_VERSION},
+                        headers={"Cache-Control": "no-store"})

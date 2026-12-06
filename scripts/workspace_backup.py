@@ -296,6 +296,28 @@ def create_workspace_backup(repo_root, output, *, selection_db=None, auth_db=Non
             connection.close()
 
 
+def verify_workspace_identity(root):
+    """A valid hash for each file cannot prove they belong to one workspace."""
+    auth = selection.readonly(root / ROLE_PATHS["auth"])
+    try:
+        has_scope = auth.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_scope'").fetchone()
+        identity = auth.execute("SELECT scope,binding FROM workspace_scope WHERE id=1").fetchone() if has_scope else None
+    finally:
+        auth.close()
+    db = selection.readonly(root / ROLE_PATHS["selection"])
+    try:
+        doc = db.execute("SELECT payload FROM documents WHERE namespace='workspace_scope' AND id='identity'").fetchone()
+    finally:
+        db.close()
+    marker = root / "backend/data/workspace.binding"
+    scope, binding = identity if identity else ("test", "")
+    if scope == "test" and binding == "" and not doc and not marker.exists():
+        return
+    if (scope != "production" or not binding or not doc or json.loads(doc[0]) != {"binding": binding}
+            or not marker.is_file() or marker.is_symlink() or marker.read_text() != binding):
+        raise BackupError("Workspace binding mismatch")
+
+
 def verify_workspace_backup(backup):
     root = Path(backup).absolute()
     _private_tree(root)
@@ -322,6 +344,7 @@ def verify_workspace_backup(backup):
     actual_files = {str(path.relative_to(root)) for path in root.rglob("*") if path.is_file()}
     if actual_files != seen | {MANIFEST}:
         raise BackupError("Unlisted or missing backup files")
+    verify_workspace_identity(root)
     if validate_references(root, manifest) != manifest.get("references"):
         raise BackupError("Archived reference manifest mismatch")
     return manifest
@@ -342,6 +365,7 @@ def restore_workspace_backup(backup, destination):
                 raise BackupError("Restored file checksum mismatch")
             if entry["kind"] == "sqlite" and database_metadata(path, role=entry.get("role")) != entry["database"]:
                 raise BackupError("Restored database metadata mismatch")
+        verify_workspace_identity(target)
         if validate_references(target, manifest) != manifest["references"]:
             raise BackupError("Restored references differ")
         shutil.copyfile(source / MANIFEST, target / RESTORE_MANIFEST)

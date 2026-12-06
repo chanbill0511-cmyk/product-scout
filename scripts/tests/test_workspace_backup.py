@@ -48,6 +48,12 @@ class WorkspaceBackupTests(unittest.TestCase):
                         (namespace, identity, 1, json.dumps(payload), "2026-11-09T00:00:00+00:00", "2026-11-09T00:00:00+00:00"))
         self.db.commit()
 
+    def test_test_accounts_cannot_restore_bound_selection(self):
+        self.put("workspace_scope", "identity", {"binding": "foreign"})
+        with self.assertRaisesRegex(backup.BackupError, "binding"):
+            backup.create_workspace_backup(self.repo, self.output)
+        self.assertFalse(self.output.exists())
+
     def add_job(self, bound=False):
         def digest(value):
             return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()).hexdigest()

@@ -73,6 +73,7 @@ def test_safe_spreadsheet(formula):
 
 
 async def test_workspace_cannot_promote_legacy_or_mix_databases(tmp_path, database, monkeypatch):
+    monkeypatch.setattr(workspace, "_active", None)
     monkeypatch.setattr(workspace, "_state", "test")
     monkeypatch.setenv("SELECTION_DB_PATH", str(tmp_path / "new/db"))
     monkeypatch.delenv("PRODUCTSCOUT_NEW_WORKSPACE", raising=False)
@@ -81,9 +82,13 @@ async def test_workspace_cannot_promote_legacy_or_mix_databases(tmp_path, databa
         monkeypatch.setenv("PRODUCTSCOUT_NEW_WORKSPACE", "production")
         await workspace.initialize_scope(conn)
         assert workspace.workspace_scope() == "test"
+    # Startup now opens the test selection DB. Reuse of this pair must fail.
     engine = create_async_engine("sqlite+aiosqlite:///" + str(tmp_path / "new.db"))
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        with pytest.raises(RuntimeError, match="empty selection"):
+            await workspace.initialize_scope(conn)
+        monkeypatch.setenv("SELECTION_DB_PATH", str(tmp_path / "fresh/db"))
         await workspace.initialize_scope(conn)
         assert workspace.workspace_scope() == "production"
         await workspace.initialize_scope(conn)
@@ -91,3 +96,58 @@ async def test_workspace_cannot_promote_legacy_or_mix_databases(tmp_path, databa
         with pytest.raises(RuntimeError, match="binding"):
             await workspace.initialize_scope(conn)
     await engine.dispose()
+
+
+async def test_test_auth_cannot_attach_bound_selection_even_without_marker(tmp_path, database, monkeypatch):
+    from app.core.selection_db import SelectionDB, SelectionDatabaseError
+    monkeypatch.setattr(workspace, "_active", None)
+    monkeypatch.setattr(workspace, "_state", "test")
+    monkeypatch.delenv("PRODUCTSCOUT_NEW_WORKSPACE", raising=False)
+    path = tmp_path / "selection.sqlite3"
+    monkeypatch.setenv("SELECTION_DB_PATH", str(path))
+    async with database.bind.begin() as conn:
+        await workspace.initialize_scope(conn)
+        db = SelectionDB()
+        workspace.verify_active_selection("test", "")
+        with pytest.raises(SelectionDatabaseError):
+            with db.write() as tx:
+                tx.insert("workspace_scope", "identity", {"binding":"foreign"}, created_at="fixture")
+        with db.read() as tx:
+            assert not tx.get("workspace_scope", "identity")
+        path.rename(tmp_path / "detached")
+        with pytest.raises(SelectionDatabaseError):
+            workspace.verify_active_selection("test", "")
+        assert not path.exists()
+        workspace._active = None
+        with db.write() as tx:
+            tx.insert("workspace_scope", "identity", {"binding":"foreign"}, created_at="fixture")
+        with pytest.raises(SelectionDatabaseError, match="binding"):
+            await workspace.initialize_scope(conn)
+
+
+async def test_legacy_non_product_data_blocks_production(tmp_path, database, monkeypatch):
+    from sqlalchemy import text
+    monkeypatch.setattr(workspace, "_active", None)
+    monkeypatch.setattr(workspace, "_state", "test")
+    monkeypatch.setenv("PRODUCTSCOUT_NEW_WORKSPACE","production")
+    monkeypatch.setenv("SELECTION_DB_PATH",str(tmp_path/"clean"/"selection.sqlite3"))
+    async with database.bind.begin() as conn:
+        await conn.execute(text("CREATE TABLE legacy_notes (note TEXT)"))
+        await conn.execute(text("INSERT INTO legacy_notes VALUES ('test')"))
+        with pytest.raises(RuntimeError, match="empty"):
+            await workspace.initialize_scope(conn)
+
+
+async def test_account_scope_swap_is_rejected_during_session(tmp_path, database, monkeypatch):
+    from sqlalchemy import text
+    from app.core.selection_db import SelectionDatabaseError
+    monkeypatch.setattr(workspace, "_active", None)
+    monkeypatch.setattr(workspace, "_state", "test")
+    monkeypatch.delenv("PRODUCTSCOUT_NEW_WORKSPACE", raising=False)
+    monkeypatch.setenv("SELECTION_DB_PATH",str(tmp_path/"test.sqlite3"))
+    async with database.bind.begin() as conn:
+        await workspace.initialize_scope(conn)
+        await workspace.verify_account_scope(conn)
+        await conn.execute(text("UPDATE workspace_scope SET scope='production',binding='foreign'"))
+        with pytest.raises(SelectionDatabaseError):
+            await workspace.verify_account_scope(conn)

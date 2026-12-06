@@ -2,9 +2,9 @@
 
 from datetime import datetime, timedelta, timezone
 import unicodedata
-from decimal import Decimal
 
-from app.services.opportunity_decision import US_MARKETPLACE_ID, _number, _price_observations, _timestamp
+from app.services.platform_fee_check import matched_result, fee_pair
+from app.services.opportunity_decision import _number, _price_observations, _timestamp
 
 
 def _verified_family(reference):
@@ -88,35 +88,16 @@ def _fee_reference(results, scope, asin, target_price, fulfillment, now, *, ship
         for i in success.get("valid_result_indices") or component.get("valid_result_indices") or []:
             if type(i) is not int or not 0 <= i < len(responses) or not isinstance(responses[i], dict):
                 continue
-            result = responses[i].get("FeesEstimateResult") or responses[i]
-            identity = result.get("FeesEstimateIdentifier") or {}
-            quote = quotes.get(identity.get("SellerInputIdentifier"))
-            prices = identity.get("PriceToEstimateFees") or {}
-            if (not quote or result.get("Status") != "Success" or identity.get("IdType") != "ASIN"
-                    or identity.get("IdValue") != asin or identity.get("MarketplaceId") != US_MARKETPLACE_ID
-                    or identity.get("IsAmazonFulfilled", fulfillment == "FBA") != (fulfillment == "FBA")
-                    or any(key in prices and (prices[key].get("CurrencyCode") != "USD" or prices[key].get("Amount") != value)
-                           for key, value in (("ListingPrice", target_price), ("Shipping", shipping)))):
+            row = responses[i]
+            result = row.get("FeesEstimateResult", row)
+            identity = result.get("FeesEstimateIdentifier") if isinstance(result, dict) else None
+            identifier = identity.get("SellerInputIdentifier") if isinstance(identity, dict) else None
+            quote = quotes.get(identifier) if isinstance(identifier, str) else None
+            estimate = matched_result(row, quote) if quote else None
+            if not estimate:
                 continue
-            estimate = result.get("FeesEstimate") or {}
-            total = estimate.get("TotalFeesEstimate") or {}
-            amount = total.get("Amount")
-            if total.get("CurrencyCode") != "USD" or not _number(amount):
-                continue
-            detail = estimate.get("FeeDetailList") or []
-            # Substitute only the two fees this engine can match without counting
-            # storage or unrelated fees twice. Totals without this split stay visible.
-            components = {}
-            for fee in detail if isinstance(detail, list) else []:
-                if not isinstance(fee, dict):
-                    break
-                name = fee.get("FeeType")
-                money = fee.get("FinalFee") or {}
-                if name not in {"ReferralFee", "FBAFees"} or name in components or money.get("CurrencyCode") != "USD" or not _number(money.get("Amount")):
-                    break
-                components[name] = money["Amount"]
-            replaceable = (isinstance(detail, list) and len(detail) == len(components) == 2
-                           and sum(Decimal(str(value)) for value in components.values()) == Decimal(str(amount)))
+            amount = estimate["TotalFeesEstimate"]["Amount"]
+            replaceable = fee_pair(estimate) is not None
             latest = (observed, {"amount_usd": amount, "asin": asin, "selling_price_usd": target_price,
                        "customer_shipping_usd": shipping, "fulfillment": fulfillment,
                        "replaceable_platform_pair": replaceable,

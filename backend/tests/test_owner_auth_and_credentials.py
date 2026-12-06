@@ -268,7 +268,10 @@ def test_all_provider_loaders_use_private_store_without_copying_sp_env(tmp_path,
 
 
 async def test_real_init_db_does_not_seed_known_default_account(tmp_path,monkeypatch):
-    from app.core import database
+    from app.core import database, workspace
+    monkeypatch.setattr(workspace, "_active", None)
+    monkeypatch.setattr(workspace, "_state", "test")
+    monkeypatch.setenv("SELECTION_DB_PATH", str(tmp_path / "selection.sqlite3"))
     engine=create_async_engine('sqlite+aiosqlite:///'+str(tmp_path/'fresh.sqlite3'))
     monkeypatch.setattr(database,'engine',engine)
     monkeypatch.setattr(security.settings,'JWT_SECRET_PATH',str(tmp_path/'private/jwt_secret'))

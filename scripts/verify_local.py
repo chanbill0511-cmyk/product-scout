@@ -112,6 +112,7 @@ def main() -> int:
     parser.add_argument("--suite", action="append", choices=("backend", "scraper", "recovery", "journey", "frontend"))
     parser.add_argument("--scraper-root", type=Path, default=ROOT.parent / "1688-scraper")
     parser.add_argument("--backend-url", default="http://127.0.0.1:8000", help="Backend rewrite target for an isolated frontend preview")
+    parser.add_argument("--keep-workspace", action="store_true", help="Retain the isolated source and build for debugging")
     args = parser.parse_args()
     suites = list(dict.fromkeys(args.suite or ["backend", "scraper", "recovery", "journey", "frontend"]))
     workspace = Path(tempfile.mkdtemp(prefix="productscout-verify-"))
@@ -180,6 +181,17 @@ def main() -> int:
         report["suites"].append(entry)
         (workspace / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     passed = all(item["status"] == "passed" for item in report["suites"])
+    if not args.keep_workspace:
+        # Only clean our own mkdtemp, never follow the linked virtualenv or node_modules.
+        for item in workspace.iterdir():
+            if item.name == "summary.json" or (item.is_file() and item.suffix == ".log"):
+                continue
+            if item.is_symlink() or item.is_file():
+                item.unlink()
+            elif item.is_dir():
+                shutil.rmtree(item)
+        report["temporary_files_removed"] = True
+        (workspace / "summary.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     print("Verification " + ("passed" if passed else "failed") + "; report: " + str(workspace / "summary.json"), flush=True)
     return 0 if passed else 1
 

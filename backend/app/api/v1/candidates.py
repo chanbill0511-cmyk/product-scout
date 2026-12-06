@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.routing import APIRoute
+from fastapi.concurrency import run_in_threadpool
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 from pydantic_core import PydanticCustomError
 
@@ -472,7 +473,7 @@ async def _resolve_candidate_source(source: CandidateSource) -> dict:
 @router.post("/from-1688")
 async def create_candidate_from_1688(payload: CandidateFromSource):
     source = await _resolve_candidate_source(payload.source)
-    project, reused = candidate_project_store.create_from_source(
+    project, reused = await run_in_threadpool(candidate_project_store.create_from_source,
         {"target_market": payload.marketplace, "keyword": payload.keyword, "name": payload.name, "category": payload.category},
         source, payload.variant.model_dump(), payload.sales_unit.model_dump(),
     )
@@ -497,7 +498,7 @@ async def replace_candidate_source(project_id: str, payload: CandidateSourceUpda
 @router.post("/from-research")
 async def create_candidate_from_research(payload: CandidateFromResearch):
     note = payload.model_dump(exclude={"marketplace", "category"})
-    project, reused = candidate_project_store.create_from_research({
+    project, reused = await run_in_threadpool(candidate_project_store.create_from_research, {
         "name": payload.title, "keyword": payload.keyword, "category": payload.category, "target_market": payload.marketplace,
     }, note)
     return APIResponse(data={"project": project, "reused": reused}, source="manual")
@@ -507,7 +508,7 @@ async def create_candidate_from_research(payload: CandidateFromResearch):
 async def add_candidate_research_note(
     project_id: str, payload: CandidateResearchNote, expected_revision: ExpectedRevision,
 ):
-    project = candidate_project_store.add_research_note(project_id, payload.model_dump(), expected_revision=expected_revision)
+    project = await run_in_threadpool(candidate_project_store.add_research_note, project_id, payload.model_dump(), expected_revision=expected_revision)
     if project is None:
         raise HTTPException(status_code=404, detail="Candidate project not found")
     return APIResponse(data={"project": project, "reused": project["revision"] == expected_revision}, source="manual")
@@ -615,7 +616,7 @@ async def update_candidate(project_id: str, payload: CandidateUpdate, expected_r
             "reason": legacy_reason,
         }
     try:
-        project = candidate_project_store.update(project_id, patch, expected_revision=expected_revision)
+        project = await run_in_threadpool(candidate_project_store.update, project_id, patch, expected_revision=expected_revision)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if not project:
@@ -625,7 +626,7 @@ async def update_candidate(project_id: str, payload: CandidateUpdate, expected_r
 
 @router.post("/{project_id}/evaluate")
 async def evaluate_candidate(project_id: str, expected_revision: ExpectedRevision):
-    project = candidate_project_store.evaluate(project_id, expected_revision=expected_revision)
+    project = await run_in_threadpool(candidate_project_store.evaluate, project_id, expected_revision=expected_revision)
     if not project:
         raise HTTPException(status_code=404, detail="Candidate project not found")
     return APIResponse(data=project, message="已保存本次决策快照", source="real")
@@ -644,7 +645,7 @@ async def analyze_candidate(project_id: str, payload: AnalyzeCandidateRequest, e
         include_ai=payload.include_ai,
     )
     sections = _candidate_sections_from_radar(project, radar)
-    updated = candidate_project_store.update(
+    updated = await run_in_threadpool(candidate_project_store.update,
         project_id, {"sections": sections}, expected_revision=expected_revision, save_assessment=True,
     )
     if updated is None:
@@ -654,7 +655,7 @@ async def analyze_candidate(project_id: str, payload: AnalyzeCandidateRequest, e
 
 @router.post("/{project_id}/tasks")
 async def create_candidate_task(project_id: str, payload: CandidateTaskCreate, expected_revision: ExpectedRevision):
-    project = candidate_project_store.add_task(project_id, payload.model_dump(mode="json"), expected_revision=expected_revision)
+    project = await run_in_threadpool(candidate_project_store.add_task, project_id, payload.model_dump(mode="json"), expected_revision=expected_revision)
     if not project:
         raise HTTPException(status_code=404, detail="Candidate project not found")
     message = "已复用当前任务" if project["revision"] == expected_revision else "任务已创建"
@@ -663,7 +664,7 @@ async def create_candidate_task(project_id: str, payload: CandidateTaskCreate, e
 
 @router.patch("/{project_id}/tasks/{task_id}")
 async def update_candidate_task(project_id: str, task_id: str, payload: CandidateTaskUpdate, expected_revision: ExpectedRevision):
-    project = candidate_project_store.update_task(
+    project = await run_in_threadpool(candidate_project_store.update_task,
         project_id, task_id, payload.model_dump(mode="json", exclude_unset=True), expected_revision=expected_revision,
     )
     if not project:
@@ -674,7 +675,7 @@ async def update_candidate_task(project_id: str, task_id: str, payload: Candidat
 @router.post("/{project_id}/execution-records")
 async def create_execution_record(project_id: str, payload: ExecutionRecordCreate, expected_revision: ExpectedRevision):
     try:
-        project = candidate_project_store.add_execution_record(
+        project = await run_in_threadpool(candidate_project_store.add_execution_record,
             project_id, payload.model_dump(mode="json"), expected_revision=expected_revision,
         )
     except ValueError as exc:
@@ -687,7 +688,7 @@ async def create_execution_record(project_id: str, payload: ExecutionRecordCreat
 @router.post("/{project_id}/reviews")
 async def create_candidate_review(project_id: str, payload: ReviewCreate, expected_revision: ExpectedRevision):
     try:
-        project = candidate_project_store.add_review(
+        project = await run_in_threadpool(candidate_project_store.add_review,
             project_id, payload.model_dump(mode="json"), expected_revision=expected_revision,
         )
     except ValueError as exc:
@@ -718,7 +719,7 @@ def adopt_review_lesson(project_id: str, source_id: str, review_id: str, expecte
 
 @router.post("/{project_id}/overrides")
 async def create_candidate_override(project_id: str, payload: OverrideCreate, expected_revision: ExpectedRevision):
-    project = candidate_project_store.add_override(project_id, payload.model_dump(), expected_revision=expected_revision)
+    project = await run_in_threadpool(candidate_project_store.add_override, project_id, payload.model_dump(), expected_revision=expected_revision)
     if not project:
         raise HTTPException(status_code=404, detail="候选产品不存在")
     return APIResponse(data=project, message="人工决定已记录，系统评估独立保留", source="real")
@@ -730,7 +731,7 @@ async def create_supplier_confirmation(project_id: str, payload: SupplierConfirm
         raise HTTPException(status_code=422, detail="供应商角色仅支持 PRIMARY / ALTERNATIVE")
     if payload.quoted_at is not None and payload.quoted_at > datetime.now(timezone.utc):
         raise HTTPException(status_code=422, detail="报价时间不可晚于当前时间")
-    project = candidate_project_store.add_supplier_confirmation(project_id, payload.model_dump(mode="json"), expected_revision=expected_revision)
+    project = await run_in_threadpool(candidate_project_store.add_supplier_confirmation, project_id, payload.model_dump(mode="json"), expected_revision=expected_revision)
     if not project:
         raise HTTPException(status_code=404, detail="Candidate project not found")
     return APIResponse(data=project, message="供应商人工确认已归档", source="real")
@@ -762,7 +763,7 @@ async def add_candidate_demand_evidence(project_id: str, payload: DemandEvidence
         record["observations"]["period_source"] = "USER_REVIEW"
     elif payload.evidence_id:
         raise HTTPException(status_code=422, detail="人工录入应填写来源引用，CSV 证据 ID 仅用于导入记录")
-    updated = candidate_project_store.add_demand_evidence(project_id, record, expected_revision=expected_revision)
+    updated = await run_in_threadpool(candidate_project_store.add_demand_evidence, project_id, record, expected_revision=expected_revision)
     if not updated:
         raise HTTPException(status_code=409, detail="候选范围已变化，请重新核对需求证据")
     return APIResponse(
@@ -866,7 +867,7 @@ async def candidate_decision_sheet(project_id: str):
 
 @router.post("/{project_id}/risk-review")
 async def add_candidate_risk_review(project_id: str, payload: RiskReviewCreate, expected_revision: ExpectedRevision):
-    project = candidate_project_store.add_risk_review(project_id, payload.model_dump(), expected_revision=expected_revision)
+    project = await run_in_threadpool(candidate_project_store.add_risk_review, project_id, payload.model_dump(), expected_revision=expected_revision)
     if not project:
         raise HTTPException(status_code=404, detail="候选产品不存在")
     return APIResponse(data=project, message="人工风险复核已归档", source="real")
@@ -902,7 +903,7 @@ async def link_supply_search_record(project_id: str, payload: SupplySearchLinkCr
         or (history or {}).get("products")
         or []
     )
-    project = candidate_project_store.add_supply_search_record(project_id, {
+    project = await run_in_threadpool(candidate_project_store.add_supply_search_record, project_id, {
         **run,
         "task_id": payload.task_id,
         "keyword": run.get("keyword") or (run.get("request") or {}).get("keyword") or snapshot.get("keyword"),
@@ -922,7 +923,7 @@ async def create_risk_relevance(project_id: str, payload: RiskRelevanceCreate, e
         raise HTTPException(status_code=422, detail="相关性仅支持 RELEVANT / NOT_RELEVANT / UNCERTAIN")
     if not payload.subject_id.strip() and not payload.title.strip():
         raise HTTPException(status_code=422, detail="风险编号或标题至少填写一项")
-    project = candidate_project_store.add_risk_relevance_review(project_id, payload.model_dump(), expected_revision=expected_revision)
+    project = await run_in_threadpool(candidate_project_store.add_risk_relevance_review, project_id, payload.model_dump(), expected_revision=expected_revision)
     if not project:
         raise HTTPException(status_code=404, detail="Candidate project not found")
     return APIResponse(data=project, message="风险相关性复核已归档", source="real")
@@ -976,7 +977,7 @@ async def import_candidate_opportunity_explorer(
     browse_node_id = browse_node_ids[0] if len(browse_node_ids) == 1 else ""
     # Archive the user's local report first. Optional remote work never holds
     # this request open and cannot cause the successful import to disappear.
-    updated = candidate_project_store.add_opportunity_explorer_snapshot(
+    updated = await run_in_threadpool(candidate_project_store.add_opportunity_explorer_snapshot,
         project_id, snapshot, expected_revision=expected_revision,
         inferred_asin=asin if inferred_asin else None,
     )
@@ -1209,7 +1210,7 @@ async def calculate_candidate_profit_scenarios(
         "evidence_ids": evidence_ids,
         "scope": scope,
     }
-    updated = candidate_project_store.update(
+    updated = await run_in_threadpool(candidate_project_store.update,
         project_id, {"sections": {"cost": cost_section}}, expected_revision=expected_revision, save_assessment=True,
     )
     if updated is None:
@@ -1319,3 +1320,29 @@ def _point(value: Any, source_type: str, source_name: str, confidence: Any) -> d
         "confidence": bounded,
         "is_scoring_eligible": eligible,
     }
+
+
+@router.post("/{project_id}/platform-fee-check")
+async def platform_fee_check(project_id: str, expected_revision: ExpectedRevision):
+    """A temporary benchmark only. Never overwrite the candidate or its fee version."""
+    from app.integrations.sp_api import sp_api, sp_api_error_code
+    from app.services.platform_fee_check import comparison_quote, compare_fees
+    from app.services.integration_runtime_service import external_calls_disabled
+
+    project = await run_in_threadpool(_project_at_revision, project_id, expected_revision)
+    try:
+        quote = comparison_quote(project)
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    if external_calls_disabled():
+        raise HTTPException(503, detail="隔离环境已关闭外部调用")
+    try:
+        rows = await sp_api.get_product_fees_official([quote])
+    except Exception as exc:
+        raise HTTPException(503, detail={"code": sp_api_error_code(exc), "message": "Amazon 费用查询未完成，未更改原试算"}) from exc
+    await run_in_threadpool(_project_at_revision, project_id, expected_revision)
+    try:
+        result = compare_fees(project["sections"]["cost"], quote, rows, datetime.now(timezone.utc))
+    except ValueError as exc:
+        raise HTTPException(502, detail=str(exc)) from exc
+    return APIResponse(data=result, source="derived")
