@@ -110,7 +110,7 @@ class AmazonRefreshJobs:
 
     def peek_queued(self):
         with self.db.read() as tx:
-            rows = [row.payload for row in tx.list(JOBS) if row.payload["status"] == "queued"]
+            rows = [row.payload for row in tx.jobs_in_state(JOBS, "queued")]
         return deepcopy(min(rows, key=lambda row: (row["created_at"], row["job_id"]))) if rows else None
 
     @property
@@ -251,7 +251,7 @@ class AmazonRefreshJobs:
 
     def _claim(self, job_id=None):
         with self.db.write() as tx:
-            rows = [row for row in tx.list(JOBS) if row.payload["status"] == "queued" and (job_id is None or row.id == job_id)]
+            rows = [row for row in tx.jobs_in_state(JOBS, "queued") if job_id is None or row.id == job_id]
             rows.sort(key=lambda row: (row.created_at, row.id))
             if not rows:
                 return None
@@ -410,6 +410,7 @@ class AmazonRefreshJobs:
             return False
         self._lock_file = handle
         try:
+            await asyncio.to_thread(self.db.prepare_job_index)
             self.recover_interrupted()
             for queue in self._queues:
                 queue.recover_interrupted()
@@ -428,7 +429,7 @@ class AmazonRefreshJobs:
             try:
                 queued = []
                 for owner in [self, *self._queues]:
-                    pending = owner.peek_queued()
+                    pending = await asyncio.to_thread(owner.peek_queued)
                     if pending:
                         queued.append((owner, pending))
                 queued.sort(key=lambda entry: (entry[1]["created_at"], entry[1]["job_id"], entry[0].namespace))

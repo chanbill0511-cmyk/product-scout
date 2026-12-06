@@ -11,6 +11,11 @@ from typing import Any, Iterator, Optional
 
 
 SCHEMA_VERSION = 1
+# Keep this literal predicate identical in the query and partial index.
+JOB_SCOPE = "namespace IN ('amazon_refresh_jobs','opportunity_research_jobs','opportunity_discovery_jobs')"
+JOB_INDEX = f"""CREATE INDEX IF NOT EXISTS selection_queue_status_v1
+ON documents(namespace, json_extract(payload,'$.status')) WHERE {JOB_SCOPE}"""
+
 BUSY_TIMEOUT_SECONDS = 5
 DEFAULT_SELECTION_DB_PATH = Path(__file__).resolve().parents[2] / "data" / "selection.sqlite3"
 TRASHED_AT = "_trashed_at"
@@ -71,6 +76,26 @@ class DocumentTransaction:
         documents = [_document(row) for row in rows]
         return documents if include_trashed else [row for row in documents if TRASHED_AT not in row.payload]
 
+    def jobs_in_state(self, namespace: str, status: str) -> list[Document]:
+        rows = self._connection.execute(
+            f"SELECT * FROM documents WHERE {JOB_SCOPE} AND namespace=? "
+            "AND json_extract(payload,'$.status')=? AND json_type(payload,'$._trashed_at') IS NULL "
+            "ORDER BY created_at, id", (namespace, status))
+        return [_document(row) for row in rows]
+
+    def prepare_job_index(self):
+        self._connection.execute(JOB_INDEX)
+        self._connection.execute("""CREATE INDEX IF NOT EXISTS selection_pricing_deadline_v1
+            ON documents(json_extract(payload,'$.pricing_next_at'))
+            WHERE namespace='opportunity_discovery_jobs'""")
+
+    def live_pricing_holds(self, stamp: str):
+        rows = self._connection.execute("""
+            SELECT * FROM documents WHERE namespace='opportunity_discovery_jobs'
+            AND json_extract(payload,'$.pricing_next_at')>?
+            AND json_type(payload,'$._trashed_at') IS NULL""", (stamp,))
+        return [_document(row).payload for row in rows]
+
     def list_fields(self, namespace: str, fields: tuple[str, ...], *, where: dict, limit: int) -> list[tuple]:
         """Read a bounded JSON projection without materializing whole document payloads."""
         columns = ", ".join("json_extract(payload, ?)" for _ in fields)
@@ -127,6 +152,10 @@ class SelectionDB:
 
     def __init__(self, path: Optional[str | Path] = None):
         self.path = Path(path or os.getenv("SELECTION_DB_PATH") or DEFAULT_SELECTION_DB_PATH)
+
+    def prepare_job_index(self):
+        with self.write() as tx:
+            tx.prepare_job_index()
 
     def read(self):
         return self._transaction(write=False)

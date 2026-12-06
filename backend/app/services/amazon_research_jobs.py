@@ -69,7 +69,7 @@ class AmazonResearchJobs:
             rows=[x.payload for x in tx.list(self.namespace) if x.payload['opportunity_id']==opportunity_id]
         return [self.public(x) for x in sorted(rows,key=lambda x:(x['created_at'],x['job_id']),reverse=True)[:limit]]
     def queued_jobs(self, tx):
-        return [row.payload for row in tx.list(self.namespace) if row.payload['status']=='queued']
+        return [row.payload for row in tx.jobs_in_state(self.namespace, 'queued')]
 
     def peek_queued(self):
         with self.db.read() as tx:rows=self.queued_jobs(tx)

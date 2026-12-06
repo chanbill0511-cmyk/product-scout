@@ -754,6 +754,27 @@ start_full_stack() {
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+# A managed gateway owns both public ports. Never kill it to open the desktop app.
+if [[ -f "$HOME/Library/LaunchAgents/com.productscout.gateway.plist" ]]; then
+    case "$COMMAND" in
+        start|daemon)
+            if ! $DEV_MODE; then
+                wait_for_url "双版本入口" "http://127.0.0.1:8000/ready" 45
+                wait_for_url "前端 API" "$API_PROXY_URL" 30
+                if $WITH_SCRAPER; then
+                    export S1688_REDIS_URL="${S1688_REDIS_URL:-unix://$HOME/.productscout-cache/cache.sock?db=2}"
+                    start_scraper
+                fi
+                echo "ProductScout 双版本服务已运行 $WEB_URL"
+                exit 0
+            fi
+            echo "本机端口已由双版本入口托管，请在独立端口启动开发服务。" >&2
+            exit 1 ;;
+        status) ;;
+        *) echo "双版本入口正在托管，请按 docs/operations-1.3.50.md 管理服务，避免中断访问。" >&2
+           exit 1 ;;
+    esac
+fi
 case "$COMMAND" in
     stop)
         stop_all

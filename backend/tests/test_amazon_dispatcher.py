@@ -140,3 +140,35 @@ async def test_stop_cancels_active_queue_task(tmp_path):
         await asyncio.wait_for(dispatcher.stop(), timeout=2)
     assert cancelled.is_set()
     assert dispatcher._runner.done() and dispatcher._lock_file is None
+
+
+def test_idle_dispatch_does_not_materialize_history(tmp_path, monkeypatch):
+    from app.core import selection_db
+    from app.services.opportunity_discovery_jobs import OpportunityDiscoveryJobs
+    from app.services.amazon_research_jobs import AmazonResearchJobs
+    path = tmp_path / "dispatch.db"
+    queues = (AmazonRefreshJobs(path), AmazonResearchJobs(path), OpportunityDiscoveryJobs(path))
+    db = queues[0].db
+    db.prepare_job_index()
+    with db.write() as tx:
+        for q in queues:
+            tx.insert(q.namespace, "old", {"status":"succeeded", "result":"x"*100000}, created_at="0")
+            tx.insert(q.namespace, "hidden", {"status":"queued", "_trashed_at":"1"}, created_at="1")
+    calls = []
+    original = selection_db._document
+    def counted(row):
+        calls.append(row["id"])
+        return original(row)
+    monkeypatch.setattr(selection_db, "_document", counted)
+    assert all(q.peek_queued() is None for q in queues)
+    assert not calls
+    with db.write() as tx:
+        tx.insert(queues[2].namespace, "pending", {"status":"queued", "job_id":"pending", "operation":"pricing",
+            "created_at":"2","account_scope":"seller","credential_generation":"v1"},created_at="2")
+        tx.insert(queues[2].namespace, "hold", {"status":"succeeded", "pricing_next_at":"2999-01-01T00:00:00+00:00",
+            "account_scope":"seller","credential_generation":"v1"},created_at="1")
+    calls.clear()
+    assert queues[2].peek_queued() is None and set(calls) == {"pending","hold"}
+    with db.write() as tx:
+        tx.delete(queues[2].namespace,"hold")
+    assert queues[2].peek_queued()["job_id"] == "pending"

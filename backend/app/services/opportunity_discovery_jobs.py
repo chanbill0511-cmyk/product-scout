@@ -220,15 +220,19 @@ class OpportunityDiscoveryJobs(AmazonResearchJobs):
             return public
 
     def queued_jobs(self, tx):
-        records = [row.payload for row in tx.list(self.namespace)]
+        pending = super().queued_jobs(tx)
+        if not any(job["operation"] == "pricing" for job in pending):
+            return pending
+        # Historical jobs can throttle a newer batch for the very same seller.
+        stamp = now()
+        records = tx.live_pricing_holds(stamp)
         cooldowns = {}
         for row in records:
             until = row.get("pricing_next_at")
             if until:
                 scope = digest([row["credential_generation"], row["account_scope"]])
                 cooldowns[scope] = max(until, cooldowns.get(scope, ""))
-        stamp = now()
-        return [row for row in records if row["status"] == "queued" and (
+        return [row for row in pending if (
             row["operation"] != "pricing" or max(row.get("retry_not_before") or "",
                 cooldowns.get(digest([row["credential_generation"], row["account_scope"]]), "")) <= stamp
         )]
