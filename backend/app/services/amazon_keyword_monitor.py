@@ -77,10 +77,22 @@ def scope_labels(scope, nodes=None):
     return {"parent": PARENT, "niche": leaf, "path": [nodes["amazon:home"], PARENT, leaf]}
 
 
+def weekly_seed(scope):
+    """One narrow query for a research leaf, independent of broader import aliases."""
+    if scope == NARROW:
+        return "under desk cable management"
+    if scope == DESK:
+        return "desk cable management"
+    return MONITOR_SCOPES.get(scope, ("",))[0]
+
+
 def scope_options(nodes=None):
     nodes = nodes if nodes is not None else official_nodes()
     research = {**PARENT, "kind": "research", "parent_id": "amazon:home"}
-    return [*nodes.values(), research, *(scope_labels(key, nodes)["niche"] for key in MONITOR_SCOPES)]
+    options = [{**node, "search_term": normalized(node["en"])} if node["kind"] == "niche" else node
+               for node in nodes.values()]
+    return [*options, research, *({**scope_labels(key, nodes)["niche"], "search_term": weekly_seed(key)}
+                                 for key in MONITOR_SCOPES)]
 
 
 def is_cable_niche(niche):

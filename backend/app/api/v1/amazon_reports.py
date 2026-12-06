@@ -14,7 +14,7 @@ from app.services.amazon_report_archive import CHUNK, open_report, original_path
 from app.services.amazon_report_inbox import PUBLIC_REPORTS, report_inbox
 from app.services.amazon_report_browser import ExportPaused, seller_central_browser
 from app.services.integration_runtime_service import external_calls_disabled
-from typing import Literal
+from typing import Literal, Optional
 from app.services.amazon_report_parser import ReportFormatError
 from app.services.amazon_keyword_monitor import matches_scope, scope_options, term_category
 
@@ -111,6 +111,8 @@ async def request_week(payload: WeeklyImport, owner: User = Depends(require_owne
 
 class BrowserImport(BaseModel):
     kind: Literal["poe", "search_terms"]
+    scope: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    clicked_filter: Optional[str] = Field(default=None, max_length=120)
 
 
 @router.post("/browser/open")
@@ -126,7 +128,12 @@ async def open_browser():
 
 @router.post("/browser/download", status_code=202)
 async def browser_download(payload: BrowserImport, owner: User = Depends(require_owner)):
-    return APIResponse(data={"jobs": report_inbox.enqueue_browser(str(owner.id), payload.kind)}, source="real")
+    try:
+        jobs = report_inbox.enqueue_browser(str(owner.id), payload.kind, scope=payload.scope,
+                                            clicked_filter=payload.clicked_filter)
+    except ReportFormatError as exc:
+        raise invalid(exc) from exc
+    return APIResponse(data={"jobs": jobs}, source="real")
 
 
 @router.post("/jobs/{job_id}/retry", status_code=202)

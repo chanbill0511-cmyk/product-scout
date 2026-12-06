@@ -25,7 +25,7 @@ from app.core.selection_db import SelectionDB
 from app.integrations.sp_api import sp_api, sp_api_error_code
 from app.services.amazon_keyword_monitor import (
     ARCHIVE_BYTES, MONITOR_SCOPES, ORIGINAL_DAYS, POE_CABLE_URL, STRUCTURED_WEEKS, WEEKLY_BYTES,
-    cable_anchors, is_cable_niche, matches_scope, scope_labels, scope_options, tag_report, term_category, trend_summary,
+    cable_anchors, is_cable_niche, matches_scope, scope_labels, scope_options, tag_report, term_category, trend_summary, weekly_seed,
 )
 from app.services.amazon_report_taxonomy import ABA_CATEGORIES, amazon_scope, checked_niche_id, localize_node, make_node, official_nodes, trail
 from app.services.amazon_report_browser import DownloadBudgetExceeded, ExportPaused, seller_central_browser
@@ -40,7 +40,8 @@ REPORTS = "amazon_keyword_report_snapshots"
 SETTINGS = "amazon_report_settings"
 TAXONOMY = "amazon_report_taxonomy"
 ROOT_PATH = "/reports/2021-06-30"
-AGENT = "ProductScout/1.3.43 (Language=Python) Agent/ProductScout"
+AGENT = "ProductScout/1.3.44 (Language=Python) Agent/ProductScout"
+BROWSER_WEEKLY_LIMIT = 2 * 1024**2
 MINIMUM_BROWSER_SCOPE_SHARE = 0.9
 BASENAME = re.compile(r"search[ _-]*terms?|热门搜索词|搜索词|搜索术语|opportunity[ _-]*explorer|niche", re.I)
 DEFAULT_FOCUS = ("cable management", "under desk drawer", "under sink organizer", "drawer dividers",
@@ -49,7 +50,8 @@ DEFAULT_FOCUS = ("cable management", "under desk drawer", "under sink organizer"
 DEFAULT_NICHES = [POE_CABLE_URL]
 NICHE_LINK = re.compile(r"https://sellercentral\.amazon\.com/opportunity-explorer/explore/niche/([0-9a-f-]{32,36})(?:/search-queries)?/?\Z")
 PUBLIC_JOBS = ("job_id", "channel", "name", "status", "error", "period_end", "next_check",
-               "created_at", "updated_at", "size", "report_id", "error_code", "request_id", "failed_stage")
+               "created_at", "updated_at", "size", "report_id", "error_code", "request_id", "failed_stage",
+               "requested_scope", "clicked_filter", "focus")
 PUBLIC_REPORTS = ("kind", "display_name", "report_id", "sha256", "size", "period_start", "period_end", "window_days",
                   "niche", "rows", "valid_rows", "matched_rows", "retained", "phrases", "source", "filter_verified", "marketplace", "imported_at",
                   "categories", "original_state", "original_expires_at", "requested_scope", "clicked_filter")
@@ -132,11 +134,24 @@ class ReportInbox:
 
     def planned_focus(self, config):
         scope = config.get("monitor_scope") or ""
-        if amazon_scope(scope):
-            if scope.startswith("poe:"):
-                node = self.taxonomy(config.get("owner"))[scope]
-                return (normalized(node["en"]),)
-            return () if config.get("clicked_filter") else tuple(config["focus"])
+        if not scope:
+            return tuple(config["focus"])
+        if scope.startswith("poe:"):
+            node = self.taxonomy(config.get("owner")).get(scope)
+            term = normalized(node["en"]) if node and node["kind"] == "niche" else ""
+        else:
+            term = weekly_seed(scope)
+        # Browse nodes have no equivalent Search Terms filter. Never substitute
+        # unrelated saved keywords or an ABA department for a selected branch.
+        return (term,) if term and re.search(r"[^\W_]", term) else ()
+
+    def _import_focus(self, config):
+        # Local files are already downloaded. Keep their broader research aliases.
+        scope = config.get("monitor_scope") or ""
+        if scope.startswith("poe:"):
+            return self.planned_focus(config)
+        if amazon_scope(scope) and config.get("clicked_filter"):
+            return ()
         return MONITOR_SCOPES.get(scope, config["focus"])
 
     def taxonomy(self, owner):
@@ -316,8 +331,10 @@ class ReportInbox:
         if not selection:
             raise ReportFormatError("下载文件不可用或仍在写入，请刷新列表")
         config = self.settings(owner)
-        focus = self.planned_focus(config)
+        focus = self._import_focus(config)
         clicked = config["clicked_filter"] if selection["kind"] == SEARCH_TERMS else ""
+        if selection["kind"] == SEARCH_TERMS and not (focus or clicked):
+            raise ReportFormatError("当前类目没有可用的研究词，请重新选择后导入")
         identity = f"file:{source_id}:{config['monitor_scope']}:{clicked}" if config["monitor_scope"] or clicked else f"file:{source_id}"
         return self._submit(owner, identity, dict(channel="downloads", focus=focus, clicked_filter=clicked,
                             requested_scope=config["monitor_scope"], **selection))
@@ -331,17 +348,53 @@ class ReportInbox:
         return self._submit(owner, f"api:{generation}:{start}:{end}", dict(channel="api", name=f"Search Terms {start} – {end}",
             focus=config["focus"], period_start=start, period_end=end, generation=generation, scheduled=scheduled))
 
-    def enqueue_browser(self, owner, kind, *, scheduled=False, term=None):
+    def enqueue_browser(self, owner, kind, *, scheduled=False, term=None, scope=None, clicked_filter=None):
         config = self.settings(owner)
+        if scope is not None or clicked_filter is not None:
+            if not (scope or "").strip() or scheduled:
+                raise ReportFormatError("单次筛选周报需要选择具体细分类目")
+            scope = scope.strip()
+            if kind == POE and scope not in self.taxonomy(owner) and scope not in MONITOR_SCOPES and scope != "storage_organization":
+                raise ReportFormatError("请选择有效的 POE 类目")
+            config = {**config, "monitor_scope": scope, "clicked_filter": (clicked_filter or "").strip()}
         start, end = latest_ready_week()
         if kind == SEARCH_TERMS:
-            term = term if term is not None else next(iter(self.planned_focus(config)), "")
+            focus = self.planned_focus(config)
+            if not focus or (term is not None and term not in focus):
+                if scheduled:
+                    return []
+                raise ReportFormatError("请选择具体 POE 细分市场或研究子类目，不能按上级分类申请筛选周报")
+            term = term or focus[0]
             clicked = config["clicked_filter"]
+            scope = config["monitor_scope"]
             label = " · ".join(filter(None, (term, clicked)))
-            identity = f"browser-week:{start}:{end}:{term}" + (f":{clicked}" if clicked else "")
+            legacy = f"browser-week:{start}:{end}:{term}" + (f":{clicked}" if clicked else "")
+            identity = "browser-week-v2:" + digest(start, end, scope, term, clicked)
+            with self.db.read() as tx:
+                # Jobs created before scope-aware identities are reusable only
+                # when their frozen request matches every current filter.
+                current = tx.get(JOBS, digest(owner, identity)[:32])
+                if current:
+                    return [self._public_job(current.payload)]
+                old = tx.get(JOBS, digest(owner, legacy)[:32])
+                if old and (old.payload.get("requested_scope") or "") == scope and (
+                    old.payload.get("focus") == [term] and (old.payload.get("clicked_filter") or "") == clicked
+                ):
+                    return [self._public_job(old.payload)]
+                if scope:
+                    reports = tx.list_fields(REPORTS, ("$.phrases", "$.clicked_filter"),
+                        where={"$.owner": owner, "$.kind": SEARCH_TERMS, "$.period_end": end,
+                               "$.requested_scope": scope, "$.filter_verified": True}, limit=128)
+                    for report_id, phrases, category in reports:
+                        if (category or "") == clicked and json.loads(phrases or "[]") == [term]:
+                            # A restored archive can predate the local job queue.
+                            return [dict(status="finished", channel="browser_weekly", report_id=report_id,
+                                         period_end=end, requested_scope=scope, clicked_filter=clicked,
+                                         focus=[term], name=f"Search Terms · {label} · {end}.csv",
+                                         job_id=None, reused=True)]
             return [self._submit(owner, identity, dict(channel="browser_weekly",
-                name=f"Search Terms · {label} · {end}.csv", focus=[term] if term else [], period_start=start, period_end=end,
-                requested_scope=config["monitor_scope"], clicked_filter=clicked, require_scope=True, scheduled=scheduled))]
+                name=f"Search Terms · {label} · {end}.csv", focus=[term], period_start=start, period_end=end,
+                requested_scope=scope, clicked_filter=clicked, require_scope=True, scheduled=scheduled))]
         urls = config["poe_urls"]
         scopes = self.taxonomy(owner)
         scope = config["monitor_scope"]
@@ -349,7 +402,7 @@ class ReportInbox:
             niches = [node["niche_id"] for node in scopes.values() if node["kind"] == "niche" and (
                 scope in {part["id"] for part in trail(scopes, node["id"])} or scope in node.get("also_in", []))]
             urls = [f"https://sellercentral.amazon.com/opportunity-explorer/explore/niche/{identity}/search-queries" for identity in niches[:3]]
-        elif scope and "cable management" not in self.planned_focus(config):
+        elif scope and "cable management" not in MONITOR_SCOPES.get(scope, ()):
             urls = [url for url in urls if url != POE_CABLE_URL]
         return [self._submit(owner, f"browser-poe:{end}:{NICHE_LINK.fullmatch(url)[1]}", dict(channel="browser_poe",
                 name=f"POE · {NICHE_LINK.fullmatch(url)[1][:8]} · {end}.csv", niche_id=NICHE_LINK.fullmatch(url)[1],
@@ -448,6 +501,7 @@ class ReportInbox:
         return {"settings": self.public_settings(owner), "scopes": scope_options(self.taxonomy(owner)), "inbox_path": str(self.downloads),
                 "aba_categories": [{"en": en, "zh": zh} for en, zh in ABA_CATEGORIES.items()],
                 "storage": {"weekly_limit": WEEKLY_BYTES, "weekly_used": WEEKLY_BYTES - self.weekly_remaining(owner),
+                            "browser_weekly_limit": BROWSER_WEEKLY_LIMIT,
                             "original_limit": ARCHIVE_BYTES, "original_days": ORIGINAL_DAYS,
                             "structured_weeks": STRUCTURED_WEEKS},
                 "sources": self.list_sources(), "week": list(latest_ready_week()),
@@ -650,7 +704,8 @@ class ReportInbox:
 
     def _commit(self, job, archive, checksum, parsed, *, size=None, state="source_only"):
         report_id = digest(job["owner"], checksum, *parsed["phrases"],
-                           *([parsed["clicked_filter"]] if parsed.get("clicked_filter") else []))[:32]
+                           *([parsed["clicked_filter"]] if parsed.get("clicked_filter") else []),
+                           *(["requested_scope", job["requested_scope"]] if job.get("requested_scope") else []))[:32]
         stamp = now().isoformat()
         anchors = self.anchors(job["owner"])
         if is_cable_niche(parsed.get("niche")):
@@ -814,10 +869,23 @@ class ReportInbox:
             raise ExportPaused("恢复会话已暂停外部下载")
         if job.get("scheduled") and not self.settings(job["owner"])[job["channel"]]:
             raise ExportPaused("定时下载已暂停")
+        if job["channel"] == "browser_weekly" and not job.get("download_confirmed"):
+            saved = self.settings(job["owner"])
+            scope = job.get("requested_scope") or ""
+            if job.get("scheduled") and (
+                scope != saved["monitor_scope"] or (job.get("clicked_filter") or "") != saved["clicked_filter"]
+                or not job.get("focus") or job["focus"][0] not in self.planned_focus(saved)
+            ):
+                raise ExportPaused("监测范围已变更，已暂停旧筛选周报")
+            if scope and (not job.get("focus") or tuple(job["focus"]) != self.planned_focus(
+                    {**saved, "monitor_scope": scope})):
+                raise ExportPaused("旧任务的筛选词与细分类目不一致，请重新选择后下载")
         # Respect the application-wide Amazon integration switch. The browser
         # budget is additionally bounded by the dedicated download adapter.
         integration_runtime.check_enabled(AMAZON_SP)
         limit = self.weekly_remaining(job["owner"])
+        if job["channel"] == "browser_weekly":
+            limit = min(limit, BROWSER_WEEKLY_LIMIT)
         if limit <= 0:
             raise ExportPaused("本周自动报表配额已用完")
         async with seller_central_browser.temporary_export() as (control, directory):
@@ -860,36 +928,42 @@ class ReportInbox:
                 for source in self.list_sources(after=policy["watch_from"]):
                     if source["size"] <= remaining:
                         clicked = policy.get("clicked_filter", "") if source["kind"] == SEARCH_TERMS else ""
-                        self._submit(row.id, f"file:{source['source_id']}", dict(channel="downloads", scheduled=True,
-                                     focus=self.planned_focus(policy), clicked_filter=clicked,
+                        file_focus = self._import_focus(policy)
+                        if source["kind"] == SEARCH_TERMS and not (file_focus or clicked):
+                            continue
+                        identity = f"file:{source['source_id']}"
+                        if policy.get("monitor_scope") or clicked:
+                            identity += f":{policy.get('monitor_scope') or ''}:{clicked}"
+                        self._submit(row.id, identity, dict(channel="downloads", scheduled=True,
+                                     focus=file_focus, clicked_filter=clicked,
                                      requested_scope=policy.get("monitor_scope"), **source))
             if external_calls_disabled():
                 continue
             if policy.get("browser_poe"):
                 self.enqueue_browser(row.id, POE, scheduled=True)
+            if not policy.get("browser_weekly"):
+                continue
+            focus = self.planned_focus(policy)
+            if not focus:
+                continue
             with self.db.read() as tx:
-                current = tx.list_fields(REPORTS, ("$.covered_phrases", "$.facts", "$.clicked_filter"),
+                current = tx.list_fields(REPORTS, ("$.covered_phrases", "$.facts", "$.clicked_filter", "$.requested_scope"),
                     where={"$.owner": row.id, "$.kind": SEARCH_TERMS, "$.period_end": end}, limit=32)
                 jobs = tx.list_fields(JOBS, ("$.status", "$.download_confirmed"),
                     where={"$.owner": row.id, "$.channel": "browser_weekly", "$.period_end": end}, limit=4)
-            clicked = policy.get("clicked_filter")
-            if clicked:
-                current = [entry for entry in current if entry[3] == clicked]
-            covered = {term for _, phrases, _, _ in current for term in json.loads(phrases or "[]")}
-            focus = self.planned_focus(policy)
-            observed = [normalized(fact["keyword"]) for _, _, facts, _ in current for fact in json.loads(facts or "[]")]
-            need = next((term for term in focus if term not in covered and not any(term in word for word in observed)), "" if clicked and not current else None)
-            if need is None:
-                continue
-            if policy.get("browser_weekly"):
-                # An earlier filter may have failed before requesting an export.
-                # Keep confirmed requests serialized so manager rows remain unambiguous.
-                if len(jobs) < 3 and all(status == "finished" or (
-                    status in {"blocked", "failed"} and not confirmed
-                ) for _, status, confirmed in jobs):
-                    self.enqueue_browser(row.id, SEARCH_TERMS, scheduled=True, term=need)
-                # A selected targeted route wins against scheduled full downloads.
-                continue
+            scope = policy.get("monitor_scope") or ""
+            clicked = policy.get("clicked_filter") or ""
+            current = [entry for entry in current if (entry[3] or "") == clicked and (entry[4] or "") == scope]
+            covered = {term for _, phrases, *_ in current for term in json.loads(phrases or "[]")}
+            if not scope:
+                observed = [normalized(fact["keyword"]) for _, _, facts, *_ in current for fact in json.loads(facts or "[]")]
+                covered.update(term for term in focus if any(term in word for word in observed))
+            need = next((term for term in focus if term not in covered), None)
+            # Keep the weekly cap and serialize requests already confirmed in Amazon.
+            if need and len(jobs) < 3 and all(status == "finished" or (
+                status in {"blocked", "failed"} and not confirmed
+            ) for _, status, confirmed in jobs):
+                self.enqueue_browser(row.id, SEARCH_TERMS, scheduled=True, term=need)
 
     def _next_due(self):
         stamp = now().isoformat()
