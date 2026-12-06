@@ -6,8 +6,9 @@ import uuid
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from app.config import settings
+from app.core.candidate_timing import CANDIDATE_DETAIL_PATH, SLOW_CANDIDATE_RESPONSE_SECONDS
 from app.core.workspace import workspace_scope
 from app.core.selection_db import SelectionDatabaseError
 from app.core.exceptions import ProductScoutException
@@ -64,6 +65,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Server-Timing", "X-Performance-ID"],
 )
 
 # 路由
@@ -75,18 +77,45 @@ async def request_context(request: Request, call_next):
     request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
     request.state.request_id = request_id
     started = time.perf_counter()
+    request.state.request_started_at = started
     response = await call_next(request)
     response.headers["X-Workspace-Scope"] = workspace_scope()
     response.headers["X-Request-ID"] = request_id
-    logger.info(
-        "request_complete method=%s path=%s status=%s duration_ms=%.1f request_id=%s",
-        request.method,
-        request.url.path,
-        response.status_code,
-        (time.perf_counter() - started) * 1000,
-        request_id,
-    )
+    if getattr(request.state, "candidate_detail_timing", None) is not None:
+        _record_candidate_timing(request, response)
+    else:
+        logger.info(
+            "request_complete method=%s path=%s status=%s duration_ms=%.1f request_id=%s",
+            request.method,
+            request.url.path,
+            response.status_code,
+            (time.perf_counter() - started) * 1000,
+            request_id,
+        )
     return response
+
+
+def _record_candidate_timing(request: Request, response: Response) -> None:
+    timing = request.state.candidate_detail_timing
+    spans = timing.measurements(request.state.request_started_at, time.perf_counter())
+    duration = spans["app"]
+    level = logging.WARNING if duration >= SLOW_CANDIDATE_RESPONSE_SECONDS or response.status_code >= 500 else logging.INFO
+    if timing.entered is None and not logger.isEnabledFor(level):
+        return
+    values = ", ".join(f"{name};dur={seconds * 1000:.3f}" for name, seconds in spans.items())
+    if timing.entered is not None:
+        response.headers.append("Server-Timing", values)
+        response.headers["X-Performance-ID"] = timing.trace_id
+    logger.log(
+        level,
+        "request_complete method=GET path=%s status=%d duration_ms=%.1f performance_id=%s selection_reads=%d timing=%s",
+        CANDIDATE_DETAIL_PATH,
+        response.status_code,
+        duration * 1000,
+        timing.trace_id,
+        timing.selection_reads,
+        values,
+    )
 
 
 # 异常处理
@@ -131,8 +160,7 @@ async def storage_error(request: Request, exc: SelectionDatabaseError):
 @app.exception_handler(Exception)
 async def unexpected_exception_handler(request: Request, exc: Exception):
     request_id = getattr(request.state, "request_id", "")
-    logger.exception("unhandled_error request_id=%s path=%s", request_id, request.url.path)
-    return JSONResponse(
+    response = JSONResponse(
         status_code=500,
         content={
             "success": False,
@@ -144,6 +172,11 @@ async def unexpected_exception_handler(request: Request, exc: Exception):
             },
         },
     )
+    if getattr(request.state, "candidate_detail_timing", None) is not None:
+        _record_candidate_timing(request, response)
+    else:
+        logger.exception("unhandled_error request_id=%s path=%s", request_id, request.url.path)
+    return response
 
 
 @app.get("/health")

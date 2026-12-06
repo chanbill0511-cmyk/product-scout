@@ -163,7 +163,8 @@ def record(root, data):
 
 
 def window(rows, hours, now):
-    start = now-hours*3600
+    duration = hours * 3600
+    start = now - duration
     selected = [(t,n) for t,n in rows if start <= t <= now + 2]
     # Include the actual observation before the boundary. A synthetic sample at
     # start would hide outages spanning that boundary.
@@ -171,9 +172,28 @@ def window(rows, hours, now):
     times = [anchor if anchor is not None else start] + [t for t,_ in selected] + [now]
     gap = max(b-a for a,b in zip(times,times[1:]))
     count = sum(n>0 for _,n in selected)
-    complete = anchor is not None and gap <= MAX_GAP and rows[-1][0] <= now + 2
+    sample_times = [t for t, _ in selected]
+    if anchor is not None and anchor < start:
+        sample_times.insert(0, anchor)
+    max_sample_gap = max((b - a for a, b in zip(sample_times, sample_times[1:])), default=None)
+
+    observed_since = None
+    observed_seconds = 0
+    if rows and -2 <= now - rows[-1][0] <= MAX_GAP:
+        latest = rows[-1][0]
+        observed_since = latest
+        for stamp, _ in reversed(rows[:-1]):
+            if observed_since - stamp > MAX_GAP:
+                break
+            observed_since = stamp
+        observed_seconds = max(0, min(latest, now) - observed_since)
+    # A tolerated delay until the next probe does not count toward the target.
+    complete = anchor is not None and gap <= MAX_GAP and observed_seconds >= duration
     return dict(hours=hours, samples=len(selected), max_gap=gap, abnormal=count,
-                state="incomplete" if not complete else "attention" if count else "passed")
+                state="incomplete" if not complete else "attention" if count else "passed",
+                max_sample_gap=max_sample_gap, observed_since=observed_since,
+                observed_seconds=observed_seconds,
+                progress_pct=100 * min(observed_seconds, duration) / duration)
 
 
 def snapshot(root, now=None):

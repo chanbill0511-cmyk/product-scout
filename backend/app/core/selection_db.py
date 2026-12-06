@@ -9,6 +9,8 @@ import sqlite3
 import time
 from typing import Any, Iterator, Optional
 
+from app.core.candidate_timing import current_candidate_timing, measure_candidate_stage
+
 
 SCHEMA_VERSION = 1
 # Keep this literal predicate identical in the query and partial index.
@@ -63,10 +65,17 @@ class DocumentTransaction:
         self._connection = connection
 
     def get(self, namespace: str, document_id: str, *, include_trashed: bool = False) -> Optional[Document]:
-        row = self._connection.execute(
-            "SELECT * FROM documents WHERE namespace = ? AND id = ?", (namespace, document_id),
-        ).fetchone()
-        document = _document(row) if row is not None else None
+        timing = current_candidate_timing()
+        if timing is not None:
+            timing.selection_reads += 1
+        with measure_candidate_stage("selection_execute"):
+            cursor = self._connection.execute(
+                "SELECT * FROM documents WHERE namespace = ? AND id = ?", (namespace, document_id),
+            )
+        with measure_candidate_stage("selection_fetch"):
+            row = cursor.fetchone()
+        with measure_candidate_stage("selection_decode"):
+            document = _document(row) if row is not None else None
         return document if document and (include_trashed or TRASHED_AT not in document.payload) else None
 
     def list(self, namespace: str, *, include_trashed: bool = False) -> list[Document]:
@@ -168,36 +177,42 @@ class SelectionDB:
         connection = None
         try:
             from app.core.workspace import guard_selection, check_selection_identity
-            binding = guard_selection(self.path)
-            if binding is None:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-            source = self.path if binding is None else self.path.absolute().as_uri() + "?mode=rw"
-            connection = sqlite3.connect(source, uri=binding is not None, isolation_level=None, timeout=BUSY_TIMEOUT_SECONDS)
-            connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA foreign_keys = ON")
-            connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_SECONDS * 1000}")
-            if binding is not None and connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
-                raise SelectionDatabaseError("Active selection database schema changed")
-            _initialize(connection)
-            if not write:
-                connection.execute("PRAGMA query_only = ON")
-            connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            with measure_candidate_stage("selection_setup"):
+                binding = guard_selection(self.path)
+                if binding is None:
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                source = self.path if binding is None else self.path.absolute().as_uri() + "?mode=rw"
+                with measure_candidate_stage("selection_connect"):
+                    connection = sqlite3.connect(
+                        source, uri=binding is not None, isolation_level=None, timeout=BUSY_TIMEOUT_SECONDS,
+                    )
+                connection.row_factory = sqlite3.Row
+                connection.execute("PRAGMA foreign_keys = ON")
+                connection.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_SECONDS * 1000}")
+                if binding is not None and connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                    raise SelectionDatabaseError("Active selection database schema changed")
+                _initialize(connection)
+                if not write:
+                    connection.execute("PRAGMA query_only = ON")
+                connection.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             tx = DocumentTransaction(connection)
             if binding is not None:
                 check_selection_identity(tx, binding)
             yield tx
             if write and binding is not None:
                 check_selection_identity(tx, binding)
-            connection.commit()
+            with measure_candidate_stage("selection_finish"):
+                connection.commit()
         except (sqlite3.Error, OSError) as exc:
             raise SelectionDatabaseError(f"Selection database operation failed: {exc}") from exc
         finally:
             if connection is not None:
-                try:
-                    if connection.in_transaction:
-                        connection.rollback()
-                finally:
-                    connection.close()
+                with measure_candidate_stage("selection_finish"):
+                    try:
+                        if connection.in_transaction:
+                            connection.rollback()
+                    finally:
+                        connection.close()
 
 
 def _initialize(connection: sqlite3.Connection) -> None:

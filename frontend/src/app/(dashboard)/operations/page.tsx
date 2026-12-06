@@ -17,6 +17,13 @@ const events:Record<string,string>={"interrupted-switch-completed":"切换中断
 const stamp=(n:number)=>new Date(n*1000).toLocaleString("zh-CN",{hour12:false});
 const card="rounded-2xl border border-slate-200 bg-white p-5";
 const unit=(v:number|null|undefined,u:string)=>v==null?"未知":v+" "+u;
+function duration(seconds:number){
+  const hours=Math.floor(seconds/3600);
+  const minutes=Math.floor(seconds/60)%60;
+  if(hours)return `${hours} 小时 ${minutes} 分钟`;
+  return minutes?`${minutes} 分钟 ${seconds%60} 秒`:`${seconds} 秒`;
+}
+const percent=(value:number)=>value>0&&value<0.01?"<0.01%":`${Math.floor(value*100)/100}%`;
 type Audit={scope:string;projects:number;issues:number;scenarios:number;orders:number;settlements:number;without_breakdown:number;without_quote:number;rows:Array<{id:string;name:string;revision:number;issues:string[];has_breakdown:boolean;quote_linked:boolean}>};
 
 export default function Operations(){
@@ -31,6 +38,8 @@ export default function Operations(){
     return ()=>{active=false};
   },[refresh]);
   const m=data?.latest;
+  const windowStart=data?.windows[0]?.observed_since;
+  const monitorInterrupted=data?.alerts.includes("monitor");
   const history=data?.history??[];
   const scale=Math.max(20,...history.map(h=>h.ms??0));
   return <main className="mx-auto max-w-6xl space-y-5 py-5 text-sm text-slate-800">
@@ -54,10 +63,18 @@ export default function Operations(){
       <p className="mt-4 leading-6 text-teal-50">Amazon 排队 {m.queued??"未知"} · 运行 {m.running??"未知"} · 后台心跳间隔 {unit(m.worker_age,"秒")} · 后台内存 {unit(m.rss_mb,"MiB")}</p>
     </section>}
     <section className={card}><h2 className="text-lg font-semibold">持续运行验收</h2>
-      <p className="mt-1 text-slate-500">保留最近 7 天。按当前 API 版本累计，切换版本后重新计时。未跑满或采样间隔超过 65 秒时，当前窗口待验。完整窗口出现异常需复核。</p>
-      {data?.windows[0]?.version_since && <p className="mt-2 text-xs text-teal-800">本版连续记录始于 {stamp(data.windows[0].version_since)}</p>}
-      {data?.windows.map(w=><div key={w.hours} className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t pt-3">
-        <strong>{w.hours} 小时</strong><span>{w.samples} 次采样 · 异常 {w.abnormal} 次</span><span>{w.state==="passed"?"通过":w.state==="attention"?"需复核":"待验"}</span>
+      <p className="mt-1 text-slate-500">保留最近 7 天。进度计至最近一次采样，切换版本或断采超过 65 秒后重新计时。完整窗口出现异常需复核。</p>
+      {error?<p className="mt-2 text-xs text-slate-500">暂时无法确认当前进度。</p>
+        :monitorInterrupted?<p className="mt-2 text-xs text-amber-800">连续观测已中断，等待有效采样。</p>
+        :windowStart!=null?<p className="mt-2 text-xs text-teal-800">本轮连续采样始于 {stamp(windowStart)}</p>
+        :data&&<p className="mt-2 text-xs text-slate-500">等待当前版本的连续采样。</p>}
+      {data?.windows.map(w=><div key={w.hours} className="mt-3 border-t pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <strong>{w.hours} 小时</strong>
+          {!error&&!monitorInterrupted&&w.observed_seconds!=null&&w.progress_pct!=null&&<span className="tabular-nums">已连续观测 {duration(w.observed_seconds)} · {percent(w.progress_pct)}</span>}
+          <span>{error?"待更新":w.state==="passed"?"通过":w.state==="attention"?"需复核":"待验"}</span>
+        </div>
+        <p className="mt-1 text-xs text-slate-500">{w.samples} 次采样 · 异常 {w.abnormal} 次{w.max_sample_gap!=null&&` · 采样最长间隔 ${w.max_sample_gap} 秒`}</p>
       </div>)}
     </section>
     <div className="grid gap-4 md:grid-cols-2">

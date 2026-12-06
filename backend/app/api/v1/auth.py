@@ -4,6 +4,7 @@ from fastapi.security import HTTPBearer,HTTPAuthorizationCredentials
 from pydantic import BaseModel,EmailStr,Field,ConfigDict
 from sqlalchemy import select,text,func,update,and_,not_
 from sqlalchemy.ext.asyncio import AsyncSession
+from app.core.candidate_timing import measure_candidate_stage
 from app.core.database import get_db
 from app.core.security import (hash_password,verify_password,create_access_token,
     decode_token_claims,validate_new_password,setup_required)
@@ -84,9 +85,11 @@ async def login(req:LoginRequest,db:AsyncSession=Depends(get_db)):
 
 async def get_current_user(credentials:HTTPAuthorizationCredentials=Depends(security),db:AsyncSession=Depends(get_db)):
     if not credentials or credentials.scheme.lower()!='bearer':return None
-    claims=decode_token_claims(credentials.credentials)
+    with measure_candidate_stage("token_verify"):
+        claims=decode_token_claims(credentials.credentials)
     if not claims:return None
-    user=await db.scalar(select(User).where(User.id==claims['sub']))
+    with measure_candidate_stage("account_db"):
+        user=await db.scalar(select(User).where(User.id==claims['sub']))
     if not user or not user.is_active or user.token_version!=claims['ver']:return None
     return user
 
@@ -98,7 +101,9 @@ async def authenticated_user(user:User=Depends(get_current_user)):
 
 async def require_owner(user:User=Depends(authenticated_user)):
     if not user.is_owner:raise HTTPException(403,detail={'code':'OWNER_REQUIRED'})
-    if setup_required(user):raise HTTPException(403,detail={'code':'PASSWORD_CHANGE_REQUIRED'})
+    with measure_candidate_stage("owner_policy"):
+        needs_setup=setup_required(user)
+    if needs_setup:raise HTTPException(403,detail={'code':'PASSWORD_CHANGE_REQUIRED'})
     return user
 
 

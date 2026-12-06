@@ -14,6 +14,7 @@ from fastapi.concurrency import run_in_threadpool
 from pydantic import AwareDatetime, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 from pydantic_core import PydanticCustomError
 
+from app.core.candidate_timing import candidate_detail_timing, current_candidate_timing
 from app.core.selection_db import RevisionConflict, SelectionDatabaseError
 from app.schemas.candidate_insight import CandidateSummaryRequest
 from app.schemas.common import APIResponse
@@ -105,10 +106,18 @@ class CandidateRoute(APIRoute):
             except OfficialJobError as exc:
                 raise HTTPException(status_code=exc.status_code, detail={"code": exc.code}) from exc
             except SelectionDatabaseError as exc:
-                logger.exception("Candidate database request failed")
+                if current_candidate_timing() is None:
+                    logger.exception("Candidate database request failed")
                 raise HTTPException(status_code=503, detail={"code": "SELECTION_DATABASE_UNAVAILABLE"}) from exc
 
-        return handle
+        if self.name != "get_candidate":
+            return handle
+
+        async def handle_detail(request):
+            with candidate_detail_timing(request):
+                return await handle(request)
+
+        return handle_detail
 
 
 router = APIRouter(route_class=CandidateRoute)
@@ -539,7 +548,11 @@ async def due_review_reminders():
 
 @router.get("/{project_id}")
 async def get_candidate(project_id: str):
-    project = candidate_project_store.get(project_id)
+    timing = current_candidate_timing()
+    if timing is None:
+        project = await run_in_threadpool(candidate_project_store.get, project_id)
+    else:
+        project = await timing.read(candidate_project_store.get, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Candidate project not found")
     return APIResponse(data=project, source="real")

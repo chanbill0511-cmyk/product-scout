@@ -6,7 +6,10 @@ import Link from "next/link";
 export type Readings = {
   latest: null | {at:number; ports:Record<string,{ok:boolean;ms:number|null;version:string}>; disk_gib:number; worker_age:number|null; queued:number|null; running:number|null; redis:boolean; slot:string; standby:boolean; rss_mb:number|null};
   alerts:string[];
-  windows:Array<{hours:number; version_since?:number; samples:number; max_gap:number; abnormal:number; state:string}>;
+  windows:Array<{
+    hours:number; version_since?:number|null; samples:number; max_gap:number; abnormal:number; state:string;
+    max_sample_gap?:number|null; observed_since?:number|null; observed_seconds?:number; progress_pct?:number;
+  }>;
   history:Array<{at:number; ms:number|null; rss_mb:number|null}>;
   incidents:Array<{id:number; code:string;opened:number;closed:number|null}>;
   events:Array<{time:number;action:string;slot:string}>;

@@ -5,6 +5,7 @@ import secrets
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
+from app.core.candidate_timing import measure_candidate_stage
 from app.core.selection_db import SelectionDB, SelectionDatabaseError
 
 _state = "test"
@@ -102,7 +103,8 @@ async def verify_account_scope(session):
     if _active is None:
         return
     try:
-        row = (await session.execute(text("SELECT scope,binding FROM workspace_scope WHERE id=1"))).first()
+        with measure_candidate_stage("account_db"):
+            row = (await session.execute(text("SELECT scope,binding FROM workspace_scope WHERE id=1"))).first()
     except SQLAlchemyError as exc:
         raise SelectionDatabaseError("Account database binding unavailable") from exc
     if not row or (row.scope, row.binding) != (_state, _active[1]):

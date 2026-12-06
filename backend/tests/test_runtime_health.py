@@ -28,7 +28,14 @@ def test_boundaries(hours):
     def state(items, now=end):
         return health.window(items, hours, now)["state"]
     assert state(rows[:-2], end-1) == "incomplete"
-    assert state(rows[:-1]) == "passed"
+    waiting = health.window(rows[:-2], hours, end)
+    assert waiting["state"] == "incomplete"
+    assert waiting["observed_seconds"] == end - 30
+    assert waiting["progress_pct"] < 100
+    complete = health.window(rows[:-1], hours, end)
+    assert complete["state"] == "passed"
+    assert complete["observed_seconds"] == end
+    assert complete["progress_pct"] == 100
     assert state(rows, end+31) == "passed"
     assert state(rows[:-1], end+65) == "passed"
     assert state(rows[:-1], end+66) == "incomplete"
@@ -36,6 +43,58 @@ def test_boundaries(hours):
     assert state(rows[:3]+rows[5:-1]) == "incomplete"
     assert state([(-90, 0)]+rows[1:-1]) == "incomplete"
     assert state([(0, 1)]+rows[1:-1]) == "attention"
+
+
+@pytest.mark.parametrize("hours", [24, 72])
+def test_progress_counts_observations_without_missing_leading_time(hours):
+    end = hours * 3600
+    window = health.window([(end-124, 0), (end-59, 1), (end-29, 0)], hours, end)
+    assert window["state"] == "incomplete"
+    assert window["max_gap"] == end - 124
+    assert window["max_sample_gap"] == 65
+    assert window["observed_since"] == end - 124
+    assert window["observed_seconds"] == 95
+    assert window["progress_pct"] == pytest.approx(9500 / end)
+    assert window["abnormal"] == 1
+
+
+@pytest.mark.parametrize("hours", [24, 72])
+def test_progress_restarts_after_a_gap_across_the_window_boundary(hours):
+    end = hours * 3600
+    rows = [(-50, 0)] + [(t, 0) for t in range(16, end+1, 30)]
+    window = health.window(rows, hours, end)
+    assert window["state"] == "incomplete"
+    assert window["max_sample_gap"] == 66
+    assert window["observed_since"] == 16
+    assert window["observed_seconds"] == rows[-1][0] - 16
+
+    after_gap = health.window(rows, hours, end+16)
+    assert after_gap["state"] == "incomplete"
+    assert after_gap["max_sample_gap"] == 30
+    assert after_gap["observed_seconds"] == window["observed_seconds"]
+    complete = health.window(rows + [(end+16, 0)], hours, end+16)
+    assert complete["state"] == "passed"
+    assert complete["observed_since"] == 16
+    assert complete["observed_seconds"] == end
+    assert complete["progress_pct"] == 100
+
+
+@pytest.mark.parametrize("offset", [-3, 66])
+def test_invalid_latest_timestamp_clears_current_progress(offset):
+    rows = [(30, 0), (60, 0), (90, 0)]
+    window = health.window(rows, 24, 90 + offset)
+    assert window["state"] == "incomplete"
+    assert window["observed_since"] is None
+    assert window["observed_seconds"] == window["progress_pct"] == 0
+
+
+def test_progress_with_one_sample_and_allowed_clock_skew():
+    single = health.window([(30, 0)], 24, 30)
+    assert single["observed_since"] == 30
+    assert single["observed_seconds"] == 0
+    assert single["max_sample_gap"] is None
+    window = health.window([(30, 0), (60, 0)], 24, 58)
+    assert window["observed_seconds"] == 28
 
 
 def test_legacy_database_version_change_and_rollback(tmp_path):
@@ -47,15 +106,19 @@ def test_legacy_database_version_change_and_rollback(tmp_path):
     def windows():
         return health.snapshot(tmp_path, end)["windows"]
     assert [w["state"] for w in windows()] == ["passed", "passed"]
+    assert [w["progress_pct"] for w in windows()] == [100, 100]
     with closing(sqlite3.connect(tmp_path/"health.sqlite3")) as db, db:
         t = end - 25 * 3600
         db.execute("UPDATE samples SET data=? WHERE at=?", (json.dumps(sample(t,"v2")), t))
     assert [w["state"] for w in windows()] == ["passed","incomplete"]
     assert windows()[1]["version_since"] == t+30
+    assert windows()[1]["observed_since"] == t+30
+    assert windows()[1]["observed_seconds"] == 25 * 3600 - 30
     (tmp_path/"active").write_text("green")
     (tmp_path/"deployment.json").write_text('{"green":{"version":"v2"}}')
     assert "version" in health.snapshot(tmp_path,end)["alerts"]
     assert all(w["state"] == "incomplete" for w in windows())
+    assert all(w["observed_since"] is None and w["progress_pct"] == 0 for w in windows())
 
 
 def test_incidents_and_retention(tmp_path):
