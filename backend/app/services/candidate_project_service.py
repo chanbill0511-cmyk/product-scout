@@ -546,6 +546,12 @@ class CandidateProjectStore:
                 "request_id": request_id, "request_hash": request_hash, "created_at": recorded_at,
                 "scope": project_evidence_scope(project),
             }
+            from app.services.candidate_fulfillment import validate_step
+            if _aware_timestamp(record["occurred_at"]) > _aware_timestamp(recorded_at):
+                raise ValueError("执行时间不能晚于记录时间")
+            tracked = validate_step(project, record)
+            if tracked:
+                record["fulfillment"] = tracked
             if record_type == "LAUNCH":
                 launch_time = _aware_timestamp(record["occurred_at"])
                 baseline_time = _aware_timestamp(recorded_at)
@@ -600,6 +606,11 @@ class CandidateProjectStore:
                 )
 
             actual = inputs["actual"]
+            if launch.get("fulfillment") and actual.get("sold_units") is not None:
+                if actual["sold_units"] > launch["fulfillment"]["quantity"]:
+                    raise ValueError("本批累计销量不能超过上架数量，补货请另建批次")
+                if actual.get("sales_unit") != launch["sales_unit"]:
+                    raise ValueError("本批销量须使用上架时的销售单位")
             reviewed_at = _now_iso()
             period_start = _aware_timestamp(actual.get("period_start"))
             period_end = _aware_timestamp(actual.get("period_end"))
@@ -610,7 +621,9 @@ class CandidateProjectStore:
                 launched_at <= period_start < period_end <= _aware_timestamp(reviewed_at)
             ):
                 raise ValueError("实际观察期须在上架后开始、结束晚于开始且不晚于当前时间")
-            mature = period_end >= deadline
+            # Never let a single late day stand in for an entire cumulative horizon.
+            # Allow the closing calendar day of a merchant's full-day export.
+            mature = (period_start == launched_at and deadline <= period_end <= deadline + timedelta(days=1))
 
             snapshot = next((item for item in project["decision_snapshots"]
                              if item["snapshot_id"] == launch["assessment_snapshot_id"]), None)
@@ -630,11 +643,63 @@ class CandidateProjectStore:
                 **inputs, **metrics, "review_id": str(uuid.uuid4()), "request_id": request_id, "request_hash": request_hash,
                 "reviewed_at": reviewed_at, "predicted": predicted, "assessment_snapshot_id": launch["assessment_snapshot_id"],
                 "assessment_id": launch["assessment_id"], "horizon_mature": mature,
+                "window_policy": "cumulative_v2",
                 "completed": mature and metrics["eligibility"]["has_observed_values"],
             })
             return None
 
         return self._mutate(project_id, expected_revision, change)
+
+    def review_lessons(self, project_id):
+        target = self.get(project_id)
+        if not target:
+            return None
+        scope = project_evidence_scope(target)
+        lessons = []
+        with self.db.read() as tx:
+            sources = [_project_from_document(doc) for doc in tx.list(CANDIDATE_NAMESPACE)
+                       if doc.payload.get("reviews")]
+        for source in sources:
+            launches = {r["launch_id"]: r for r in _launch_records(source)}
+            for (lid, days), review in _review_heads(source).items():
+                launch = launches.get(lid)
+                text = (review.get("rule_feedback") or review.get("lessons") or "").strip()
+                if not launch or not text or not review.get("completed"):
+                    continue
+                basis = launch["scope"]
+                if not scope["keyword"] or any(basis.get(k) != scope.get(k) for k in ("keyword", "category", "marketplace")):
+                    continue
+                lessons.append(dict(source_id=source["project_id"], name=source["name"], review_id=review["review_id"],
+                                    horizon_days=days, reviewed_at=review["reviewed_at"], text=text,
+                                    retrospective=launch["retrospective"], launch_id=lid))
+        return sorted(lessons, key=lambda item: item["reviewed_at"], reverse=True)[:50]
+
+    def adopt_lesson(self, project_id, source_id, review_id, *, expected_revision):
+        def change(target, tx):
+            existing = next((t for t in target["tasks"] if t.get("review_origin", {}).get("review_id") == review_id
+                             and t["review_origin"]["source_id"] == source_id), None)
+            if existing:
+                return _NO_CHANGE
+            document = tx.get(CANDIDATE_NAMESPACE, source_id)
+            if not document:
+                raise ValueError("复盘来源不存在")
+            source = _project_from_document(document)
+            review = next((r for r in _review_heads(source).values() if r["review_id"] == review_id), None)
+            if not review or not review["completed"]:
+                raise ValueError("只能采用同一周期最新且完整的实测复盘")
+            launch = next(r for r in _launch_records(source) if r["launch_id"] == review["launch_id"])
+            current = project_evidence_scope(target)
+            text = (review.get("rule_feedback") or review.get("lessons") or "").strip()
+            if not text or not current["keyword"] or any(launch["scope"].get(k) != current.get(k)
+                                                      for k in ("marketplace", "keyword", "category")):
+                raise ValueError("复盘缺少结论或研究范围不一致")
+            now = _now_iso()
+            origin = dict(source_id=source_id, review_id=review_id, launch_id=launch["launch_id"],
+                          horizon_days=review["horizon_days"], text=text, target_scope=current)
+            target["tasks"].append(dict(task_id=str(uuid.uuid4()), type="DATA", status="PENDING",
+                title=("复盘复核 · " + text)[:200], review_origin=origin, details={}, attempts=0, due_at=None,
+                created_at=now, updated_at=now, last_error=None))
+        return self._mutate(project_id, expected_revision, change, with_transaction=True)
 
     def add_override(self, project_id: str, payload: dict, *, expected_revision: Optional[int] = None) -> Optional[dict]:
         try:
@@ -1044,7 +1109,7 @@ class CandidateProjectStore:
 
     def _mutate(
         self, project_id: str, expected_revision: Optional[int], change: Callable[[dict], object],
-        *, after_assessment: Optional[Callable[[dict], None]] = None,
+        *, after_assessment: Optional[Callable[[dict], None]] = None, with_transaction: bool = False,
     ) -> Optional[dict]:
         with self.db.write() as tx:
             document = tx.get(CANDIDATE_NAMESPACE, project_id)
@@ -1055,7 +1120,7 @@ class CandidateProjectStore:
             project = _project_from_document(document)
             previous_assessment_id = project["system_assessment"]["assessment_id"]
             previous_source_key = _source_index_key(project)
-            result = change(project)
+            result = change(project, tx) if with_transaction else change(project)
             if result is False:
                 return None
             if result is _NO_CHANGE:

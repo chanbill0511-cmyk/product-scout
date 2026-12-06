@@ -170,7 +170,7 @@ def scenario(req: ProfitCalcRequest, fees: dict, *, price: float, purchase: floa
     non_ad = total(value for key, value in values.items() if key not in {"ad_spend", "shipping_cost"})
     all_fees = total((non_ad, values["ad_spend"]))
     profit = total((price, -purchase, -all_fees))
-    margin = round(profit / price * 100, 2) if price > 0 else None
+    margin = usd(_d(profit) * 100 / _d(price)) if price > 0 else None
     variable_rate = sum((_d(value) for value in (
         fees["referral_rate"], ad_ratio, _d(returns) * _d(req.return_loss_ratio),
         req.loss_ratio, req.promotion_ratio, req.clearance_loss_ratio,
@@ -260,6 +260,9 @@ def calculate_scenarios(req: ProfitCalcRequest, store, *, research_fba=None) -> 
         **base, "calculation_version": CALCULATION_VERSION, "calculated_at": now_iso(), "currency": "USD", "marketplace": "US",
         "fee_version": fee_meta, "inputs_snapshot": inputs, "fx_context": inputs.get("fx_context"),
         "scenarios": {"optimistic": compact(optimistic, "乐观"), "base": compact(base, "基准"), "pessimistic": compact(pessimistic, "悲观")},
+        "scenario_breakdowns": {k: {"fees": v["fees"], "product_cost": v["profit"]["product_cost"],
+                                     "selling_price": v["revenue"]["selling_price"]}
+                                for k, v in (("optimistic", optimistic), ("base", base), ("pessimistic", pessimistic))},
         "sensitivity": {"scenarios": sensitivity}, "first_order": cash, "data_policy": policy,
         "stress_test": {"profit_margin_range": [pessimistic["profit"]["profit_margin_pct"], optimistic["profit"]["profit_margin_pct"]],
                         "profit_per_unit_range": [pessimistic["profit"]["net_profit_per_unit"], optimistic["profit"]["net_profit_per_unit"]],

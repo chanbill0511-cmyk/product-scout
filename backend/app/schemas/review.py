@@ -22,7 +22,27 @@ class ObservationSalesUnit(ReviewModel):
     units_per_sale: int = Field(strict=True, ge=1, le=1_000_000)
 
 
+class Settlement(ReviewModel):
+    """USD period totals. Sold-unit costs exclude unsold inventory."""
+    gross_sales: NonnegativeAmount
+    refunds: NonnegativeAmount
+    goods_cost: NonnegativeAmount
+    shipping: NonnegativeAmount
+    platform_fees: NonnegativeAmount
+    advertising: NonnegativeAmount
+    other_costs: NonnegativeAmount
+    returned_units: int = Field(strict=True, ge=0, le=1_000_000_000_000)
+
+    @model_validator(mode="after")
+    def cents(self):
+        from decimal import Decimal
+        if any(Decimal(str(value)) % Decimal(".01") for value in self.model_dump().values()):
+            raise ValueError("结算金额最多保留两位小数")
+        return self
+
+
 class ActualObservation(ReviewModel):
+    settlement: Optional[Settlement] = None
     period_start: datetime
     period_end: datetime
     currency: Literal["USD"]
@@ -62,6 +82,14 @@ class ActualObservation(ReviewModel):
             raise PydanticCustomError("review_period_future", "观察期结束不能晚于现在")
         if self.data_mode != "unknown" and not self.source_reference:
             raise PydanticCustomError("review_source_required", "实测或估算记录需要填写来源及核对依据")
+        if self.settlement:
+            if self.sold_units is None or self.settlement.returned_units > self.sold_units:
+                raise ValueError("须填写销量，退货件数不能超过同批售出件数")
+            if not self.sold_units and self.settlement.gross_sales:
+                raise ValueError("零销量的商品销售额应为零")
+            if any(getattr(self, key) is not None for key in ("selling_price", "net_profit_per_unit", "purchase_cost",
+                     "shipping_cost", "platform_fees_per_unit", "ad_ratio", "return_rate")):
+                raise ValueError("结算总额与手填单件指标不能同时提交")
         return self
 
 

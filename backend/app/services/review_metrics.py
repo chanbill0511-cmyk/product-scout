@@ -25,7 +25,7 @@ REVIEW_REASON_LABELS = {
     "ACTUAL_MISSING": "本项实际值未知",
     "PREDICTION_MISSING": "上架时没有可比较的本项预测",
     "NON_PROSPECTIVE_BASELINE": "预测在上架后补录，不计入事前预测回测",
-    "INCOMPLETE_HORIZON": "观察期尚未覆盖本次复盘期限",
+    "INCOMPLETE_HORIZON": "观察期未完整对应本次累计复盘窗口",
     "UNCONFIRMED_PROFIT_BASELINE": "上架时利润输入未通过正式费用与报价核验",
     "DERIVED_OUT_OF_RANGE": "派生结果超出支持范围，保持未知",
 }
@@ -120,6 +120,22 @@ def compute_review_metrics(
     seconds = Decimal(str((end - start).total_seconds()))
     days = seconds / Decimal(86400)
     values = {key: _number(getattr(observation, key)) for key in METRICS if key not in {"profit_margin_pct", "monthly_units"}}
+    statement = observation.settlement
+    reconciliation = None
+    if statement:
+        gross = _decimal(statement.gross_sales)
+        deductions = sum(_decimal(getattr(statement, key)) for key in (
+            "refunds", "goods_cost", "shipping", "platform_fees", "advertising", "other_costs"))
+        net = gross - deductions
+        units = observation.sold_units
+        reconciliation = dict(currency="USD", gross_sales=float(gross), deductions=float(deductions),
+                              net_profit=float(net), sold_units=units, returned_units=statement.returned_units)
+        if units:
+            for key, amount in (("selling_price", gross), ("purchase_cost", statement.goods_cost),
+                                ("shipping_cost", statement.shipping), ("platform_fees_per_unit", statement.platform_fees),
+                                ("net_profit_per_unit", net), ("return_rate", statement.returned_units)):
+                values[key] = _rounded(_decimal(amount) / units, 6)
+            values["ad_ratio"] = _rounded(_decimal(statement.advertising) / gross, 6) if gross else None
     derived_errors = set()
     normalized = None
     if observation.sold_units is not None:
@@ -131,6 +147,8 @@ def compute_review_metrics(
         margin = _rounded(_decimal(observation.net_profit_per_unit) / _decimal(observation.selling_price) * Decimal(100))
         if margin is None:
             derived_errors.add("profit_margin_pct")
+    if statement and gross and observation.sold_units:
+        margin = _rounded(net / gross * 100)
     values.update(monthly_units=normalized, profit_margin_pct=margin)
     if observation.sold_units == 0:
         for key in NO_SALES_METRICS:
@@ -182,7 +200,7 @@ def compute_review_metrics(
             eligible = False
             reasons.append("UNCONFIRMED_PROFIT_BASELINE")
         source_type = (
-            ("DERIVED" if key in {"monthly_units", "profit_margin_pct"} else "OBSERVED")
+            ("DERIVED" if statement or key in {"monthly_units", "profit_margin_pct"} else "OBSERVED")
             if observed else "INFERRED" if observation.data_mode == "estimated" else "UNKNOWN"
         )
         if measured is None:
@@ -201,6 +219,7 @@ def compute_review_metrics(
     summary_reasons = list(dict.fromkeys(reason for row in variance.values() for reason in row["reasons"]))
     return {
         "actual_metrics": values, "variance": variance,
+        **({"settlement_summary": reconciliation} if reconciliation is not None else {}),
         "eligibility": {
             "data_mode": observation.data_mode, "same_sales_unit": same_unit, "prospective": bool(prospective),
             "mature": bool(mature), "has_observed_values": observed and same_unit and any(value is not None for value in values.values()),

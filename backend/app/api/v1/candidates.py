@@ -697,6 +697,25 @@ async def create_candidate_review(project_id: str, payload: ReviewCreate, expect
     return APIResponse(data=project, message=f"{payload.horizon_days} 天复盘已保存", source="real")
 
 
+@router.get("/{project_id}/review-lessons")
+def review_lessons(project_id: str):
+    items = candidate_project_store.review_lessons(project_id)
+    if items is None:
+        raise HTTPException(404, detail="候选不存在")
+    return APIResponse(data=items, source="derived")
+
+
+@router.post("/{project_id}/review-lessons/{source_id}/{review_id}")
+def adopt_review_lesson(project_id: str, source_id: str, review_id: str, expected_revision: ExpectedRevision):
+    try:
+        project = candidate_project_store.adopt_lesson(project_id, source_id, review_id, expected_revision=expected_revision)
+    except ValueError as exc:
+        raise HTTPException(422, detail=str(exc)) from exc
+    if project is None:
+        raise HTTPException(404, detail="候选不存在")
+    return APIResponse(data=project, source="derived")
+
+
 @router.post("/{project_id}/overrides")
 async def create_candidate_override(project_id: str, payload: OverrideCreate, expected_revision: ExpectedRevision):
     project = candidate_project_store.add_override(project_id, payload.model_dump(), expected_revision=expected_revision)
@@ -1156,7 +1175,8 @@ async def calculate_candidate_profit_scenarios(
     fees = result.get("fees") or {}
     fee_fields = ("referral_fee", "fba_fee", "storage_fee", "other_platform_fee")
     fee_values = [fees[key] for key in fee_fields if fees.get(key) is not None]
-    fee_total = round(sum(fee_values), 2) if fee_values else None
+    from app.services.profit_scenarios import total
+    fee_total = total(fee_values) if len(fee_values) == len(fee_fields) else None
     cost_section = {
         "selling_price": _profit_input_point(payload.selling_price, "ASSUMPTION"),
         "purchase_cost": (
@@ -1174,6 +1194,7 @@ async def calculate_candidate_profit_scenarios(
         "tax_tariff": _profit_input_point(payload.duty_tax_ratio, "ASSUMPTION"),
         "monthly_units": _profit_input_point(payload.monthly_units, "ASSUMPTION"),
         "scenarios": result.get("scenarios") or {},
+        "scenario_breakdowns": result.get("scenario_breakdowns") or {},
         "stress_test": result.get("stress_test") or {},
         "estimated_platform_breakdown": {key: fees[key] for key in ("referral_fee", "fba_fee") if key in fees},
         "first_order": result.get("first_order") or {},

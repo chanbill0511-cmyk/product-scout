@@ -541,7 +541,48 @@ def _sales_unit(value):
 def validate_launch_review_links(payload, snapshots):
     """Validate frozen references without rerunning a newer prediction algorithm."""
     launches = {}
+    tracked, consumed, refs, approvals = {}, {}, set(), set()
     for event in payload.get("execution_records") or []:
+        facts = event.get("fulfillment")
+        if facts is not None:
+            kind, identity = event.get("type"), event.get("record_id")
+            if not isinstance(facts, dict) or not identity or identity in tracked or kind not in {"SAMPLE", "ORDER", "PURCHASE", "LAUNCH"}:
+                raise BackupError("执行单据标识无效")
+            key = kind, str(facts.get("reference") or "").strip().casefold()
+            if (not key[1] or key in refs or facts.get("step") != kind or not event.get("request_id")
+                    or not isinstance(event.get("data"), dict)
+                    or any(facts.get(k) != (v.strip() if isinstance(v, str) else v) for k, v in event["data"].items())
+                    or _aware_time(event.get("occurred_at")) > _aware_time(event.get("created_at"))):
+                raise BackupError("执行单据与原始记录不一致")
+            refs.add(key)
+            if kind != "SAMPLE":
+                parent = tracked.get(facts.get("parent_id"))
+                expected = {"ORDER": "SAMPLE", "PURCHASE": "ORDER", "LAUNCH": "PURCHASE"}[kind]
+                qty = facts.get("quantity")
+                if (not parent or parent["type"] != expected or parent["scope"] != event["scope"]
+                        or _aware_time(parent["occurred_at"]) > _aware_time(event["occurred_at"])
+                        or type(qty) is not int or qty <= 0):
+                    raise BackupError("执行单据缺少同范围的上一步")
+                previous = parent["fulfillment"]
+                if kind == "ORDER":
+                    from decimal import Decimal, ROUND_HALF_UP
+                    approval = str(facts.get("approval_reference") or "").strip().casefold()
+                    if not approval or approval in approvals:
+                        raise BackupError("采购审批凭据缺失或重复")
+                    approvals.add(approval)
+                    if (previous["result"] != "passed" or not facts.get("approval_reference") or not facts.get("quote_id")
+                            or Decimal(str(facts["goods_total"])) != (Decimal(str(facts["unit_price"])) * qty).quantize(Decimal(".01"), rounding=ROUND_HALF_UP)):
+                        raise BackupError("采购依据或货款异常")
+                else:
+                    pid = parent["record_id"]
+                    consumed[pid] = consumed.get(pid, 0) + qty
+                    if consumed[pid] > previous["quantity"] - previous.get("rejected", 0):
+                        raise BackupError("收货或上架累计数量越界")
+                    if kind == "PURCHASE" and (not 0 <= facts["rejected"] <= qty or facts["accepted"] != qty - facts["rejected"]):
+                        raise BackupError("验收数量不一致")
+                    if kind == "LAUNCH" and (facts.get("order_id") != previous["parent_id"] or not event.get("launch_id")):
+                        raise BackupError("上架缺少对应采购单")
+            tracked[identity] = event
         if event.get("type") != "LAUNCH" or not event.get("launch_id"):
             continue  # Earlier unlinked records remain history, never inferred cohorts.
         launch_id = event["launch_id"]
@@ -597,6 +638,22 @@ def validate_launch_review_links(payload, snapshots):
             raise BackupError("复盘观察期不属于该上架后的时间范围")
         deadline = (launched.astimezone(ZoneInfo(launch["timezone"])) + timedelta(days=horizon)).astimezone(timezone.utc)
         mature = end >= deadline
+        if review.get("window_policy") == "cumulative_v2":
+            mature = start == launched and deadline <= end <= deadline + timedelta(days=1)
+        if launch.get("fulfillment") and actual.get("sold_units") is not None:
+            if actual["sold_units"] > launch["fulfillment"]["quantity"] or actual.get("sales_unit") != launch["sales_unit"]:
+                raise BackupError("销量或销售单位与上架批次不符")
+        if actual.get("settlement") is not None:
+            from decimal import Decimal
+            statement = actual["settlement"]
+            summary = review.get("settlement_summary") or {}
+            costs = sum(Decimal(str(statement[key])) for key in ("refunds", "goods_cost", "shipping", "platform_fees", "advertising", "other_costs"))
+            gross = Decimal(str(statement["gross_sales"]))
+            if (not all(key in summary for key in ("gross_sales", "deductions", "net_profit"))
+                    or summary.get("sold_units") != actual.get("sold_units") or summary.get("returned_units") != statement.get("returned_units")
+                    or Decimal(str(summary["gross_sales"])) != gross or Decimal(str(summary["deductions"])) != costs
+                    or Decimal(str(summary["net_profit"])) != gross - costs):
+                raise BackupError("结算汇总与原始收入费用不一致")
         if review.get("horizon_mature") is not mature or eligibility.get("mature") is not mature:
             raise BackupError("复盘成熟状态与固定日历期限不一致")
         if eligibility.get("prospective") is not (not launch["retrospective"]):
