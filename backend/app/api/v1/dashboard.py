@@ -1,4 +1,4 @@
-"""工作台概览 API — 从数据库读取真实数据，fallback 到模拟数据"""
+"""工作台概览 API — 仅显示可回溯的工作区统计"""
 import asyncio
 import logging
 import time
@@ -35,44 +35,6 @@ def get_today_workbench(timezone: str = DEFAULT_TODAY_TIMEZONE):
         logger.exception("Today workbench could not read candidate storage")
         raise HTTPException(status_code=503, detail={"code": "SELECTION_DATABASE_UNAVAILABLE"}) from exc
     return APIResponse(data=data, source="real")
-
-
-# 降级模拟数据（数据库无数据时使用）
-FALLBACK_STATS = {
-    "total_scans": 128,
-    "total_products_library": 34,
-    "avg_risk_score": 32,
-    "high_risk_count": 8,
-    "trending_categories": [
-        {"name": "kitchen", "count": 28, "trend": "up"},
-        {"name": "sports", "count": 22, "trend": "up"},
-        {"name": "electronics", "count": 20, "trend": "down"},
-        {"name": "home", "count": 18, "trend": "stable"},
-        {"name": "pet_supplies", "count": 15, "trend": "up"},
-    ],
-    "recent_activity": [
-        {"action": "风险扫描完成", "product": "Portable Blender", "time": "5 分钟前", "risk": "LOW"},
-        {"action": "供应商搜索", "product": "LED Desk Lamp", "time": "12 分钟前", "source": "1688"},
-        {"action": "AI 顾问咨询", "product": "Wireless Earbuds", "time": "25 分钟前", "model": "claude-sonnet-4"},
-        {"action": "趋势预警触发", "product": "Yoga Mat", "time": "1 小时前", "alert": "ORANGE"},
-        {"action": "产品加入选品库", "product": "Water Bottle", "time": "2 小时前"},
-    ],
-    "risk_distribution": {"LOW": 42, "MEDIUM": 28, "HIGH": 15, "BLOCKED": 5},
-    "weekly_trends": [
-        {"day": "周一", "scans": 12, "alerts": 2},
-        {"day": "周二", "scans": 18, "alerts": 3},
-        {"day": "周三", "scans": 15, "alerts": 1},
-        {"day": "周四", "scans": 22, "alerts": 4},
-        {"day": "周五", "scans": 20, "alerts": 2},
-        {"day": "周六", "scans": 8, "alerts": 0},
-        {"day": "周日", "scans": 5, "alerts": 1},
-    ],
-    "top_alerts": [
-        {"keyword": "portable blender", "growth": 0.35, "level": "ORANGE"},
-        {"keyword": "dog toys", "growth": 0.28, "level": "ORANGE"},
-        {"keyword": "yoga mat", "growth": 0.22, "level": "YELLOW"},
-    ],
-}
 
 
 async def _get_db_stats(db: AsyncSession) -> dict:
@@ -144,12 +106,12 @@ async def _get_db_stats(db: AsyncSession) -> dict:
             "total_products_library": total_library,
             "avg_risk_score": round(avg_risk, 1) if avg_risk else 0,
             "high_risk_count": high_risk_count,
-            "trending_categories": categories if categories else FALLBACK_STATS["trending_categories"],
-            "risk_distribution": default_risk if any(v > 0 for v in default_risk.values()) else FALLBACK_STATS["risk_distribution"],
-            "top_alerts": top_alerts if top_alerts else FALLBACK_STATS["top_alerts"],
+            "trending_categories": categories,
+            "risk_distribution": default_risk,
+            "top_alerts": top_alerts,
         }
-    except Exception:
-        return None
+    except Exception as exc:
+        raise HTTPException(503, detail="工作台统计读取失败，请稍后重试") from exc
 
 
 @router.get("/overview", response_model=APIResponse)
@@ -160,21 +122,19 @@ async def get_dashboard_overview(request: Request, db: AsyncSession = Depends(ge
 
     # 尝试从缓存读取
     cached = await cache.get_dashboard(user_id)
-    if cached:
-        cached.setdefault("_meta", {
-            "source": "cache",
-            "generated_at": now_iso(),
-            "duration_ms": 0,
-            "cache_ttl_seconds": 300,
-        })
-        return APIResponse(data=cached, source="cache", data_timestamp=now_iso())
+    if isinstance(cached, dict) and isinstance(cached.get("_meta"), dict) and cached["_meta"].get("generated_at"):
+        cached["_meta"]["source"] = "cache"
+        return APIResponse(data=cached, source="cache", cache_hit=True,
+                           data_timestamp=cached["_meta"]["generated_at"])
 
     db_stats = await _get_db_stats(db)
 
     # 尝试从 Google Trends 获取真实趋势预警
-    trend_alerts_real = False
     trend_top_alerts = None
     try:
+        from app.services.integration_runtime_service import external_calls_disabled
+        if external_calls_disabled():
+            raise RuntimeError("恢复会话已禁用外部趋势")
         from app.services.trend_service import TrendService
         trend_service = TrendService()
         alerts, is_real = await asyncio.wait_for(
@@ -190,7 +150,6 @@ async def get_dashboard_overview(request: Request, db: AsyncSession = Depends(ge
                 }
                 for a in alerts[:5]
             ]
-            trend_alerts_real = True
             logger.info(f"Google Trends 预警数据获取成功: {len(trend_top_alerts)} 条")
     except Exception as e:
         logger.warning(f"Google Trends 预警获取失败，降级: {e}")
@@ -209,14 +168,14 @@ async def get_dashboard_overview(request: Request, db: AsyncSession = Depends(ge
                 {
                     "action": f"分析了 {r.title or r.asin}",
                     "detail": f"综合评分 {r.composite_score:.1f} 分",
-                    "time": r.scored_at.isoformat() if r.scored_at else now_iso(),
+                    "time": str(r.scored_at) if r.scored_at else None,
                 }
                 for r in recent
             ]
         else:
-            recent_activity = FALLBACK_STATS["recent_activity"]
+            recent_activity = []
     except Exception:
-        recent_activity = FALLBACK_STATS["recent_activity"]
+        recent_activity = []
 
     # 本周趋势 — 从评分记录聚合
     try:
@@ -242,45 +201,15 @@ async def get_dashboard_overview(request: Request, db: AsyncSession = Depends(ge
                     "avg_score": round(scan.avg_score, 1) if scan and scan.avg_score else 0,
                 })
         else:
-            weekly_trends = FALLBACK_STATS["weekly_trends"]
+            weekly_trends = []
     except Exception:
-        weekly_trends = FALLBACK_STATS["weekly_trends"]
+        weekly_trends = []
 
-    if db_stats and db_stats.get("total_scans", 0) > 0:
-        # 决定 top_alerts 来源
-        if trend_top_alerts:
-            top_alerts = trend_top_alerts
-        else:
-            top_alerts = db_stats.get("top_alerts", FALLBACK_STATS["top_alerts"])
-
-        result = {
-            **FALLBACK_STATS,
-            **db_stats,
-            "recent_activity": recent_activity,
-            "weekly_trends": weekly_trends,
-            "top_alerts": top_alerts,
-            "data_sources": {
-                "stats": "real",
-                "trending_categories": "real" if db_stats.get("trending_categories") else "mock",
-                "recent_activity": "real" if recent_activity != FALLBACK_STATS["recent_activity"] else "mock",
-                "weekly_trends": "real" if weekly_trends != FALLBACK_STATS["weekly_trends"] else "mock",
-                "risk_distribution": "real" if db_stats.get("risk_distribution") else "mock",
-                "top_alerts": "real" if trend_alerts_real else ("real" if db_stats.get("top_alerts") else "mock"),
-            },
-        }
-    else:
-        result = {
-            **FALLBACK_STATS,
-            "data_sources": {
-                "stats": "mock",
-                "trending_categories": "mock",
-                "recent_activity": "mock",
-                "weekly_trends": "mock",
-                "risk_distribution": "mock",
-                "top_alerts": "mock",
-            },
-        }
-
+    result = {**db_stats, "recent_activity": recent_activity, "weekly_trends": weekly_trends,
+              "top_alerts": trend_top_alerts or db_stats["top_alerts"]}
+    result["data_sources"] = {"stats": "real", **{
+        field: "real" if result[field] else "missing" for field in
+        ("trending_categories", "recent_activity", "weekly_trends", "risk_distribution", "top_alerts")}}
     result["_meta"] = {
         "source": "live",
         "generated_at": now_iso(),
@@ -298,7 +227,7 @@ async def quick_stats(db: AsyncSession = Depends(get_db)):
     """快速统计卡片"""
     db_stats = await _get_db_stats(db)
 
-    if db_stats and db_stats.get("total_scans", 0) > 0:
+    if db_stats is not None:
         return APIResponse(data={
             "total_scans": db_stats["total_scans"],
             "library_size": db_stats["total_products_library"],
@@ -307,17 +236,17 @@ async def quick_stats(db: AsyncSession = Depends(get_db)):
             "top_category": (db_stats.get("trending_categories") or [{}])[0].get("name", "—"),
         }, source="real", data_timestamp=now_iso())
 
-    return APIResponse(data={
-        "total_scans": FALLBACK_STATS["total_scans"],
-        "library_size": FALLBACK_STATS["total_products_library"],
-        "avg_risk": FALLBACK_STATS["avg_risk_score"],
-        "high_risk": FALLBACK_STATS["high_risk_count"],
-        "top_category": FALLBACK_STATS["trending_categories"][0]["name"],
-    }, source="mock", data_timestamp=now_iso())
+    raise HTTPException(503, detail="统计暂不可用")
+
+
+@router.get("/cache-status")
+async def cache_status():
+    return APIResponse(data=await cache.status(), source="live")
 
 
 @router.post("/refresh-cache")
 async def refresh_dashboard_cache():
     """刷新工作台缓存"""
-    await cache.delete("dashboard:overview:default")
+    if not await cache.delete("dashboard:overview:default"):
+        raise HTTPException(503, detail="缓存暂不可用，未确认清除")
     return APIResponse(data={"message": "缓存已清除"}, message="OK")

@@ -217,7 +217,7 @@ async def _ensure_scraper_service(scraper_1688) -> dict:
         checkout = SCRAPER_DIR.resolve().parent / "product-scout"
         scraper_log = (checkout if checkout.is_dir() else Path(__file__).resolve().parents[4]) / "scraper.log"
         env = {**os.environ, "S1688_PORT": str(port), "S1688_HEADLESS": "true",
-               "S1688_REDIS_URL": "redis://localhost:6379/2", "S1688_CDP_URL": CDP_URL}
+               "S1688_REDIS_URL": os.getenv("S1688_REDIS_URL", "redis://localhost:6379/2"), "S1688_CDP_URL": CDP_URL}
         try:
             with scraper_log.open("a") as log_file:
                 process = subprocess.Popen(
@@ -502,7 +502,7 @@ async def search_1688(
 ):
     """搜索 1688 供应商 — 支持筛选参数"""
     filters = _build_filter_dict(price_min, price_max, net_type, tags, prov, city, sort)
-    cache_key = f"1688:{keyword}:{price_min}:{price_max}:{net_type}:{tags}:{prov}:{city}:{sort}"
+    cache_key = "1688:" + json.dumps([keyword, filters], sort_keys=True, ensure_ascii=False)
 
     if not force_refresh:
         cached = await cache.get_supplier(cache_key)
@@ -1031,7 +1031,8 @@ async def search_alibaba_api(
     category: Annotated[str, Query()] = "",
 ):
     """搜索阿里国际站（直接调用 API 客户端）— 缓存 24 小时"""
-    cached = await cache.get_supplier(f"alibaba:{keyword}")
+    cache_key = "alibaba:" + json.dumps([keyword, category], ensure_ascii=False)
+    cached = await cache.get_supplier(cache_key)
     if cached:
         cached_payload = normalize_supplier_search_payload(cached, "alibaba")
         cached_payload["crawl_status"] = normalize_crawl_status(cached_payload, "alibaba", {"cache_hit": True})
@@ -1041,7 +1042,7 @@ async def search_alibaba_api(
         )
 
     products = await alibaba_api.search_products(keyword, category)
-    await cache.set_supplier(f"alibaba:{keyword}", products)
+    await cache.set_supplier(cache_key, products)
     return APIResponse(data=products)
 
 

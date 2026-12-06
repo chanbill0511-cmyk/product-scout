@@ -234,7 +234,7 @@ async def get_score(
     """获取产品评分 — 自动持久化，Redis 缓存 2 小时"""
     # 优先从缓存读取
     cached = await cache.get_score(asin)
-    if cached and cached.get("workspace") == workspace_scope() and cached.get("verified") is True:
+    if isinstance(cached, dict) and "score" in cached and cached.get("workspace") == workspace_scope() and cached.get("verified") is True:
         return APIResponse(data=cached["score"], cache_hit=True, source="real", data_timestamp=cached.get("observed_at"))
     items, is_real = await sp_api.get_items([asin])
     if workspace_scope() == "production" and not (items and is_real):

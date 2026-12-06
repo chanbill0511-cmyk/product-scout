@@ -27,11 +27,11 @@ async def get_trend_data(
     """获取趋势数据 — Google Trends → AI 增强 → 模拟数据"""
     cache_key = f"trend:data:{keyword}:{days}:{include_analysis}:{use_real}"
     cached = await cache.get(cache_key)
-    if cached:
+    if isinstance(cached, dict) and "data" in cached:
         return APIResponse(
             data=cached["data"],
             source=cached.get("source", "cache"),
-            data_timestamp=now_iso(),
+            data_timestamp=cached.get("observed_at"),
             cache_hit=True,
         )
 
@@ -96,7 +96,7 @@ async def get_trend_data(
             "ai_meta": ai_meta,
         }
 
-    await cache.set(cache_key, {"data": payload, "source": source}, TREND_DATA_TTL)
+    await cache.set(cache_key, {"data": payload, "source": source, "observed_at": now_iso()}, TREND_DATA_TTL)
     return APIResponse(
         data=payload,
         source=source,
@@ -109,13 +109,13 @@ async def get_alerts():
     """获取趋势预警 — 默认快路径 + AI 增强，Redis 缓存 30 分钟"""
     # 尝试从缓存读取
     cached = await cache.get("trend:alerts")
-    if cached:
+    if isinstance(cached, dict) and isinstance(cached.get("items"), list):
         alerts = cached.get("items", cached) if isinstance(cached, dict) else cached
         source = cached.get("source", "cache") if isinstance(cached, dict) else "cache"
         return APIResponse(
             data=alerts,
             source=source,
-            data_timestamp=now_iso(),
+            data_timestamp=cached.get("observed_at"),
             cache_hit=True,
         )
 
@@ -135,7 +135,7 @@ async def get_alerts():
         logger.exception(f"趋势预警获取失败: {e}")
         alerts, source = [], "mock"
 
-    await cache.set("trend:alerts", {"items": alerts, "source": source}, TREND_ALERT_TTL)
+    await cache.set("trend:alerts", {"items": alerts, "source": source, "observed_at": now_iso()}, TREND_ALERT_TTL)
     return APIResponse(
         data=alerts,
         source=source,
@@ -151,14 +151,14 @@ async def get_hot_keywords(
     """获取热门关键词 — 默认不阻塞 Google Trends"""
     cache_key = f"trend:hot:{limit}:{use_real}"
     cached = await cache.get(cache_key)
-    if cached:
+    if isinstance(cached, dict) and isinstance(cached.get("items"), list):
         hot = cached.get("items", cached) if isinstance(cached, dict) else cached
         source = cached.get("source", "cache") if isinstance(cached, dict) else "cache"
-        return APIResponse(data=hot, source=source, data_timestamp=now_iso(), cache_hit=True)
+        return APIResponse(data=hot, source=source, data_timestamp=cached.get("observed_at"), cache_hit=True)
 
     hot, is_real = await asyncio.to_thread(trend_service.get_hot_keywords, limit, use_real)
     source = "real" if is_real else "mock"
-    await cache.set(cache_key, {"items": hot, "source": source}, TREND_HOT_TTL)
+    await cache.set(cache_key, {"items": hot, "source": source, "observed_at": now_iso()}, TREND_HOT_TTL)
     return APIResponse(
         data=hot,
         source=source,

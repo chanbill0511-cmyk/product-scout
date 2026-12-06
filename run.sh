@@ -530,7 +530,7 @@ start_scraper() {
     if $DEV_MODE; then
         S1688_PORT="$SCRAPER_PORT" \
         S1688_HEADLESS=true \
-        S1688_REDIS_URL=redis://localhost:6379/2 \
+        S1688_REDIS_URL="${S1688_REDIS_URL:-redis://localhost:6379/2}" \
         S1688_CDP_URL="$CDP_URL" \
         "$scraper_python" -m uvicorn app.main:app \
             --host "$SCRAPER_HOST" \
@@ -540,7 +540,7 @@ start_scraper() {
     else
         S1688_PORT="$SCRAPER_PORT" \
         S1688_HEADLESS=true \
-        S1688_REDIS_URL=redis://localhost:6379/2 \
+        S1688_REDIS_URL="${S1688_REDIS_URL:-redis://localhost:6379/2}" \
         S1688_CDP_URL="$CDP_URL" \
         "$scraper_python" -m uvicorn app.main:app \
             --host "$SCRAPER_HOST" \

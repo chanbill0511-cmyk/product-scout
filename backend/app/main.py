@@ -45,6 +45,8 @@ async def lifespan(app: FastAPI):
         await cloud_review_reports.stop()
         await stop_monitor()
         await amazon_refresh_jobs.stop()
+        from app.core.cache import cache
+        await cache.close()
 
 
 app = FastAPI(

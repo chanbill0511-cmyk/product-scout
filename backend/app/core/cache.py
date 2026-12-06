@@ -1,17 +1,19 @@
-"""Redis 缓存层
-
-三大缓存策略：
-1. product:score:{asin}  — 评分缓存（2h TTL），BSR 变化慢
-2. trend:{keyword}     — 趋势缓存（12h TTL），Google Trends 数据变化慢
-3. supplier:{product}  — 供应商缓存（24h TTL），1688 报价稳定
-"""
+"""Disposable, workspace-scoped cache. Recovery sessions never use live Redis."""
+import asyncio
+import hashlib
 import json
-from typing import Optional
+import time
 from datetime import timedelta
-import redis.asyncio as aioredis
-from app.config import settings
 
-# TTL 常量
+import redis.asyncio as aioredis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
+
+from app.config import settings
+from app.core.selection_db import SelectionDB
+from app.core.workspace import workspace_scope
+from app.services.integration_runtime_service import external_calls_disabled
+
 SCORE_TTL = timedelta(hours=2)
 TREND_TTL = timedelta(hours=12)
 SUPPLIER_TTL = timedelta(hours=24)
@@ -19,76 +21,96 @@ DASHBOARD_TTL = timedelta(minutes=5)
 
 
 class RedisCache:
-    """Redis 异步缓存客户端"""
-
     def __init__(self):
-        self._redis: Optional[aioredis.Redis] = None
+        self._redis = None
+        self._retry_at = 0.0
+        self._errors = 0
+        self._hits = 0
+        self._misses = 0
 
-    async def _get_client(self) -> aioredis.Redis:
-        if self._redis is None:
-            self._redis = await aioredis.from_url(
-                settings.REDIS_URL,
-                encoding="utf-8",
-                decode_responses=True,
-            )
-        return self._redis
+    @staticmethod
+    def _key(key):
+        path = str(SelectionDB().path.resolve())
+        scope = hashlib.sha256(path.encode()).hexdigest()[:20]
+        return f"productscout:v2:{workspace_scope()}:{scope}:{key}"
 
-    async def get(self, key: str) -> Optional[dict]:
-        """获取缓存"""
+    async def _run(self, operation):
+        if external_calls_disabled() or time.monotonic() < self._retry_at:
+            return None
         try:
-            r = await self._get_client()
-            val = await r.get(key)
-            return json.loads(val) if val else None
+            if self._redis is None:
+                self._redis = aioredis.from_url(
+                    settings.REDIS_URL, decode_responses=True, socket_timeout=0.35,
+                    socket_connect_timeout=0.35, max_connections=24, retry=Retry(NoBackoff(), 0))
+            return await asyncio.wait_for(operation(self._redis), timeout=0.8)
         except Exception:
+            self._errors += 1
+            self._retry_at = time.monotonic() + 2
             return None
 
-    async def set(self, key: str, value: dict, ttl: timedelta):
-        """设置缓存"""
-        try:
-            r = await self._get_client()
-            await r.set(key, json.dumps(value), ex=int(ttl.total_seconds()))
-        except Exception:
-            pass
+    async def close(self):
+        client, self._redis = self._redis, None
+        if client is not None:
+            await client.aclose()
 
-    async def delete(self, key: str):
-        """删除缓存"""
-        try:
-            r = await self._get_client()
-            await r.delete(key)
-        except Exception:
-            pass
+    async def status(self):
+        ok = await self._run(lambda client: client.ping())
+        return {"connected": bool(ok), "disabled": external_calls_disabled(),
+                "hits": self._hits, "misses": self._misses, "errors": self._errors}
 
-    async def delete_pattern(self, pattern: str):
-        """按模式批量删除"""
-        try:
-            r = await self._get_client()
-            keys = await r.keys(pattern)
-            if keys:
-                await r.delete(*keys)
-        except Exception:
-            pass
+    async def get(self, key):
+        raw = await self._run(lambda client: client.get(self._key(key)))
+        if raw:
+            try:
+                value = json.loads(raw)
+                if isinstance(value, (dict, list)):
+                    self._hits += 1
+                    return value
+            except (ValueError, RecursionError):
+                pass
+        self._misses += 1
+        return None
+
+    async def set(self, key, value, ttl: timedelta):
+        return bool(await self._run(lambda client: client.set(
+            self._key(key), json.dumps(value, allow_nan=False), ex=int(ttl.total_seconds()))))
+
+    async def delete(self, key):
+        return await self._run(lambda client: client.delete(self._key(key))) is not None
+
+    async def delete_pattern(self, pattern):
+        prefix = self._key("")
+        async def remove(client):
+            cursor = count = 0
+            while True:
+                cursor, keys = await client.scan(cursor, match=prefix + pattern, count=100)
+                if keys:
+                    count += await client.delete(*keys)
+                if not cursor:
+                    return count
+        return await self._run(remove)
 
     # ── 便捷方法 ──
 
-    async def get_score(self, asin: str) -> Optional[dict]:
+    async def get_score(self, asin: str) -> dict | None:
         return await self.get(f"product:score:{asin}")
 
     async def set_score(self, asin: str, data: dict):
         await self.set(f"product:score:{asin}", data, SCORE_TTL)
 
-    async def get_trend(self, keyword: str) -> Optional[dict]:
+    async def get_trend(self, keyword: str) -> dict | None:
         return await self.get(f"trend:{keyword}")
 
     async def set_trend(self, keyword: str, data: dict):
         await self.set(f"trend:{keyword}", data, TREND_TTL)
 
-    async def get_supplier(self, product: str) -> Optional[dict]:
+    async def get_supplier(self, product: str) -> dict | None:
         return await self.get(f"supplier:{product}")
 
     async def set_supplier(self, product: str, data: dict):
         await self.set(f"supplier:{product}", data, SUPPLIER_TTL)
 
-    async def get_dashboard(self, user_id: str = "default") -> Optional[dict]:
+    async def get_dashboard(self, user_id: str = "default") -> dict | None:
         return await self.get(f"dashboard:overview:{user_id}")
 
     async def set_dashboard(self, user_id: str, data: dict):
