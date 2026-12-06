@@ -1,11 +1,13 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { useParams } from "next/navigation";
 import Link from "next/link";
 import CloudReviewReportView, { reportApi, type Report } from "@/components/candidate/CloudReviewReportView";
 import { apiRequest } from "@/lib/api";
 
-export default function ArchivedReviewReport({ params }: { params: { id: string } }) {
+export default function ArchivedReviewReport() {
+  const params = useParams<{id: string}>();
   const [report, setReport] = useState<Report>();
   const [error, setError] = useState(false);
   useEffect(() => {

@@ -1,105 +1,25 @@
-"""数据导出 API — 优先 DB 查询，降级到统一 mock 数据"""
+"""Product downloads are scoped to the current workspace and a specific preview."""
 import csv
+import hashlib
 import io
-import logging
-from fastapi import APIRouter, Query, Depends
-from fastapi.responses import StreamingResponse
+import json
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.database import get_db
-from app.core.mock_data import get_mock_products_by_category
-from app.schemas.common import APIResponse, now_iso
-from app.services.scoring_service import ScoringEngine
-from app.services.product_evaluation_builder import build_product_evaluation_context
-from app.services.risk_service import RiskEngine, ProductData
-from app.services.amazon_category_taxonomy import flatten_category_options, normalize_cost_category, resolve_amazon_category
+from app.core.workspace import workspace_scope
 from app.models.product import Product
+from app.schemas.common import APIResponse, now_iso
+from app.services.amazon_category_taxonomy import flatten_category_options, normalize_cost_category, resolve_amazon_category
 
-logger = logging.getLogger("productscout.export")
 router = APIRouter()
-
-scoring_service = ScoringEngine()
-risk_service = RiskEngine()
-
-
-async def _get_export_data(category: str, target_market: str, db: AsyncSession) -> tuple[list, bool]:
-    """获取导出数据 — 优先从 DB 读取，降级到 mock 数据，返回 (数据, 是否真实)"""
-    products = []
-    is_real = False
-
-    # 1. 尝试从数据库读取
-    try:
-        query = select(Product)
-        if category != "all":
-            query = query.where(Product.category.in_(_category_filter_values(category)))
-        result = await db.execute(query.order_by(Product.created_at.desc()))
-        db_products = result.scalars().all()
-
-        if db_products:
-            is_real = True
-            for p in db_products:
-                products.append({
-                    "asin": p.asin, "title": p.title, "brand": p.brand or "",
-                    "category": p.category or "", "price": float(p.price or 0),
-                    "rating": float(p.rating or 0), "review_count": int(p.review_count or 0),
-                    "bsr_rank": int(p.bsr_rank or 0),
-                })
-            logger.info(f"导出: 从 DB 读取 {len(products)} 条记录")
-    except Exception as e:
-        logger.warning(f"DB 导出查询失败: {e}")
-
-    # 2. DB 无数据时降级到 mock
-    if not products:
-        products = get_mock_products_by_category(category)
-        logger.info(f"导出: 降级到 mock 数据 {len(products)} 条")
-
-    # 3. v4.6: 统一 context — 展示和评分用同一成本利润
-    for p in products:
-        try:
-            source = "real" if p.get("_source") == "real" else "mock"
-            ctx = build_product_evaluation_context(p, source=source)
-            score = scoring_service.calculate(ctx.score_input)
-            p["score"] = {
-                "composite_score": score.composite_score,
-                "market_score": score.market_score,
-                "competition_score": score.competition_score,
-                "profit_score": score.profit_score,
-                "trend_score": score.trend_score,
-                "execution_score": score.execution_score,
-                "grade": score.grade,
-                "recommendation": score.recommendation,
-                "risk_gate": score.risk_gate,
-                "opportunity_score": score.opportunity_score,
-                "confidence": score.overall_confidence,
-            }
-            # v4.6: 展示利润 = 评分利润（来自同一 context）
-            p["supply"] = {
-                "profit_margin": ctx.profit["profit_margin"],  # 已是百分比，保持向后兼容
-                "profit_margin_pct": ctx.profit["profit_margin"],  # v4.9: 统一明确字段
-                "net_profit": ctx.profit["net_profit"],
-                "break_even_acos": ctx.profit["break_even_acos"],
-                "total_fees": ctx.profit["total_fees"],
-                "cost_source": ctx.cost_source,
-                "cost_confidence": ctx.cost_confidence,
-                "warnings": ctx.warnings,
-            }
-        except Exception as e:
-            logger.warning(f"导出评分计算失败 {p.get('asin')}: {e}")
-            p["score"] = {"composite_score": 50, "grade": "C"}
-            p["supply"] = {"profit_margin": None, "net_profit": None}
-
-        try:
-            risk = risk_service.assess(ProductData(
-                asin=p.get("asin", ""), title=p.get("title", ""),
-                category=p.get("category", "unknown"),
-                target_market=target_market, supplier_count=3, supplier_rating=4.0,
-            ))
-            p["risk"] = {"risk_score": risk.risk_score, "risk_level": risk.risk_level}
-        except Exception as e:
-            logger.warning(f"导出风险评估失败 {p.get('asin')}: {e}")
-            p["risk"] = {"risk_score": 50, "risk_level": "MEDIUM"}
-
-    return products, is_real
+Scope = Literal["production", "test"]
 
 
 def _category_filter_values(category: str) -> list[str]:
@@ -128,54 +48,85 @@ def _category_filter_values(category: str) -> list[str]:
     return sorted(v for v in values if v)
 
 
-@router.get("/csv")
-async def export_csv(
-    category: str = Query("all", description="品类筛选"),
-    target_market: str = Query("US"),
-    db: AsyncSession = Depends(get_db),
-):
-    """导出产品数据为 CSV"""
-    products, _ = await _get_export_data(category, target_market, db)
+def product_row(product, scope):
+    observed = product.data_fetched_at
+    provider = product.source
+    if scope == "production" and (provider not in {"amazon", "1688"} or not observed):
+        return None
+    return dict(id=product.id, scope=scope, source=provider, observed_at=observed.isoformat() if observed else None,
+                asin=product.asin, title=product.title, brand=product.brand, category=product.category,
+                price=product.price, currency=product.currency, rating=product.rating,
+                review_count=product.review_count, bsr_rank=product.bsr_rank)
 
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow([
-        "ASIN", "产品名称", "品牌", "品类", "售价(USD)", "评分", "评价数", "BSR",
-        "综合评分", "市场机会", "竞争格局", "利润空间", "趋势增长", "执行力评分",
-        "风险评分", "风险等级", "利润率", "净利润"
-    ])
 
-    for p in products:
-        writer.writerow([
-            p.get("asin", ""), p.get("title", ""), p.get("brand", ""),
-            p.get("category", ""), p.get("price", 0),
-            p.get("rating", 0), p.get("review_count", 0), p.get("bsr_rank", 0),
-            p["score"].get("composite_score", 0), p["score"].get("market_score", 0),
-            p["score"].get("competition_score", 0), p["score"].get("profit_score", 0),
-            p["score"].get("trend_score", 0), p["score"].get("execution_score", 0),
-            p["risk"].get("risk_score", 0), p["risk"].get("risk_level", ""),
-            f"{p['supply'].get('profit_margin') or 0:.1f}%",
-            p["supply"].get("net_profit", 0),
-        ])
+async def preview(db, category, scope):
+    rows = []
+    if scope == workspace_scope():
+        query = select(Product).order_by(Product.created_at.desc(), Product.id)
+        if category != "all":
+            query = query.where(Product.category.in_(_category_filter_values(category)))
+        try:
+            products = (await db.execute(query)).scalars().all()
+        except SQLAlchemyError as exc:
+            raise HTTPException(503, "商品库读取失败，请重试") from exc
+        rows = [row for p in products if (row := product_row(p, scope)) is not None]
+    digest = hashlib.sha256(json.dumps([scope, category, rows], sort_keys=True, allow_nan=False).encode()).hexdigest()
+    return dict(products=rows, total=len(rows), scope=scope, workspace=workspace_scope(), snapshot=digest)
 
-    output.seek(0)
-    return StreamingResponse(
-        iter([output.getvalue()]),
-        media_type="text/csv",
-        headers={"Content-Disposition": f"attachment; filename=productscout_export_{category}.csv"},
-    )
+
+COLUMNS = {"scope": "数据用途", "source": "原始来源", "observed_at": "观测时间", "id": "商品ID",
+           "asin": "ASIN", "title": "产品名称", "brand": "品牌", "category": "品类", "price": "价格",
+           "currency": "币种", "rating": "评分", "review_count": "评价数", "bsr_rank": "BSR"}
+
+
+def safe_cell(value):
+    if isinstance(value, str) and value.lstrip(" \t\r\n\v\f\ufeff").startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠")):
+        return "'" + value
+    return value
+
+
+def download(rows, scope, fmt):
+    name = f"productscout_{scope}.{fmt}"
+    headers = {"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store"}
+    if fmt == "json":
+        body = json.dumps(dict(scope=scope, export_date=now_iso(), total=len(rows), products=rows),
+                          ensure_ascii=False, allow_nan=False, indent=2)
+        return Response(body, media_type="application/json", headers=headers)
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, quoting=csv.QUOTE_ALL)
+    writer.writerow(COLUMNS.values())
+    for row in rows:
+        writer.writerow(["测试数据" if scope == "test" else "正式数据",
+                         *(safe_cell(row[k]) for k in list(COLUMNS)[1:])])
+    return Response("\ufeff" + output.getvalue(), media_type="text/csv", headers=headers)
 
 
 @router.get("/json")
-async def export_json(
-    category: str = Query("all"),
-    target_market: str = Query("US"),
-    db: AsyncSession = Depends(get_db),
-):
-    """导出产品数据为 JSON"""
-    products, is_real = await _get_export_data(category, target_market, db)
-    return APIResponse(
-        data={"products": products, "total": len(products)},
-        source="real" if is_real else "mock",
-        data_timestamp=now_iso(),
-    )
+async def export_json(category: str = "all", scope: Scope = "production", db: AsyncSession = Depends(get_db)):
+    data = await preview(db, category, scope)
+    return APIResponse(data=data, source=("test" if scope == "test" else "real") if data["total"] else "missing",
+                       data_timestamp=now_iso())
+
+
+@router.get("/csv")
+async def export_csv(category: str = "all", scope: Scope = "production", db: AsyncSession = Depends(get_db)):
+    data = await preview(db, category, scope)
+    return download(data["products"], scope, "csv")
+
+
+class Selection(BaseModel):
+    category: str = "all"
+    scope: Scope
+    snapshot: str = Field(pattern=r"^[0-9a-f]{64}$")
+    ids: list[str] = Field(min_length=1)
+    format: Literal["csv", "json"]
+
+
+@router.post("/download")
+async def export_selected(body: Selection, db: AsyncSession = Depends(get_db)):
+    data = await preview(db, body.category, body.scope)
+    ids = set(body.ids)
+    rows = [r for r in data["products"] if r["id"] in ids]
+    if data["snapshot"] != body.snapshot or len(rows) != len(body.ids) or len(ids) != len(rows):
+        raise HTTPException(409, "商品或所选范围已变化，请刷新后重新选择")
+    return download(rows, body.scope, body.format)

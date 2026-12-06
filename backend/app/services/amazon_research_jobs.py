@@ -5,6 +5,7 @@ import uuid
 import math
 import unicodedata
 from copy import deepcopy
+from app.core.research_budget import default_attempts
 from app.core.selection_db import SelectionDB,RevisionConflict
 from app.integrations.sp_api import sp_api,sp_api_error_code,SPAPIClient
 from app.services.amazon_market_research_service import AmazonMarketResearchService,digest,now,OPERATIONS
@@ -103,7 +104,8 @@ class AmazonResearchJobs:
             if parameters.get('keyword') is not None and (not isinstance(parameters['keyword'],str) or not parameters['keyword'].strip() or len(parameters['keyword'])>200):raise ResearchJobError('INVALID_KEYWORD',422)
             if type(parameters.get('page_size',20)) is not int or not 1<=parameters.get('page_size',20)<=20:raise ResearchJobError('INVALID_PAGE_SIZE',422)
             if parameters.get('page_token') is not None and (not isinstance(parameters['page_token'],str) or len(parameters['page_token'])>4000):raise ResearchJobError('INVALID_PAGE_TOKEN',422)
-        if max_attempts is None:max_attempts=min(len(parameters['asins'])*(16 if parameters.get('include_review_impact') else 12),50) if operation=='reference_enrichment' else len(parameters['asins'])+2 if operation=='restrictions' else 12
+        if max_attempts is None:
+            max_attempts = default_attempts(operation, parameters)
         signature=digest(dict(operation=operation,parameters=submitted_parameters,max_attempts=submitted_max_attempts))
         key=digest([opportunity_id,request_id])
         with self.db.read() as tx:

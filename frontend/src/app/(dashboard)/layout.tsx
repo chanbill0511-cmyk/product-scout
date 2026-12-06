@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, usePathname } from "next/navigation";
 import { ChevronDown, LogOut, Settings, SlidersHorizontal } from "lucide-react";
+import { WorkspaceProvider, WorkspaceNotice } from "@/components/WorkspaceNotice";
 import { useAuthStore } from "@/stores/authStore";
 
 const navItems = [
@@ -110,7 +111,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           </div>
         </div>
       </header>
-      <div className="app-main">{children}</div>
+      <WorkspaceProvider><WorkspaceNotice/><div className="app-main">{children}</div></WorkspaceProvider>
     </div>
   );
 }

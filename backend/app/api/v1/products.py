@@ -1,4 +1,5 @@
 """产品搜索 API — SP-API 真实数据优先，模拟数据降级，结果持久化到 DB"""
+from datetime import datetime, timezone
 import json
 import logging
 from fastapi import APIRouter, Query, Depends
@@ -6,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.workspace import workspace_scope
 from app.core.cache import cache
 from app.core.celery_app import celery_app
 from app.core.mock_data import get_mock_search_results, get_mock_product
@@ -79,8 +81,11 @@ def _product_to_dict(p: Product) -> dict:
     }
 
 
-async def _save_product(db: AsyncSession, product_data: dict) -> Product:
+async def _save_product(db: AsyncSession, product_data: dict, *, origin: str = "unknown") -> Product:
     """保存或更新产品记录"""
+    if workspace_scope() == "production" and origin != "amazon":
+        return None
+    observed = datetime.now(timezone.utc) if origin == "amazon" else None
     asin = product_data.get("asin")
     if not asin:
         return None
@@ -97,7 +102,8 @@ async def _save_product(db: AsyncSession, product_data: dict) -> Product:
         existing.rating = product_data.get("rating", existing.rating)
         existing.review_count = product_data.get("review_count", existing.review_count)
         existing.bsr_rank = product_data.get("bsr_rank", existing.bsr_rank)
-        existing.source = product_data.get("source", existing.source)
+        existing.source = origin
+        existing.data_fetched_at = observed
         await db.flush()
         return existing
     else:
@@ -110,7 +116,7 @@ async def _save_product(db: AsyncSession, product_data: dict) -> Product:
             rating=product_data.get("rating"),
             review_count=product_data.get("review_count"),
             bsr_rank=product_data.get("bsr_rank"),
-            source=product_data.get("source", "amazon"),
+            source=origin, data_fetched_at=observed,
             image_url=product_data.get("image_url"),
             listing_url=product_data.get("listing_url"),
             dimensions=json.dumps(product_data.get("dimensions")) if product_data.get("dimensions") else None,
@@ -164,6 +170,8 @@ async def search_products(
     results, is_real = await sp_api.search_items(keyword, marketplace_id, page_size)
     source = "real" if is_real else "mock"
 
+    if not is_real and workspace_scope() == "production":
+        return APIResponse(data=[], source="missing", message="未取得可核实的商品资料")
     if not is_real:
         # SP-API 未配置或返回 mock 数据，尝试 AI 增强
         try:
@@ -185,7 +193,7 @@ async def search_products(
     for product in results:
         try:
             # 保存到数据库
-            saved = await _save_product(db, product)
+            saved = await _save_product(db, product, origin="amazon" if is_real else source)
             if saved:
                 product["id"] = saved.id
                 product["asin"] = saved.asin
@@ -226,9 +234,11 @@ async def get_score(
     """获取产品评分 — 自动持久化，Redis 缓存 2 小时"""
     # 优先从缓存读取
     cached = await cache.get_score(asin)
-    if cached:
-        return APIResponse(data=cached, cache_hit=True, source="real", data_timestamp=now_iso())
+    if cached and cached.get("workspace") == workspace_scope() and cached.get("verified") is True:
+        return APIResponse(data=cached["score"], cache_hit=True, source="real", data_timestamp=cached.get("observed_at"))
     items, is_real = await sp_api.get_items([asin])
+    if workspace_scope() == "production" and not (items and is_real):
+        raise HTTPException(503, "未取得可核实的商品资料")
     if items:
         product_data = items[0]
     else:
@@ -236,7 +246,7 @@ async def get_score(
         is_real = False
 
     # 保存产品
-    product = await _save_product(db, product_data)
+    product = await _save_product(db, product_data, origin="amazon" if is_real else "mock")
 
     ctx = build_product_evaluation_context(product_data, source="real" if is_real else "mock")
     score = scoring.calculate(ctx.score_input)
@@ -270,7 +280,8 @@ async def get_score(
     }
 
     # 写入缓存
-    await cache.set_score(asin, result)
+    if is_real:
+        await cache.set_score(asin, dict(workspace=workspace_scope(), verified=True, score=result, observed_at=now_iso()))
 
     return APIResponse(data=result, source="real" if is_real else "mock", data_timestamp=now_iso())
 

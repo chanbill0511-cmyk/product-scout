@@ -1,5 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  outputFileTracingRoot: __dirname,
   async redirects() {
     return [{ source: "/niche-finder/legacy", destination: "/niche-finder", permanent: false }];
   },

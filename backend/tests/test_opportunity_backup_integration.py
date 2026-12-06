@@ -55,7 +55,9 @@ def test_real_market_import_public_snapshot_validates_without_private_path_equal
     metric=imported['available_metrics'][0]
     result=store.add_demand_evidence(op['opportunity_id'],{'source':'market_import','import_id':imported['import_id'],'metric_id':metric['metric_id']},expected_revision=op['revision'],request_id='imported-demand')['opportunity']
     assert 'raw_archive_path' not in result['demand_evidence'][0]['import_snapshot']
-    assert backup_module().inspect_database(store.db.path)['namespace_counts']['market_imports']==1
+    metadata = backup_module().inspect_database(store.db.path)
+    assert metadata['namespace_counts']['market_imports'] == 1
+    assert not any(ref['kind'] == 'evidence_reference' for ref in metadata['external_references'])
 
 
 @pytest.mark.parametrize("kind", ["candidates", "opportunities"])

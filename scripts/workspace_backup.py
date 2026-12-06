@@ -148,6 +148,8 @@ def validate_references(root, manifest):
                 for record in records:
                     if isinstance(record, dict):
                         ledger_ids.update(str(record[key]) for key in ("evidence_id", "id") if record.get(key))
+                        if path.name == "evidence_records.jsonl" and record.get("record_id"):
+                            ledger_ids.add(str(record["record_id"]))
     for document in originals:
         raw_refs.extend(_references(document))
     resolved = {}

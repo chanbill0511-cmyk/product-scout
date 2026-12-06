@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify a source snapshot without using personal data or rebuilding the live app.
 
-Usage: python3 scripts/verify_local.py [--suite backend|scraper|frontend] ...
+Usage: python3 scripts/verify_local.py [--suite backend|scraper|recovery|journey|frontend] ...
 Python suites deny network access. All generated files and logs stay in a fresh
 temporary directory. Existing virtual environments/node_modules are reused;
 this verifies the current checkout, not a clean dependency installation.
@@ -109,11 +109,11 @@ def python_for(repo: Path, backend: bool = False) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", action="append", choices=("backend", "scraper", "frontend"))
+    parser.add_argument("--suite", action="append", choices=("backend", "scraper", "recovery", "journey", "frontend"))
     parser.add_argument("--scraper-root", type=Path, default=ROOT.parent / "1688-scraper")
     parser.add_argument("--backend-url", default="http://127.0.0.1:8000", help="Backend rewrite target for an isolated frontend preview")
     args = parser.parse_args()
-    suites = list(dict.fromkeys(args.suite or ["backend", "scraper", "frontend"]))
+    suites = list(dict.fromkeys(args.suite or ["backend", "scraper", "recovery", "journey", "frontend"]))
     workspace = Path(tempfile.mkdtemp(prefix="productscout-verify-"))
     runner = workspace / "run_offline.py"
     runner.write_text(PYTHON_RUNNER, encoding="utf-8")
@@ -137,6 +137,11 @@ def main() -> int:
                     copy_item(ROOT / "scripts" / name, target / "support_scripts" / name)
                 copy_item(ROOT / "VERSION", target.parent / "VERSION")
                 command = [python_for(ROOT, backend=True), str(runner), str(target)]
+            elif suite == "recovery":
+                target = workspace / "recovery"
+                for name in ("scripts", "backend/app", "VERSION", "run.sh"):
+                    copy_item(ROOT / name, target / name)
+                command = [python_for(ROOT, backend=True), "-m", "pytest", "scripts/tests", "-q"]
             elif suite == "scraper":
                 source = args.scraper_root.absolute()
                 if not (source / "app").is_dir():
@@ -147,13 +152,13 @@ def main() -> int:
                 entry["head"] = git_head(source)
                 command = [python_for(source), str(runner), str(target)]
             else:
-                target = workspace / "product-scout" / "frontend"
+                target = workspace / suite / "frontend"
                 dependencies = ROOT / "frontend" / "node_modules"
                 if not dependencies.is_dir():
                     raise FileNotFoundError("Install frontend dependencies with npm ci first")
                 copy_item(ROOT / "frontend", target)
                 (target / "node_modules").symlink_to(dependencies, target_is_directory=True)
-                command = ["npm", "run", "build"]
+                command = ["npm", "run", "test:journey" if suite == "journey" else "build"]
             entry["source_sha256"] = snapshot_digest(target)
             entry["command"] = command
             print("Running " + suite + " ...", flush=True)

@@ -8,6 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from app.config import settings
+from app.core.workspace import workspace_scope
 from app.core.exceptions import ProductScoutException
 from app.core.database import init_db
 from app.core.scheduler import start_amazon_catalog_monitor, start_amazon_feedback_monitor, stop_monitor
@@ -72,6 +73,7 @@ async def request_context(request: Request, call_next):
     request.state.request_id = request_id
     started = time.perf_counter()
     response = await call_next(request)
+    response.headers["X-Workspace-Scope"] = workspace_scope()
     response.headers["X-Request-ID"] = request_id
     logger.info(
         "request_complete method=%s path=%s status=%s duration_ms=%.1f request_id=%s",
@@ -137,4 +139,4 @@ async def unexpected_exception_handler(request: Request, exc: Exception):
 
 @app.get("/health")
 async def health_check():
-    return {"status": "ok", "version": settings.APP_VERSION, "app_name": settings.APP_NAME}
+    return {"status": "ok", "version": settings.APP_VERSION, "app_name": settings.APP_NAME, "workspace": workspace_scope()}

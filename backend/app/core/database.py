@@ -131,3 +131,5 @@ async def init_db():
         await _migrate_product_scores(conn)
         await _migrate_users(conn)
         await _migrate_legacy_local_chats(conn)
+        from app.core.workspace import initialize_scope
+        await initialize_scope(conn)

@@ -132,6 +132,11 @@ def inspect_database(path: Path) -> dict:
                             or anchor.get("report_date") != payload.get("report_date")
                             or payload.get("captured_at") != payload.get("report_date")):
                         raise BackupError("市场报告原内容日期引用缺失或已改变")
+                if namespace == "market_opportunities":
+                    # The opportunity validator already checked scope, request and contents.
+                    # These are IDs assigned to local demand records, not external links.
+                    for record in payload.get("demand_evidence", []):
+                        references.discard(("evidence_reference", record["evidence_id"]))
                 if namespace != "candidates":
                     external_references.update(references)
                     continue
@@ -142,6 +147,10 @@ def inspect_database(path: Path) -> dict:
                         or any(key in payload and (not isinstance(payload[key], list) or any(not isinstance(item, dict) for item in payload[key])) for key in collections)):
                     raise BackupError(f"候选{identity}的文档结构与应用不兼容")
                 local_ids = candidate_evidence_ids(payload)
+                for origin in [payload.get("opportunity_origin"), *payload.get("opportunity_origin_history", [])]:
+                    if origin:
+                        original = payloads.get(("market_opportunities", origin.get("opportunity_id")), {})
+                        local_ids.update(row["evidence_id"] for row in original.get("demand_evidence", []))
                 bindings = (sections.get("market") or {}).get("market_import_bindings", [])
                 if not isinstance(bindings, list):
                     raise BackupError("候选市场报告引用集合损坏")

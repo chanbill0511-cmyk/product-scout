@@ -1,5 +1,14 @@
 """Stdlib-only frozen-ledger checks. Never import the app, credentials, or network."""
 import hashlib
+import importlib.util
+from pathlib import Path
+
+# Both a checkout and verify_local's isolated backend contain the same pure rule.
+_root = Path(__file__).resolve().parents[1]
+_budget = _root / ("app" if Path(__file__).parent.name == "support_scripts" else "backend/app") / "core/research_budget.py"
+_spec = importlib.util.spec_from_file_location("research_budget", _budget)
+_rules = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_rules)
 import json
 import unicodedata
 import re
@@ -135,7 +144,7 @@ def resolved_request(request,job):
         for quote in parameters['quotes']:quote['asin']=str(quote['asin']).strip().upper()
     limit=request['submitted_max_attempts']
     if limit is None:
-        limit=min(len(parameters['asins'])*12,50) if operation=='reference_enrichment' else len(parameters['asins'])+2 if operation=='restrictions' else 12
+        limit=_rules.default_attempts(operation, parameters)
     return parameters,limit
 
 
@@ -169,7 +178,34 @@ def derive_missing_research_input_hash(job,request_records):
     return {} if job.get('input_hash')==expected else {'input_hash':expected}
 
 
+def validate_test_quarantine(payloads):
+    # Only explicitly inventoried legacy test data may be detached. New orphans
+    # remain subject to the normal owner checks below.
+    manifest = payloads.get(("test_quarantine_manifest", "opportunity_requests_v1"))
+    rows = {key: value for (ns, key), value in payloads.items()
+            if ns == "test_unresolved_opportunity_requests"}
+    if not rows and manifest is None:
+        return
+    require(manifest and manifest.get("reason") == "missing_test_owner"
+            and manifest.get("entries") == {k: hashed(v) for k, v in rows.items()}
+            and rows, "Test quarantine inventory mismatch")
+    owners = set()
+    for key, row in rows.items():
+        owner, operation, token = (row.get(k) for k in ("opportunity_id", "operation", "request_id"))
+        require(all(isinstance(v, str) and v for v in (owner, operation, token))
+                and ("market_opportunities", owner) not in payloads
+                and ("market_opportunity_requests", key) not in payloads
+                and isinstance(row.get("input"), dict)
+                and row.get("signature") == hashed(row["input"])
+                and key == hashed(["create", token] if operation == "create" else [owner, operation, token]),
+                "Invalid detached test request")
+        owners.add(owner)
+    require(owners == {r["opportunity_id"] for r in rows.values() if r["operation"] == "create"},
+            "Missing detached test creation record")
+
+
 def validate_opportunity_ledger(payloads,revisions):
+    validate_test_quarantine(payloads)
     def purged_link(kind, identity, counterpart_id, conversion_id):
         marker=payloads.get(('purged_selection',kind+':'+str(identity))) or {}
         return {'counterpart_id':counterpart_id,'conversion_id':conversion_id} in marker.get('links',[])

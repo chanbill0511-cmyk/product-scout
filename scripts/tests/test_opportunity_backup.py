@@ -179,3 +179,37 @@ class ResearchDerivedMetadataTests(unittest.TestCase):
         self.assertEqual(backup._OPPORTUNITY_VALIDATION.derive_missing_research_input_hash(job,[request]),{})
         job['signature']='changed'
         with self.assertRaises(ValueError):backup._OPPORTUNITY_VALIDATION.derive_missing_research_input_hash(job,[request])
+
+
+class TestDataRecoveryTests(unittest.TestCase):
+    def test_default_and_explicit_research_limits(self):
+        validator = backup._OPPORTUNITY_VALIDATION
+        for count, impact, override, expected in [(1, False, None, 12), (1, True, None, 16),
+                                                   (3, True, None, 48), (5, True, None, 50), (1, True, 8, 8)]:
+            params = dict(asins=[f"B{i:09d}" for i in range(count)], include_review_impact=impact)
+            request = dict(operation="reference_enrichment", submitted_parameters=params, submitted_max_attempts=override)
+            self.assertEqual(validator.resolved_request(request, {}), (params, expected))
+
+    def test_inventory_is_exact_and_rejects_changed_or_unknown_orphans(self):
+        import sys
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(SCRIPTS), *sys.path]):
+            from quarantine_test_requests import run
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "selection.sqlite3"
+            key = h(["create", "request"])
+            item = dict(operation="create", request_id="request", opportunity_id="missing", input={}, signature=h({}))
+            with sqlite3.connect(path) as db:
+                db.executescript("PRAGMA user_version=1; CREATE TABLE documents(namespace TEXT,id TEXT,revision INTEGER,payload TEXT,created_at TEXT,updated_at TEXT,PRIMARY KEY(namespace,id));")
+                db.execute("INSERT INTO documents VALUES(?,?,?,?,?,?)", ("market_opportunity_requests", key, 1, json.dumps(item), "a", "b"))
+            with self.assertRaises(backup.BackupError):
+                backup.inspect_database(path)
+            with self.assertRaises(ValueError):
+                run(path, "stale")
+            run(path, run(path)["fingerprint"])
+            self.assertEqual(backup.inspect_database(path)["namespace_counts"]["test_unresolved_opportunity_requests"], 1)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT payload,created_at,updated_at FROM documents WHERE id=?", (key,)).fetchone(), (json.dumps(item), "a", "b"))
+                db.execute("UPDATE documents SET payload=? WHERE id=?", (json.dumps(dict(item, operation="changed")), key))
+            with self.assertRaises(backup.BackupError):
+                backup.inspect_database(path)
