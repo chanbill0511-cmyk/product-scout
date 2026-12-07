@@ -27,6 +27,7 @@ from app.services.amazon_keyword_monitor import matches_scope, scope_options, te
 from app.services.amazon_official_evidence_service import amazon_official_evidence_service
 from app.api.v1.auth import require_owner
 from app.models.user import User
+from app.services.opportunity_follow_up import FollowUpWrite
 from app.schemas.opportunity import RequestIdentity
 
 
@@ -237,14 +238,28 @@ async def cancel_catalog_job(job_id: str, owner: User = Depends(require_owner)):
     return APIResponse(data=await opportunity_discovery_jobs.cancel(str(owner.id), job_id), source="real")
 
 
+def compact_opportunity(item, fields):
+    # Keep search and grouping independent: historical ASINs are searchable but never merge groups.
+    result = {field:item.get(field) for field in fields}
+    result.update({k:item.get(k) for k in ("category","created_at","updated_at")})
+    result["reference_asins"] = sorted({r["asin"] for r in item["references"]})
+    result["group_asins"] = sorted({r["asin"] for r in item["references"]
+                                    if r.get("role")=="direct" and r.get("scope")==item["research_scope"]})
+    result["search_terms"] = list(dict.fromkeys(t for t in [
+        item.get("name_zh"), *(c.get("name") for c in item["concepts"]),
+        *(v.get("name") for c in item["concepts"] for v in c.get("versions",[]))
+    ] if t))
+    return result
+
+
 @router.get("")
 def list_opportunities(status: Optional[str] = Query(default=None, pattern="^(active|watch|archived)$"),
                        compact: bool = False):
     items = market_opportunity_store.list_opportunities(status=status)
     if compact:
-        fields = ("opportunity_id", "revision", "keyword", "status", "presentation", "summary",
+        fields = ("opportunity_id", "revision", "keyword", "status", "follow_up", "presentation", "summary",
                   "readiness", "evidence_review", "decision_next_step", "profit_screen_summary", "profit_threshold_summary")
-        items = [{field: item.get(field) for field in fields} for item in items]
+        items = [compact_opportunity(item,fields) for item in items]
     return APIResponse(data={"opportunities": items}, source="real")
 
 
@@ -304,6 +319,13 @@ async def estimate_cost_threshold(opportunity_id: str, payload: ProfitScreenInpu
 async def save_cost_threshold(opportunity_id: str, payload: ProfitThresholdWrite, if_match: IfMatch = None):
     return APIResponse(data=market_opportunity_store.save_profit_threshold(
         opportunity_id, _body(payload), expected_revision=_revision(if_match), request_id=payload.request_id), source="derived")
+
+
+@router.post("/{opportunity_id}/follow-up")
+def record_follow_up(opportunity_id: str, payload: FollowUpWrite, if_match: IfMatch = None):
+    result = market_opportunity_store.follow_up(opportunity_id, _body(payload), expected_revision=_revision(if_match),
+                                                request_id=payload.request_id)
+    return APIResponse(data=result, source="manual")
 
 
 @router.patch("/{opportunity_id}")

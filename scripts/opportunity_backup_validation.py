@@ -235,7 +235,40 @@ def validate_opportunity_ledger(payloads,revisions):
     jobs={key:value for (ns,key),value in payloads.items() if ns=='opportunity_research_jobs'}
     requests={key:value for (ns,key),value in payloads.items() if ns=='opportunity_research_requests'}
     lookup={}
+    manual_events = {}
     for identity,value in opportunities.items():
+        follow = value.get("follow_up")
+        history = value.get("decision_history", [])
+        stages = {"pending_inquiry", "pending_quote", "pending_sample", "pending_review", "watch", "closed"}
+        require(isinstance(history,list), "Invalid opportunity decision history")
+        last = {"manual": "pending_review", "automatic": None}
+        last_step = None
+        last_manual = None
+        for event in history:
+            kind = event.get("kind")
+            require(kind in last and event.get("previous_status") == last[kind]
+                    and isinstance(event.get("reason"),str) and event["reason"].strip()
+                    and type(event.get("revision")) is int and 1 <= event["revision"] <= revisions[("market_opportunities",identity)],
+                    "Invalid opportunity decision change")
+            timestamp(event.get("at"))
+            if kind == "manual":
+                event_id = event.get("event_id")
+                require(event.get("status") in stages and isinstance(event_id,str)
+                        and (identity,event_id) not in manual_events, "Invalid manual opportunity change")
+                last_manual = event
+                manual_events[(identity,event_id)] = event
+            else:
+                require(event.get("status") in {"needs_evidence","watch","continue","archived"}
+                        and event.get("previous_step") == last_step and event.get("next_step"),
+                        "Invalid automatic opportunity change")
+                last_step = event["next_step"]
+            last[kind] = event["status"]
+        if follow is not None or last_manual:
+            require(follow and follow.get("status") == last["manual"]
+                    and follow.get("reason") == (last_manual["reason"] if last_manual else "")
+                    and (not last_manual or follow.get("updated_at") == last_manual["at"]),
+                    "Opportunity follow-up does not match history")
+            timestamp(follow.get("updated_at"))
         require(value.get('schema')=='market_opportunity.v1' and value.get('opportunity_id')==identity and value.get('marketplace')=='US','Invalid opportunity document')
         require(type(value.get('scope_version')) is int and value['scope_version']>=1,'Invalid opportunity scope version')
         results=keyed(value.get('research_results'),'snapshot_id')
@@ -389,6 +422,11 @@ def validate_opportunity_ledger(payloads,revisions):
         require(key==hashed(request_key) and record.get('signature')==hashed(record['input']),'Opportunity request key/signature mismatch')
         entity=record.get('entity_id')
         if operation=='create':covered[owner]['create']=True;continue
+        if operation == "follow_up":
+            event = manual_events.pop((owner,entity), None)
+            require(event and record["input"] == {k:event[k] for k in ("status","reason")}
+                    and event["revision"] == record.get("based_on_revision",0)+1, "Follow-up request mismatch")
+            continue
         if operation == "search_observation":
             page = pages.get(entity)
             positions = record["input"].get("positions")
@@ -454,6 +492,7 @@ def validate_opportunity_ledger(payloads,revisions):
         require(entity in collection,'Opportunity request entity cannot be resolved')
         category='references' if operation=='reference' else 'versions' if operation.startswith('concept:') else 'matches' if operation=='sourcing_match' else 'quotes' if operation.startswith('quote:') else 'demand'
         covered[owner][category].add(entity)
+    require(not manual_events, "Unindexed manual follow-up decision")
     for (namespace,key),record in payloads.items():
         if namespace in {'opportunity_candidate_requests','opportunity_candidate_reuse_requests'}:
             owner=record.get('opportunity_id');registry=lookup.get(owner)

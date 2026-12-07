@@ -1,5 +1,5 @@
 "use client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { MessageSquare } from "lucide-react";
@@ -11,14 +11,18 @@ import OpportunityDiscovery, { opportunityError } from "@/components/candidate/O
 import { MoveToTrashButton } from "@/components/product/SelectionTrash";
 import { ScreenLine, ThresholdLine, type ScreenSummary, type Threshold } from "@/components/candidate/OpportunityProfitScreen";
 
-type Opportunity = {
+import { emptyFilters, selectOpportunities, type ListEntry } from "@/lib/opportunityList";
+import { OpportunityListTools, categoryLabel } from "@/components/candidate/OpportunityListTools";
+import { followStatuses } from "@/components/candidate/OpportunityFollowUp";
+
+type Opportunity = ListEntry & {
   opportunity_id: string;
   revision: number;
   keyword: string;
   status: string;
   presentation?: { name_zh?: string | null; lookup_asin?: string | null; image?: { url: string; source: ProductImageSource } | null };
   summary?: { reference_count?: number; concept_count?: number };
-  readiness?: { next_action?: string };
+  readiness?: { next_action?: string; gaps?: {code:string;label:string}[] };
   decision_next_step?: string;
   evidence_review?: {code:string;record_id:string;message:string}[];
   profit_screen_summary?: ScreenSummary;
@@ -50,7 +54,24 @@ export default function Opportunities() {
     return () => controller.abort();
   },[view]);
   const needsReview = (items || []).filter(item => item.evidence_review?.length);
-  const visibleItems = (items || []).filter((item) => view === "review" ? Boolean(item.evidence_review?.length) : view === "all" || (view === "archived" ? item.status === "archived" : item.status !== "archived"));
+  const [filters,setFilters]=useState(emptyFilters);
+  const [page,setPage]=useState(1);
+  const [perPage,setPerPage]=useState(10);
+  const categories=useMemo(()=>[...new Set((items||[]).map(o=>o.category||"general"))].sort(),[items]);
+  const groups=useMemo(()=>selectOpportunities(items||[],view,filters),[items,view,filters]);
+  const pageCount=Math.max(1,Math.ceil(groups.length/perPage));
+  const activePage=Math.min(page,pageCount);
+  const pageGroups=groups.slice((activePage-1)*perPage,activePage*perPage);
+  const visibleItems=pageGroups.map(g=>g.item);
+  function changePage(next:number) { setPage(next);setCovers([]);setCoverNotice(""); }
+  const pager=<nav aria-label="机会分页" className="my-3 flex flex-wrap items-center gap-2 text-sm text-slate-600">
+    <span role="status" className="w-full text-xs text-slate-500 sm:mr-auto sm:w-auto">共 {groups.length} {filters.group?"组":"条"} · 第 {activePage} / {pageCount} 页</span>
+    <select aria-label="每页数量" className="rounded-md border bg-white p-2" value={perPage} onChange={e=>{setPerPage(Number(e.target.value));changePage(1)}}>
+      {[10,20,50].map(n=><option key={n} value={n}>每页 {n}</option>)}
+    </select>
+    <button type="button" className="btn-light disabled:opacity-40" disabled={activePage<=1} onClick={()=>changePage(activePage-1)}>上一页</button>
+    <button type="button" className="btn-light disabled:opacity-40" disabled={activePage>=pageCount} onClick={()=>changePage(activePage+1)}>下一页</button>
+  </nav>;
   const router = useRouter();
   const pending = useRef<{ key: string; requestId: string } | null>(null);
   const submitting = useRef(false);
@@ -124,7 +145,7 @@ export default function Opportunities() {
       const { results } = await apiRequest<{results: Record<string, {status: string; opportunity?: Opportunity}>}>("/api/v1/opportunities/covers/backfill", {
         method: "POST", body: JSON.stringify({ opportunities: targets.map(({opportunity_id, revision}) => ({opportunity_id, revision})) }),
       });
-      setItems(current => current?.map(item => results[item.opportunity_id]?.opportunity ?? item) ?? []);
+      setItems(current => current?.map(item => ({...item,...results[item.opportunity_id]?.opportunity})) ?? []);
       setCoverResults(previous => ({ ...previous, ...Object.fromEntries(Object.entries(results).map(([id, result]) => [id, result.status])) }));
       setCovers(previous => previous.filter(id => !results[id]));
       const statuses = Object.values(results);
@@ -182,8 +203,10 @@ export default function Opportunities() {
       <section className="mt-10">
         <div className="flex items-center justify-between gap-3">
           <h2 className="text-lg font-semibold">{view === "review" ? "历史资料复核" : view === "archived" ? "已归档机会" : "最近机会"}</h2>
-          <label className="text-sm"><span className="sr-only">机会状态</span><select className="rounded-lg border border-slate-200 bg-white px-3 py-2" value={view} onChange={(event) => { setView(event.target.value); setCovers([]); }}><option value="active">进行中与观察</option><option value="archived">已归档</option><option value="review">待复核（{needsReview.length} 个机会）</option><option value="all">全部</option></select></label>
+          <label className="text-sm"><span className="sr-only">机会状态</span><select className="rounded-lg border border-slate-200 bg-white px-3 py-2" value={view} onChange={(event) => { setView(event.target.value); changePage(1); }}><option value="active">进行中与观察</option><option value="archived">已归档</option><option value="review">待复核（{needsReview.length} 个机会）</option><option value="all">全部</option></select></label>
         </div>
+        <OpportunityListTools filters={filters} change={next=>{setFilters(next);changePage(1)}} cats={categories}/>
+        {items && pager}
         {view === "review" && <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm">
           <h3 className="font-semibold">候选项目复核</h3>
           {scanFailed ? <p role="alert">读取候选资料失败，请重新进入待复核。</p> : !history ? <p>正在检查历史记录…</p> : history.length === 0 ? <p>未发现需要核对的候选记录。</p> :
@@ -202,22 +225,27 @@ export default function Opportunities() {
           <p className="mt-5 text-sm text-slate-500">加载中…</p>
         ) : visibleItems.length === 0 ? (
           <p className="mt-5 text-sm text-slate-500">
-            {view === "review" ? "暂无待复核记录。" : view === "archived" ? "暂无归档机会。" : "暂无进行中的机会，输入关键词开始。"}
+            {items.length && Object.keys(emptyFilters).some(k=>filters[k as keyof typeof filters]!==emptyFilters[k as keyof typeof filters]) ? "没有符合筛选条件的机会。试试清除筛选。" : view === "review" ? "暂无待复核记录。" : view === "archived" ? "暂无归档机会。" : "暂无进行中的机会，输入关键词开始。"}
           </p>
         ) : (
           <div className="mt-3 divide-y divide-slate-200 border-y border-slate-200">
-            {visibleItems.map((o) => {
+            {pageGroups.map(({item:o,others}) => {
               const title = o.presentation?.name_zh || o.keyword;
               const cover = o.presentation?.image;
-              return <div key={o.opportunity_id} className="flex flex-wrap items-center justify-between gap-2 py-3">
+              return <div key={o.opportunity_id} className="flex flex-wrap items-start justify-between gap-2 py-4 md:items-center">
                 {!cover && o.presentation?.lookup_asin && <input type="checkbox" aria-label={`选择补图 ${title}`} checked={covers.includes(o.opportunity_id)}
                   disabled={coverBusy || covers.length >= 20 && !covers.includes(o.opportunity_id)}
                   onChange={(event) => setCovers(current => event.target.checked ? [...current, o.opportunity_id] : current.filter(id => id !== o.opportunity_id))} />}
-                <Link href={opportunityNextHref(o, sourceQuery)} className="flex min-w-0 flex-1 items-center gap-3 hover:text-primary-700">
+                <Link href={opportunityNextHref(o, sourceQuery)} className="flex min-w-0 flex-1 items-start gap-3 hover:text-primary-700 md:items-center">
                   <ProductImage source={cover?.source || "amazon"} url={cover?.url} title={title} className="h-16 w-16" />
                   <span className="min-w-0">
-                    <b className="break-words">{title}</b>
-                    {!!o.evidence_review?.length && <span className="mt-1 block text-xs text-amber-800">待复核 {o.evidence_review.length} 项 · {o.evidence_review[0].message}</span>}
+                    <b className="block break-words">{title}</b>
+                    <span className="mt-1 block break-words text-xs text-slate-600">
+                      {categoryLabel(o.category||"general")} · {followStatuses[(o.follow_up?.status||"pending_review") as keyof typeof followStatuses]}
+                      {o.updated_at && " · 更新于 "+new Date(o.updated_at).toLocaleDateString("zh-CN")}
+                    </span>
+                    {!!o.readiness?.gaps?.length && <span className="mt-1 block text-xs text-amber-800">还需核对 · {o.readiness.gaps.map(g=>g.label).join("、")}</span>}
+                    {!!o.evidence_review?.length && <span className="mt-1 block text-xs text-amber-800">待复核 {o.evidence_review.length} 项 · {o.evidence_review[0].message.split("，")[0]}</span>}
                     <span className="mt-1 block break-words text-xs text-slate-600">
                       {title !== o.keyword && `${o.keyword} · `}
                       美国站 · {o.summary?.reference_count ?? "未知"} 个参考商品 · {o.summary?.concept_count ?? "未知"} 个方案
@@ -235,7 +263,7 @@ export default function Opportunities() {
                     </span>
                   </span>
                 </Link>
-                <div className="flex flex-wrap items-center gap-2">
+                <div className="flex w-full flex-wrap items-center justify-end gap-2 md:w-auto">
                   {o.presentation?.lookup_asin && <Link className="rounded px-2 py-1 text-sm text-primary-700 hover:bg-primary-50"
                     href={`/opportunities/${o.opportunity_id}?workspace=references&anchor=opportunity-feedback&review_asin=${encodeURIComponent(o.presentation.lookup_asin)}`}>看官方评论</Link>}
                   {!cover && o.presentation?.lookup_asin && <Link className="rounded px-2 py-1 text-sm text-primary-700 hover:bg-primary-50"
@@ -243,6 +271,13 @@ export default function Opportunities() {
                   <MoveToTrashButton kind="opportunities" id={o.opportunity_id} revision={o.revision} name={title}
                     onMoved={() => setItems((current) => current?.filter((item) => item.opportunity_id !== o.opportunity_id) ?? [])} />
                 </div>
+                {others.length>0 && <details className="w-full rounded-md bg-slate-50 px-3 py-2 text-sm">
+                  <summary className="cursor-pointer font-medium text-teal-800">同组还有 {others.length} 条研究</summary>
+                  {others.map(row=><Link key={row.opportunity_id} href={opportunityNextHref(row,sourceQuery)} className="mt-2 block break-words border-t pt-2">
+                    {row.presentation?.name_zh||row.keyword} · {row.keyword} · {followStatuses[(row.follow_up?.status||"pending_review") as keyof typeof followStatuses]}
+                    <span className="ml-2 text-xs text-slate-600">{row.readiness?.next_action} →</span>
+                  </Link>)}
+                </details>}
               </div>;
             })}
           </div>

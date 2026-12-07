@@ -7,6 +7,8 @@ import { journeyToolHref, opportunityLocationHref, opportunityNextHref, resolveO
 import { sameOpportunityScope } from "@/lib/opportunityScope";
 import { referencePackage } from "@/lib/multiKeywordScreen";
 import { resolveOfficialTopicObservedAt } from "@/lib/officialTopicGroups";
+import OpportunityChecks from "@/components/candidate/OpportunityChecks";
+import OpportunityFollowUp from "@/components/candidate/OpportunityFollowUp";
 import OpportunityConcept from "@/components/candidate/OpportunityConcept";
 import { opportunitySupplierHref } from "@/lib/journeyNavigation";
 import OpportunityProfitScreen from "@/components/candidate/OpportunityProfitScreen";
@@ -687,6 +689,9 @@ export default function OpportunityDetail() {
         <p className="mt-2">保留原始记录。请在对应步骤核对商品、补录需求或添加新报价。</p>
       </details>}
       {o.decision_analysis && <OpportunityDecision decision={o.decision_analysis} onNext={openOpportunityNextStep} />}
+      {o.decision_analysis && <OpportunityChecks value={o} />}
+      {o.follow_up && <OpportunityFollowUp key={opId} value={o.follow_up} history={o.decision_history || []}
+        busy={busy || reuseBusy || conflict} save={async data=>Boolean(await write("/follow-up", data))}/>}
       {o.recommendation_reason && <section aria-label="推荐理由" className="mt-3 rounded-lg border border-slate-200 px-4 py-3">
         <h2 className="text-sm font-semibold">推荐理由</h2>
         <p className="mt-1 whitespace-pre-wrap break-words text-sm text-slate-700">{o.recommendation_reason}</p>

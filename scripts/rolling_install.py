@@ -40,7 +40,7 @@ def prepare(args):
             for rel in ("backend/data","backend/.env","data"):
                 if not (getattr(args,slot)/rel).samefile(root/rel):
                     raise SystemExit("Release does not use the production store")
-        from urllib.parse import urlsplit, urlunsplit
+        from urllib.parse import urlsplit
         redis = urlsplit(env["REDIS_URL"])
         if redis.scheme != "unix" or redis.query != "db=0":
             raise SystemExit("Use the private ProductScout Redis socket")
@@ -48,7 +48,7 @@ def prepare(args):
             if key not in {"PATH","NEXT_TELEMETRY_DISABLED","SCOUT_CONTROL","PYTHONDONTWRITEBYTECODE","PRODUCTSCOUT_LAUNCHD","PRODUCTSCOUT_EXPECTED_WORKSPACE"}:
                 env.pop(key)
         env.update(DATABASE_URL="sqlite+aiosqlite:///"+str(root/"backend/product_scout.db"),
-                   REDIS_URL=urlunsplit(redis._replace(query="db=5")), S1688_REDIS_URL=urlunsplit(redis._replace(query="db=6")),
+                   REDIS_URL="unix://"+redis.path+"?db=5", S1688_REDIS_URL="unix://"+redis.path+"?db=6",
                    S1688_SCRAPER_URL="http://127.0.0.1:8102", S1688_CRAWL_DB_PATH=str(root/"scraper.sqlite3"),
                    PRODUCTSCOUT_SCRAPER_ROOT=str(args.scraper_root.resolve(strict=True)),
                    CORS_ORIGINS=json.dumps(["http://127.0.0.1:3100","http://localhost:3100"]))

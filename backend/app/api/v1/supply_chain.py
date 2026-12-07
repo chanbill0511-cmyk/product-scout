@@ -515,6 +515,23 @@ def build_1688_snapshot_payload(
     return payload
 
 
+def _search_reply(response: Response | None, **payload):
+    """Keep the same machine-readable error for API and browser clients."""
+    if payload.get("success") is False:
+        code = payload.get("error")
+        if response is not None:
+            if code in {"INTEGRATION_DISABLED", "SCRAPER_DISABLED", "AUTH_REQUIRED", "SCRAPER_BLOCKED"}:
+                response.status_code = 423
+            elif code in {"PAGE_BUDGET_EXCEEDED","TASK_PAGE_LIMIT","LISTING_PAGE_LIMIT","RATE_LIMITED"}:
+                response.status_code = 429
+            elif code in {"SCRAPER_EMPTY_RESULT","SCRAPER_LOW_QUALITY","SCRAPER_CACHE_UNUSABLE"}:
+                response.status_code = 502
+            else:
+                response.status_code = 503
+        payload.setdefault("source","missing")
+    return APIResponse(**payload)
+
+
 @router.get("/search/1688")
 async def search_1688(
     keyword: Annotated[str, Query(..., min_length=1, description="搜索关键词")],
@@ -527,6 +544,7 @@ async def search_1688(
     prov: Annotated[Optional[str], Query(description="省份")] = None,
     city: Annotated[Optional[str], Query(description="城市")] = None,
     sort: Annotated[Optional[str], Query(description="排序: default/sales/price_asc")] = None,
+    response: Response = None,
 ):
     """搜索 1688 供应商 — 支持筛选参数"""
     filters = _build_filter_dict(price_min, price_max, net_type, tags, prov, city, sort)
@@ -536,13 +554,13 @@ async def search_1688(
     previous = normalize_supplier_search_payload(cached, "1688") if cached else None
     if previous and (previous.get("source") != "1688" or not previous.get("results")):
         if not force_refresh:
-            return APIResponse(success=False, error="SCRAPER_CACHE_UNUSABLE", source=previous["source"],
+            return _search_reply(response, success=False, error="SCRAPER_CACHE_UNUSABLE", source=previous["source"],
                                cache_hit=True, data=previous, data_timestamp=previous.get("captured_at"),
                                message="历史记录仅供查看，请重新采集")
         previous = None
     if previous and not force_refresh:
         previous["crawl_status"] = normalize_crawl_status(previous, "1688", {"cache_hit": True})
-        return APIResponse(data=previous, source="1688", cache_hit=True, data_timestamp=previous.get("captured_at"))
+        return _search_reply(response, data=previous, source="1688", cache_hit=True, data_timestamp=previous.get("captured_at"))
 
     result = await supply_service.search_1688(keyword, filters=filters, force_refresh=force_refresh)
     result = normalize_supplier_search_payload(result, "1688")
@@ -555,10 +573,10 @@ async def search_1688(
                 }),
             }
         error = result["crawl_status"].get("error") or ("SCRAPER_EMPTY_RESULT" if not result["results"] else "SCRAPER_LOW_QUALITY")
-        return APIResponse(success=False, error=str(error), source=result["source"], data=result,
+        return _search_reply(response, success=False, error=str(error), source=result["source"], data=result,
                            message="1688 本次未取得可用结果，历史记录未被覆盖")
     await cache.set_supplier(cache_key, result)
-    return APIResponse(data=result, source=result["source"],
+    return _search_reply(response, data=result, source=result["source"],
                        cache_hit=result["crawl_status"]["cache_hit"], data_timestamp=result.get("captured_at"))
 
 
@@ -662,7 +680,7 @@ async def get_1688_search_history(task_id: str):
 
 
 @router.post("/search/1688-task")
-async def submit_1688_search_task(request: CrawlSearchRequest):
+async def submit_1688_search_task(request: CrawlSearchRequest, response: Response = None):
     """提交 1688 异步采集任务 — 前端优先使用，避免同步等待爬虫。"""
     from app.integrations.scraper_1688_client import scraper_1688
 
@@ -670,10 +688,10 @@ async def submit_1688_search_task(request: CrawlSearchRequest):
         try:
             integration_runtime.check_enabled(SCRAPER_1688)
         except RuntimeDenied as exc:
-            return _scraper_denied(exc)
+            return _search_reply(response, **_scraper_denied(exc).model_dump())
     service = await _ensure_scraper_service(scraper_1688)
     if not service.get("ready"):
-        return APIResponse(
+        return _search_reply(response,
             success=False,
             error="SCRAPER_UNAVAILABLE",
             message=service.get("message") or "1688 数据服务按需启动失败",
@@ -691,7 +709,7 @@ async def submit_1688_search_task(request: CrawlSearchRequest):
             and _same_crawl_request(latest_run, request)
             and (((latest or {}).get("result") or {}).get("quality") or {}).get("pipeline_version") == "independent_search.v1"
         ):
-            return APIResponse(
+            return _search_reply(response,
                 data={
                     **latest_run,
                     "reused": True,
@@ -719,18 +737,18 @@ async def submit_1688_search_task(request: CrawlSearchRequest):
             max_pages=request.max_pages, target_results=request.target_results,
         )
     except RuntimeDenied as exc:
-        return _scraper_denied(exc, service)
+        return _search_reply(response, **_scraper_denied(exc, service).model_dump())
     if not task:
-        return APIResponse(
+        return _search_reply(response,
             success=False,
             error="TASK_SUBMIT_FAILED",
             message="1688 采集任务提交失败，请检查爬虫服务日志",
         )
 
     if not task.get("task_id") or task.get("status") in {"failed", "error", "cancelled", "interrupted", "partial"}:
-        return APIResponse(success=False, error=task.get("error_category") or "TASK_SUBMIT_FAILED",
+        return _search_reply(response, success=False, error=task.get("error_category") or "TASK_SUBMIT_FAILED",
                            source="missing", data=task, message="1688 任务未能正常启动，历史记录已保留")
-    return APIResponse(data=task, source="real", message="采集任务已提交")
+    return _search_reply(response, data=task, source="real", message="采集任务已提交")
 
 
 @router.post("/enrich/1688-task")
@@ -957,7 +975,7 @@ async def scraper_detail_reset():
 
 
 @router.post("/scraper-service/start")
-async def start_scraper_service():
+async def start_scraper_service(response: Response = None):
     """显式启动本地数据服务；不打开浏览器或启用采集策略。"""
     from app.integrations.scraper_1688_client import scraper_1688
 
@@ -966,7 +984,7 @@ async def start_scraper_service():
     else:
         service = await _ensure_scraper_service(scraper_1688)
     ready = service["ready"]
-    return APIResponse(
+    return _search_reply(response,
         success=ready, error=None if ready else "SCRAPER_SERVICE_UNAVAILABLE", message=service["message"],
         data=_scraper_state(service), source="real" if ready else "missing",
     )
@@ -987,7 +1005,7 @@ async def _read_scraper_runtime(scraper_1688) -> dict:
 
 
 @router.post("/scraper-restart")
-async def scraper_restart():
+async def scraper_restart(response: Response = None):
     """校验两层运行许可，显式准备固定 Chrome 并让采集器连接。"""
     from app.integrations.scraper_1688_client import scraper_1688
 
@@ -1012,7 +1030,7 @@ async def scraper_restart():
                 raise RuntimeDenied("PAGE_BUDGET_EXCEEDED", "采集器 UTC 当日导航页额度不足，请核对运行设置", 429)
             browser = await asyncio.to_thread(_ensure_persistent_cdp_browser)
             if not browser.get("ready"):
-                return APIResponse(
+                return _search_reply(response,
                     success=False, error="PERSISTENT_BROWSER_UNAVAILABLE", message=browser["message"],
                     data=_scraper_state(service, browser_ready=False), source="missing",
                 )
@@ -1021,9 +1039,9 @@ async def scraper_restart():
             except asyncio.TimeoutError:
                 result = None
     except RuntimeDenied as exc:
-        return _scraper_denied(exc, service)
+        return _search_reply(response, **_scraper_denied(exc, service).model_dump())
     ready = (result or {}).get("browser_ready") is True
-    return APIResponse(
+    return _search_reply(response,
         success=ready, error=None if ready else "SCRAPER_BROWSER_UNAVAILABLE",
         message="采集器已连接固定 Chrome 会话" if ready else "固定 Chrome 已准备，但采集器未能连接。请查看采集器状态后重试",
         data={**_scraper_state(service, browser_ready=ready), "browser_started": bool(browser.get("started"))},

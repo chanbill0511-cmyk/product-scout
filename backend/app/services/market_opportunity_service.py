@@ -14,6 +14,7 @@ import uuid
 from urllib.parse import urlsplit
 from app.core.selection_db import PURGED_SELECTION, SelectionDB, RevisionConflict, SelectionDatabaseError
 from app.services.opportunity_decision import build_opportunity_decision
+from app.services.opportunity_follow_up import FollowUpWrite, defaults, elapsed_changes, record_system, record_written_state
 from app.services.opportunity_concept_analysis import build_feedback_hypotheses
 
 from app.services.product_presentation import opportunity_presentation, reference_images
@@ -191,6 +192,7 @@ def opportunity_from_document(document, *, include_decision=True, include_next_s
     for ref in value["references"]:
         ref["comparison_group"] = grouping(attributes(ref.get("title") or (ref.get("search_observations") or [{}])[-1].get("title")))
     value.update(revision=document.revision, created_at=document.created_at, updated_at=document.updated_at)
+    defaults(value, document.created_at)
     scope = opportunity_research_scope(value)
     references = [item for item in value.get("references", []) if item.get("scope") == scope]
     selected = [item for item in references if item.get("role") != "excluded"]
@@ -247,6 +249,7 @@ def opportunity_from_document(document, *, include_decision=True, include_next_s
         decision = build_opportunity_decision(value, now=now)
         value["decision_next_step"] = decision["next_step"]
     if include_decision:
+        elapsed_changes(value, now)
         value["profit_screen_views"] = {key: profit_screen_summary(active_profit_screen(value, None if key == "draft" else key))
                                        for key in value.get("profit_screens", {})}
         value["presentation"]["reference_images"] = images
@@ -358,6 +361,7 @@ class MarketOpportunityStore:
             if payload.get("selection"):
                 self._seed_discovery(tx, data, payload["selection"], request_id, now,
                                      discovery_owner=discovery_owner, queue=queue, page_observation=payload.get("page_observation"))
+            record_written_state(data, 1, now, now, "create")
             row = tx.insert(OPPORTUNITIES, identity, data, created_at=now)
             request = {"opportunity_id": identity, "operation": "create",
                        "request_id": request_id, "signature": signature, "input": payload}
@@ -382,15 +386,39 @@ class MarketOpportunityStore:
             if document.revision != expected_revision:
                 raise RevisionConflict(expected_revision, document.revision)
             value = opportunity_from_document(document, include_decision=False)
+            observed_at = datetime.now(timezone.utc)
+            elapsed_changes(value, observed_at)
+            if not value["decision_history"]:
+                record_system(value, build_opportunity_decision(value, now=observed_at), observed_at.isoformat(),
+                              document.revision, "legacy_baseline")
             entity_id, changed = change(value, payload, tx)
+            row = document
             now = _now()
-            row = tx.replace(OPPORTUNITIES, opportunity_id, opportunity_storage_payload(value),
-                             expected_revision=document.revision, updated_at=now) if changed else document
+            if changed:
+                stored = opportunity_storage_payload(value)
+                record_written_state(stored, document.revision + 1, document.created_at, now, operation)
+                row = tx.replace(OPPORTUNITIES, opportunity_id, stored, expected_revision=document.revision, updated_at=now)
             if request_key:
                 tx.insert(OPPORTUNITY_REQUESTS, request_key, {"opportunity_id": opportunity_id, "operation": operation,
                     "request_id": request_id, "signature": signature, "input": payload,
                     "based_on_revision": expected_revision, "entity_id": entity_id}, created_at=now)
             return {"opportunity": opportunity_from_document(row), "reused": not changed, "entity_id": entity_id}
+
+    def follow_up(self, opportunity_id, payload, *, expected_revision, request_id):
+        data = FollowUpWrite(**{**payload, "request_id":request_id}).model_dump(exclude={"request_id"})
+
+        def change(value, submitted, _tx):
+            previous = value["follow_up"]
+            now = _now()
+            event_id = str(uuid.uuid4())
+            value["decision_history"].append({
+                "kind": "manual", "event_id": event_id, "status": submitted["status"],
+                "previous_status": previous["status"], "reason": submitted["reason"], "at": now,
+                "revision": value["revision"]+1, "trigger": "follow_up",
+            })
+            value["follow_up"] = {**submitted, "updated_at": now}
+            return event_id, True
+        return self._change(opportunity_id, expected_revision, "follow_up", data, change, request_id=request_id)
 
     def update(self, opportunity_id, payload, *, expected_revision):
         def change(value, patch, _tx):

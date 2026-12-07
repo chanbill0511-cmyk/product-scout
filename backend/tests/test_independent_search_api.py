@@ -161,3 +161,27 @@ def test_currency_cannot_be_inferred_from_a_number_or_historical_default(price, 
     assert payload["results"][0]["price_rmb"] is None
     assert payload["avg_price_rmb"] is None
     assert payload["results"][0]["price_currency"] != "CNY"
+
+
+@pytest.mark.asyncio
+async def test_http_status_distinguishes_unavailable_from_empty_and_quota(monkeypatch):
+    async def offline(*args,**kwargs):
+        return {"source":"missing","results":[],"crawl_status":{"status":"failed","error":"SCRAPER_UNAVAILABLE"}}
+    async def missing(*args,**kwargs):
+        return None
+    async def down(*args,**kwargs):
+        return {"ready":False,"message":"offline"}
+    monkeypatch.setattr(supply_chain.cache,"get_supplier",missing)
+    monkeypatch.setattr(supply_chain.supply_service,"search_1688",offline)
+    monkeypatch.setattr(supply_chain,"_ensure_scraper_service",down)
+    from app.main import app
+    import httpx
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as c:
+        path="/api/v1/supply-chain/search/1688"
+        for r in [await c.get(path,params={"keyword":"桌下理线槽"}),await c.post(path+"-task",json={"keyword":"桌下理线槽"})]:
+            assert r.status_code==503 and r.json()["error"]=="SCRAPER_UNAVAILABLE" and not r.json()["success"]
+        for code,status in [("PAGE_BUDGET_EXCEEDED",429),("SCRAPER_DISABLED",423)]:
+            async def denied(*args,**kwargs):
+                return {"source":"missing","results":[],"crawl_status":{"status":"failed","error":code}}
+            monkeypatch.setattr(supply_chain.supply_service,"search_1688",denied)
+            assert (await c.get(path,params={"keyword":"桌下理线槽"})).status_code==status

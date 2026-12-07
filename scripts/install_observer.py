@@ -4,6 +4,7 @@ import plistlib
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
 root = Path(os.environ["SCOUT_CONTROL"])
 if root.is_symlink():
@@ -49,6 +50,18 @@ def replace(dest, content):
             tmp.unlink(missing_ok=True)
 
 
+def bootstrap():
+    # launchd may still be releasing the previous registration after bootout.
+    for attempt in range(12):
+        try:
+            subprocess.run(["launchctl","bootstrap",domain,str(agent)],check=True,capture_output=True)
+            return
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != 5 or attempt == 11:
+                raise
+            time.sleep(.25)
+
+
 service = domain + "/" + label
 loaded = subprocess.run(["launchctl", "print", service], capture_output=True).returncode == 0
 if loaded and old is None:
@@ -63,9 +76,9 @@ else:
     if loaded:
         subprocess.run(["launchctl", "bootout", service], check=True)
     try:
-        subprocess.run(["launchctl", "bootstrap", domain, str(agent)], check=True)
+        bootstrap()
     except subprocess.CalledProcessError:
         if loaded:
             replace(agent, old)
-            subprocess.run(["launchctl", "bootstrap", domain, str(agent)], check=True)
+            bootstrap()
         raise
