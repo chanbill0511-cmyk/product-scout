@@ -1,0 +1,247 @@
+diff --git a/app/models/schemas.py b/app/models/schemas.py
+index ed2b8e8daebd74afa8d8f6a2d1fc0681cca2d549..9dc514ea2dce809f943698c01a6395b8b8e8f4b6 100644
+--- a/app/models/schemas.py
++++ b/app/models/schemas.py
+@@ -44,7 +44,8 @@ class SupplierDetailRequest(BaseModel):
+ class PriceRange(BaseModel):
+     min: Optional[float] = None
+     max: Optional[float] = None
+-    unit: str = "元"
++    unit: str = ""
++    currency: Optional[str] = None
+
+
+ class SupplierBrief(BaseModel):
+diff --git a/app/scraper/collect.py b/app/scraper/collect.py
+index 1460082d1bdb02ac4ced28b438d4100e61f7c099..ac621ee197f65d3e8fe6c4b0d9a1ab5ef782ee6b 100644
+--- a/app/scraper/collect.py
++++ b/app/scraper/collect.py
+@@ -16,9 +16,10 @@ from typing import Any, Dict, List, Optional, Tuple
+
+ from playwright.async_api import Error as PlaywrightError
+
+-from app.models.schemas import PriceRange, ProductCard, SupplierBrief
++from app.models.schemas import ProductCard, SupplierBrief
+ from app.scraper.parse_search import (
+     _extract_offer_id_from_text,
++    _listing_range,
+     _normalize_image_url,
+     _safe_float,
+     normalize_search_query,
+@@ -1152,7 +1153,8 @@ async def _parse_single_card(card, fallback_offer_id: str = "") -> Optional[Prod
+             offer_id=offer_id,
+             title=title,
+             image_url=_normalize_image_url(img_url),
+-            price_range=PriceRange(min=price_min, max=price_max, unit="元"),
++            price_range=_listing_range(price_min, price_max,
++                                       await _safe_inner_text(price_row) if await price_row.count() else ""),
+             moq=moq,
+             sales_volume=sales_volume,
+             sales_amount=sales_amount,
+diff --git a/app/scraper/parse_search.py b/app/scraper/parse_search.py
+index 63434a3cbf2c8027b4dba3e56f8c2057257dfaee..0f692fe33fcdd45127ca9b7f04c058f5f2bf44c6 100644
+--- a/app/scraper/parse_search.py
++++ b/app/scraper/parse_search.py
+@@ -170,6 +170,28 @@ def _as_bool(value: Any) -> bool:
+     return str(value).strip().lower() in {"true", "1", "yes", "y"}
+
+
++def _price_currency(*values):
++    """Only a price-local currency marker counts. Shipping descriptions do not."""
++    text = unicodedata.normalize("NFKC", " ".join(str(v or "") for v in values)).upper()
++    if re.search(r"R\s*\$|\bBRL\b", text):
++        return "BRL"
++    if re.search(r"\$|USD|EUR|€|GBP|£|JPY|円|HKD|AUD|CAD", text):
++        return None
++    return "CNY" if re.search(r"¥|CNY|RMB|人民币|^元$", text.strip()) else None
++
++
++def _listing_range(low, high, *markers):
++    currency = _price_currency(*markers)
++    return PriceRange(min=low, max=high, currency=currency,
++                      unit={"CNY": "元", "BRL": "R$"}.get(currency, ""))
++
++
++def _price_markers(item, info):
++    return [obj.get(key) for obj in (item, info) for key in (
++        "currency", "currencyCode", "currencySymbol", "priceCurrency", "priceSymbol",
++    )] + [info.get("price"), info.get("minPrice"), info.get("maxPrice")]
++
++
+ def _offer_price(offer: Dict[str, Any]) -> Tuple[Optional[float], Optional[float]]:
+     """接口给的是结构化价格：price="5.28"，必要时用 priceInteger + priceDecimal 拼。"""
+     info = offer.get("priceInfo") or {}
+@@ -267,7 +289,7 @@ def parse_offer_products(raw: RawPage) -> List[ProductCard]:
+                     offer_id=offer_id,
+                     title=title,
+                     image_url=_offer_image(offer),
+-                    price_range=PriceRange(min=price_min, max=price_max, unit="元"),
++                    price_range=_listing_range(price_min, price_max, *_price_markers(offer, offer.get("priceInfo") or {})),
+                     sales_volume=_offer_sales(offer),
+                     repurchase_rate=_offer_repurchase(offer),
+                     supplier=SupplierBrief(
+@@ -355,16 +377,10 @@ def _parse_json_data(data: dict) -> list[ProductCard]:
+                         offer_id=str(item.get("offerId") or ""),
+                         title=item.get("subject", item.get("title", "")),
+                         image_url=_offer_image(item),
+-                        price_range=PriceRange(
+-                            min=_safe_float(
+-                                price_info.get("minPrice")
+-                                or price_info.get("beginAmount")
+-                            ),
+-                            max=_safe_float(
+-                                price_info.get("maxPrice")
+-                                or price_info.get("endAmount")
+-                            ),
+-                            unit="元",
++                        price_range=_listing_range(
++                            _safe_float(price_info.get("minPrice")),
++                            _safe_float(price_info.get("maxPrice")),
++                            *_price_markers(item, price_info),
+                         ),
+                         moq=_safe_int(
+                             price_info.get(
+@@ -455,7 +471,7 @@ def product_dedupe_key(product: ProductCard) -> str:
+
+
+ def build_price_stats(products: list[ProductCard]) -> dict:
+-    prices = [p.price_range.min for p in products if p.price_range.min]
++    prices = [p.price_range.min for p in products if p.price_range.min and p.price_range.currency == "CNY"]
+     if not prices:
+         return {}
+     return {
+@@ -501,10 +517,18 @@ def merge_fallback_products(primary: list[ProductCard], fallback: list[ProductCa
+             product.moq = other.moq
+         if (product.sales_volume is None or product.sales_volume <= 0) and other.sales_volume:
+             product.sales_volume = other.sales_volume
+-        if not product.price_range.min and other.price_range.min:
+-            product.price_range.min = other.price_range.min
+-        if not product.price_range.max and other.price_range.max:
+-            product.price_range.max = other.price_range.max
++        if not product.price_range.min and not product.price_range.max and not product.price_range.currency:
++            product.price_range = other.price_range.model_copy()
++        elif product.price_range.currency == other.price_range.currency:
++            if not product.price_range.min and other.price_range.min:
++                product.price_range.min = other.price_range.min
++            if not product.price_range.max and other.price_range.max:
++                product.price_range.max = other.price_range.max
++        elif other.price_range.currency and product.price_range.currency:
++            product.price_range = PriceRange()
++        elif (other.price_range.currency == "CNY" and other.price_range.min
++              and product.price_range.min == other.price_range.min):
++            product.price_range = other.price_range.model_copy()
+
+         supplier = product.supplier or SupplierBrief()
+         other_supplier = other.supplier or SupplierBrief()
+@@ -642,7 +666,7 @@ def _product_from_raw_dom_card(item: dict) -> Optional[ProductCard]:
+             offer_id=offer_id,
+             title=title,
+             image_url=_normalize_image_url(item.get("image_url") or ""),
+-            price_range=PriceRange(min=price_min, max=price_max, unit="元"),
++            price_range=_listing_range(price_min, price_max, price_text),
+             moq=moq,
+             sales_volume=sales_volume,
+             sales_amount=None,
+@@ -892,7 +916,8 @@ def apply_product_detail_enrichment(product: ProductCard, detail) -> None:
+
+     if detail.price_tiers:
+         product.price_tiers = detail.price_tiers
+-        valid_prices = [tier.unit_price for tier in detail.price_tiers if tier.unit_price > 0]
++        valid_prices = [tier.unit_price for tier in detail.price_tiers if tier.unit_price > 0
++                        and getattr(tier, "currency", None) == product.price_range.currency]
+         if valid_prices:
+             if not product.price_range.min:
+                 product.price_range.min = min(valid_prices)
+diff --git a/app/scraper/search.py b/app/scraper/search.py
+index cd92f6be17229bbda1e349ac8c366fac9e1a2c78..a57c96d970e62eb88ad5dd0587dad713f8054215 100644
+--- a/app/scraper/search.py
++++ b/app/scraper/search.py
+@@ -192,7 +192,7 @@ async def search_products(
+             )
+
+         # 价格统计
+-        prices = [p.price_range.min for p in paginated if p.price_range.min]
++        prices = [p.price_range.min for p in paginated if p.price_range.min and p.price_range.currency == "CNY"]
+         price_stats = {}
+         if prices:
+             price_stats = {
+diff --git a/app/services/snapshot_diff.py b/app/services/snapshot_diff.py
+index dce287f483859cf4e120fd7618d3b318fc09dcf3..b04d8343d4ef4e41db8dbc38415e5751df2dde0f 100644
+--- a/app/services/snapshot_diff.py
++++ b/app/services/snapshot_diff.py
+@@ -70,6 +70,7 @@ def build_snapshot_diff(current: SearchResponse, previous_run: Optional[dict]) -
+     )
+     return {
+         "has_previous": True,
++        "price_currency": "CNY",
+         "previous_task_id": previous_run.get("task_id"),
+         "previous_finished_at": previous_run.get("finished_at") or previous_run.get("updated_at"),
+         "current_total": len(current_map),
+@@ -142,7 +143,7 @@ def _change_payload(
+
+
+ def _price(product: Optional[ProductCard]) -> Optional[float]:
+-    if not product or product.price_range.min is None:
++    if not product or product.price_range.currency != "CNY" or product.price_range.min is None:
+         return None
+     try:
+         value = float(product.price_range.min)
+diff --git a/tests/test_queue_quality.py b/tests/test_queue_quality.py
+index bb7730ba027f896d5a1e86d0340fa5ca757889ff..ab5702ee9a95f8d061675661d7ad8c39cb77137c 100644
+--- a/tests/test_queue_quality.py
++++ b/tests/test_queue_quality.py
+@@ -241,7 +241,7 @@ class CrawlQueueTests(unittest.IsolatedAsyncioTestCase):
+                     ProductCard(
+                         offer_id="stable",
+                         title="旧款化妆包",
+-                        price_range=PriceRange(min=10, max=12),
++                        price_range=PriceRange(min=10, max=12, currency="CNY"),
+                         moq=100,
+                         supplier=SupplierBrief(name="义乌箱包厂"),
+                         product_url="https://detail.1688.com/offer/stable.html",
+@@ -264,7 +264,7 @@ class CrawlQueueTests(unittest.IsolatedAsyncioTestCase):
+                     ProductCard(
+                         offer_id="stable",
+                         title="旧款化妆包",
+-                        price_range=PriceRange(min=8, max=10),
++                        price_range=PriceRange(min=8, max=10, currency="CNY"),
+                         moq=100,
+                         supplier=SupplierBrief(name="义乌箱包厂"),
+                         product_url="https://detail.1688.com/offer/stable.html",
+diff --git a/tests/test_search_parse.py b/tests/test_search_parse.py
+index 65ea4877a58b412407ef9dbea30812298469dec2..00a154dfaef9b23244f17d05573328afd610a730 100644
+--- a/tests/test_search_parse.py
++++ b/tests/test_search_parse.py
+@@ -383,3 +383,32 @@ def test_parse_layer_imports_no_browser_stack():
+     assert not any("playwright" in m for m in modules), modules
+     assert "app.scraper.engine" not in modules, modules
+     assert not any(isinstance(n, ast.AsyncFunctionDef) for n in ast.walk(tree)), "解析层应保持同步纯函数"
++
++
++@pytest.mark.parametrize("text,currency", [("R$ 12,80", "BRL"), ("R$ 12 / ¥ 8", "BRL"),
++                                           ("12.80", None), ("￥ 12.8", "CNY"), ("USD 12.80", None)])
++def test_dom_currency_requires_price_local_evidence(text, currency):
++    product = _product_from_raw_dom_card({"title": "理线槽", "price_text": text, "all_text": text})
++    assert product.price_range.currency == currency
++    assert (product.price_range.unit == "元") is (currency == "CNY")
++
++
++@pytest.mark.parametrize("info,currency", [({"price": "12", "priceDescription": "运费5元"}, None),
++                                           ({"price": "12", "currencySymbol": "R$"}, "BRL"),
++                                           ({"price": "12", "currency": "CNY"}, "CNY")])
++def test_structured_price_does_not_imply_yuan(info, currency):
++    from app.scraper.parse_search import parse_offer_products
++    page = RawPage(url="https://s.1688.com/", status=200, html="", offers=[{"offerId":"123456","title":"理线槽","priceInfo":info}])
++    price = parse_offer_products(page)[0].price_range
++    assert price.currency == currency
++    assert (price.unit == "元") is (currency == "CNY")
++
++
++def test_snapshot_changes_exclude_unknown_and_brazilian_prices():
++    from app.services.snapshot_diff import _detect_product_changes
++    from app.scraper.parse_search import build_price_stats
++    observed = ProductCard(price_range=PriceRange(min=8, currency="CNY"))
++    for code in (None, "BRL"):
++        other = ProductCard(price_range=PriceRange(min=20, currency=code))
++        assert not _detect_product_changes(other, observed)
++        assert build_price_stats([observed, other])["avg"] == 8

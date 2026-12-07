@@ -34,13 +34,15 @@ async def test_local_service_only_boots_once_when_two_requests_arrive_cold(start
         configured = release / "1688-scraper"
         configured.symlink_to(directory, target_is_directory=True)
     monkeypatch.setattr(supply_chain, "SCRAPER_DIR", configured)
+    port = 8102 if pinned_release else 8002
+    monkeypatch.setenv("S1688_CRAWL_DB_PATH", str(tmp_path / "isolated.sqlite3"))
     processes = []
     probing_after_start = asyncio.Event()
     release_health = asyncio.Event()
     second_probe = asyncio.Event()
 
     class Scraper:
-        base_url = "http://127.0.0.1:8002"
+        base_url = f"http://127.0.0.1:{port}"
 
         async def refresh_availability(self):
             if not processes:
@@ -64,10 +66,12 @@ async def test_local_service_only_boots_once_when_two_requests_arrive_cold(start
             return None
 
         def connect_ex(self, address):
-            assert address == ("127.0.0.1", 8002)
+            assert address == ("127.0.0.1", port)
             return 1
 
     def spawn(arguments, **kwargs):
+        assert kwargs["env"]["S1688_CRAWL_DB_PATH"] == str(tmp_path / "isolated.sqlite3")
+        assert kwargs["env"]["S1688_PORT"] == arguments[arguments.index("--port") + 1] == str(port)
         assert arguments[1:4] == ["-m", "uvicorn", "app.main:app"]
         assert kwargs["env"]["S1688_CDP_URL"] == "http://127.0.0.1:9222"
         assert kwargs["stdout"].name == str(tmp_path / "product-scout" / "scraper.log")

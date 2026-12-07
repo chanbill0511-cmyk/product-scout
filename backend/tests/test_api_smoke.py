@@ -81,6 +81,7 @@ async def test_core_candidate_and_profit_api_smoke(tmp_path, monkeypatch):
                 "match_confirmed": True,
                 "quoted_price": 5.2,
                 "quote_currency": "CNY",
+                "sku_id": "fixture-SKU", "quantity_min": 100, "freight_terms": "excluded", "quote_source": "supplier_written",
                 "quote_reference": "Supplier written quote A-1",
                 "quoted_at": datetime.now(timezone.utc).isoformat(),
                 "variant": "Black model with retail box",

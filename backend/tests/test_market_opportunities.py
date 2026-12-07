@@ -33,12 +33,12 @@ def _match(store, value, *, request_id="match-1", status="confirmed"):
     return store.add_sourcing_match(value["opportunity_id"], {
         "concept_version_id": value["concepts"][0]["current_version_id"],
         "source": {"kind": "OFFER_URL", "url": "https://detail.1688.com/offer/12345678.html?tracking=discard"},
-        "supplier_name": "Factory fixture", "match_status": status, "match_reason": "已核对每套两件规格",
+        "supplier_name": "Factory fixture", "verified_attributes": ["purpose","form","material","size","bundle"], "match_status": status, "match_reason": "已核对每套两件规格",
     }, expected_revision=value["revision"], request_id=request_id)["opportunity"]
 
 
 def _quote(units=2):
-    return {"supplier_name": "Factory fixture", "quoted_price": 12.0, "quote_currency": "CNY", "moq": 100,
+    return {"supplier_name": "Factory fixture", "quoted_price": 12.0, "quote_currency": "CNY", "moq": 100, "sku_id": "pair-a", "freight_terms": "excluded", "quote_source": "supplier_written",
             "quantity_min": 100, "quantity_max": 199, "match_confirmed": True,
             "quoted_at": datetime.now(timezone.utc).isoformat(), "quote_reference": "Supplier written quotation fixture",
             "reason": "Written price for selected sales package", "quote_sales_unit": {"label": "一套", "units_per_sale": units}}
@@ -344,7 +344,7 @@ async def test_capture_match_validates_real_history_before_transaction_and_repla
                     "selected_offer_id": "12345678", "enrichment_section": "detail"},
                     "result": {"source": "real", "captured_at": "2026-12-03T13:13:33Z", "products": [{
                     "offer_id": "12345678", "supplier": {"name": "Fixture supplier"},
-                    "price_range": {"min": 10.2, "max": 10.2, "unit": "元"}, "moq": 1,
+                    "price_range": {"min": 10.2, "max": 10.2, "unit": "元", "currency":"CNY"}, "moq": 1,
                     "quote_evidence": {"source": "sku_dom", "moq_explicit": True}}]}}
         return {"run": {"task_id": task_id, "status": "succeeded"},
                 "result": {"source": "real", "products": [{"offer_id": "12345678", "title": "Actual fixture offer"}]}}
@@ -417,7 +417,7 @@ def test_listing_price_does_not_override_selected_sku_and_detail_time():
     from app.services.sourcing_detail_observation import detail_observation
     run = dict(task_id="detail", source_task_id="list", selected_offer_id="12345",
                enrichment_section="detail", task_type="enrich", status="succeeded")
-    offer = dict(offer_id="12345", price_range=dict(min=4.38, max=4.38, unit="元"), moq=1,
+    offer = dict(offer_id="12345", price_range=dict(min=4.38, max=4.38, unit="元", currency="CNY"), moq=1,
                  detail_enrichment=dict(observed_at="2026-12-06T12:01:00Z", source_task_id="list"),
                  quote_evidence=dict(status="listing_only", source="sku_dom", moq_explicit=True))
     result = dict(source="1688", products=[offer], captured_at="2026-12-06T12:00:00Z")

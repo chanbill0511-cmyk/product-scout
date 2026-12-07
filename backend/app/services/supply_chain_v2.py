@@ -44,6 +44,7 @@ class SupplyChainServiceV2(BaseSupplyService):
         suppliers = [
             {
                 "name": s.name, "price_range_rmb": [s.price_min, s.price_max],
+                "price_currency": s.price_unit or None,
                 "price_rmb": s.price_min,  # v4.9: 兼容前端 SupplierCard
                 "moq": s.moq, "rating": s.rating,
                 "monthly_sales": None, "location": s.location,
@@ -51,8 +52,12 @@ class SupplyChainServiceV2(BaseSupplyService):
                 "sales_volume": s.sales_volume,
                 "sales_volume_basis": "unspecified" if s.sales_volume is not None else None,
                 "field_evidence": {
-                    "price_rmb": field_evidence(s.price_min, source_type, missing_reason="PRICE_MISSING" if s.price_min is None else None),
-                    "moq": field_evidence(s.moq, source_type, missing_reason="MOQ_MISSING" if s.moq is None else None),
+                    "price_rmb": {**field_evidence(s.price_min, source_type, eligible=False,
+                                   missing_reason="PRICE_MISSING" if s.price_min is None else None),
+                                  "fact_kind": "LISTING_OBSERVATION"},
+                    "moq": {**field_evidence(s.moq, source_type, eligible=False,
+                             missing_reason="MOQ_MISSING" if s.moq is None else None),
+                            "fact_kind": "LISTING_OBSERVATION"},
                     "monthly_sales": field_evidence(None, SourceType.UNKNOWN, missing_reason="SALES_VOLUME_BASIS_UNVERIFIED"),
                 },
                 "years": s.years_in_business, "years_evidence": s.years_evidence, "supports_oem": s.supports_oem,
@@ -148,11 +153,16 @@ class SupplyChainServiceV2(BaseSupplyService):
         data_quality_confidence = data_quality_score / 100
         data_quality_usable = supplier_search_source(supplier_data) == "1688"
 
-        quoted_suppliers = [
-            item for item in suppliers if ((item.get("field_evidence") or {}).get("price_rmb") or {}).get("is_scoring_eligible")
+        # A listing may support an explicitly provisional estimate only.
+        screening_suppliers = [
+            item for item in suppliers
+            if (point := (item.get("field_evidence") or {}).get("price_rmb"))
+            and (point.get("is_scoring_eligible") or (
+                point.get("fact_kind") == "LISTING_OBSERVATION" and point.get("source_type") == "OBSERVED"
+                and point.get("value") is not None))
             and (not item.get("price_tiers") or (item.get("quote_evidence") or {}).get("status") == "reviewable")
         ]
-        best_supplier, best_scoring, all_scored = select_best_supplier(quoted_suppliers) if data_quality_usable else (None, None, [])
+        best_supplier, best_scoring, all_scored = select_best_supplier(screening_suppliers) if data_quality_usable else (None, None, [])
         best_price = (best_supplier or {}).get("price_rmb")
         breakdown = None
         if best_price and selling_price is not None and selling_price > 0:
@@ -185,6 +195,8 @@ class SupplyChainServiceV2(BaseSupplyService):
                     ),
                 ),
             },
+            "price_basis": "LISTING_OBSERVATION" if best_price else None,
+            "confirmed_purchase_cost": None,
             "best_purchase_price_rmb": best_price,
             "best_purchase_price_usd": round(best_price * self.RMB_TO_USD, 2) if best_price else None,
             "selected_supplier": {
@@ -382,9 +394,9 @@ def supplier_search_source(payload: dict) -> str:
     warnings = [*(quality.get("warnings") or []), *(crawl.get("warnings") or [])]
     if sources & {"mock", "simulated", "mock_fallback"} or "MOCK_DATA" in warnings:
         return "mock"
-    if "missing" in sources or crawl.get("status") in {"empty", "failed", "error"}:
+    if "missing" in sources or crawl.get("status") in {"empty", "failed", "error", "cancelled", "interrupted"}:
         return "missing"
-    if quality.get("usable_for_recommendation") is not True or (payload.get("quality_gate") or {}).get("passed") is False:
+    if quality.get("partial") is True or crawl.get("status") == "partial" or quality.get("usable_for_recommendation") is not True or (payload.get("quality_gate") or {}).get("passed") is False:
         return "low_quality"
     if payload.get("source") in {"1688", "1688_snapshot"}:
         return payload["source"]

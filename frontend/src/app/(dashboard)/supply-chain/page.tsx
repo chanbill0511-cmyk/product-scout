@@ -30,7 +30,7 @@ interface CostBreakdown {
 }
 
 interface Supplier {
-  name: string; offer_id?: string; specs?: Array<{name:string;value:string}>; price_rmb?: number; price_range_rmb?: number[];
+  name: string; price_currency?: string | null; offer_id?: string; specs?: Array<{name:string;value:string}>; price_rmb?: number; price_range_rmb?: number[];
   moq: number | null; rating: number;
   monthly_sales: number | null; location: string; supports_oem: boolean;
   // v5.3: 增强字段
@@ -43,7 +43,7 @@ interface Supplier {
   supplier_store_url?: string;
   badges?: string[];
   field_evidence?: Record<string, FieldEvidence>;
-  title_match?: {tier:"core"|"boundary"|"weak"|"neutral";source_type:"DERIVED";basis:"title_only";matched:string[];missing:string[];reason_codes:string[]};
+  title_match?: {tier:"core"|"boundary"|"weak"|"neutral";source_type:"DERIVED";basis:"title_only"|"title_and_specs";conflicts?:string[]; checks?:Array<{attribute:string;expected:string[];title:string[];detail:string[];conflict:boolean}>;matched:string[];missing:string[];reason_codes:string[]};
   quote_evidence?: {status?: "conflict" | "unverified" | "reviewable" | "listing_only"};
   price_tiers?: {sku_id?: string; quantity: number; unit: string; unit_price: number; currency: string}[];
 }
@@ -86,6 +86,9 @@ function supplierYears(s:Supplier):string {
 
 function QuoteEvidence({ supplier }: { supplier: Supplier }) {
   const tiers = supplier.price_tiers || [];
+  if (supplier.price_currency === "BRL" || tiers.some(row => row.currency !== "CNY" || !Number.isFinite(row.unit_price))) {
+    return <p className="text-xs text-amber-800">币种待核对，不可用作人民币报价。</p>;
+  }
   const evidence = supplier.quote_evidence?.status;
   if (evidence === "reviewable" && tiers.length) return <details className="mt-1 text-xs text-slate-700">
     <summary className="cursor-pointer">可核对数量档 · 待供应商确认</summary>
@@ -430,8 +433,8 @@ function SnapshotDiffPanel({ diff }: { diff?: SnapshotDiff }) {
   if (!diff || !diff.has_previous) return null;
   const stats = [
     { label: "新增", value: diff.new_count ?? 0, color: "success" as const, icon: PlusCircle },
-    { label: "降价", value: diff.price_down_count ?? 0, color: "success" as const, icon: TrendingDown },
-    { label: "涨价", value: diff.price_up_count ?? 0, color: "warning" as const, icon: TrendingUp },
+    { label: "降价", value: diff.price_down_count ?? "未知", color: "success" as const, icon: TrendingDown },
+    { label: "涨价", value: diff.price_up_count ?? "未知", color: "warning" as const, icon: TrendingUp },
     { label: "本次未出现", value: diff.not_seen_count ?? 0, color: "slate" as const, icon: EyeOff },
   ];
   const changes = (diff.changes ?? []).slice(0, 6);
@@ -733,6 +736,7 @@ function SupplierCard({ s, keyword, captureTaskId, allowCandidate = false, onAdd
 
   // 价格范围显示
   const priceDisplay = (() => {
+    if (allowCandidate && s.price_currency !== "CNY") return s.price_currency === "BRL" ? "R$ 巴西雷亚尔，未换算" : "币种待核对";
     if (price == null) return "—";
     if (Array.isArray(s.price_range_rmb) && s.price_range_rmb.length >= 2) {
       const min = s.price_range_rmb[0];
@@ -783,7 +787,16 @@ function SupplierCard({ s, keyword, captureTaskId, allowCandidate = false, onAdd
           </span>
         )}
 
-        {s.title_match && s.title_match.tier !== "neutral" && <details className="mt-1 text-xs text-slate-600"><summary className="cursor-pointer text-amber-800">{s.title_match.tier === "core" ? "标题核心词匹配" : s.title_match.tier === "boundary" ? "标题信息待核对" : "标题核心词不足"} · 查看依据</summary><div className="mt-1 rounded-lg bg-white p-2 leading-5"><p>标题文字匹配（派生），不代表兼容认证或采购评分。</p>{s.title_match.matched?.length > 0 && <p>已出现：{s.title_match.matched.join("、")}</p>}{s.title_match.missing?.length > 0 && <p>标题未明确：{s.title_match.missing.join("、")}；并不代表产品不兼容。</p>}</div></details>}
+        {s.title_match && s.title_match.tier !== "neutral" && <details className="mt-1 text-xs text-slate-600">
+          <summary className="cursor-pointer text-amber-800">{s.title_match.conflicts?.length ? "标题与详情存在冲突" : s.title_match.tier === "core" ? "关键条件匹配" : "待核对"} · 查看依据</summary>
+          {s.title_match.conflicts?.map(conflict => <p className="mt-1 text-red-700" key={conflict}>{conflict}</p>)}
+          <p>已出现：{s.title_match.matched.join("、") || "暂无"}</p>
+          {!!s.title_match.missing.length && <p>待核对：{s.title_match.missing.join("、")}</p>}
+          <table className="mt-2 w-full text-left"><thead><tr><th>核对项</th><th>搜索要求</th><th>标题</th><th>详情</th></tr></thead>
+            <tbody>{s.title_match.checks?.map(row => <tr key={row.attribute} className={row.conflict ? "text-red-700" : ""}>
+              <th>{row.attribute}</th><td>{row.expected.join("、") || "未指定"}</td><td>{row.title.join("、") || "未知"}</td><td>{row.detail.join("、") || "未知"}</td>
+            </tr>)}</tbody></table>
+        </details>}
 
         {/* 价格 + 销量指标 */}
         <div className="flex items-center gap-3 mt-1.5 text-sm flex-wrap">
@@ -935,6 +948,7 @@ export default function SupplyChainPage() {
   const [dims, setDims] = useState({ l: 8, w: 4, h: 2 });
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<{ breakdown: CostBreakdown; suppliers: Supplier[]; recommendation?: string } | null>(null);
+  const [candidateId, setCandidateId] = useState("");
   const [findContext, setFindContext] = useState<FindSupplyContext | null>(null);
   const [findContextError, setFindContextError] = useState("");
   const [searchKeyword, setSearchKeyword] = useState("");
@@ -1249,7 +1263,21 @@ export default function SupplyChainPage() {
       const data = await res.json();
       if (pollTokenRef.current !== token) return;
       if (!data.success) {
-        throw new Error(data.message || "采集任务查询失败");
+        const failed = data.data?.task as CrawlTask | undefined;
+        if (!failed) throw new Error(data.message || "采集任务查询失败");
+        setCrawlTask(failed);
+        rememberHistoryTask(taskId, failed);
+        activeTaskRef.current = null;
+        setActiveTaskId(null);
+        setTaskWaitPaused(false);
+        activeEnrichmentRef.current = null;
+        setErrorCode(failed.error_category || data.error || null);
+        if (["AUTH_REQUIRED", "ANTI_BOT"].includes(failed.error_category || "")) void checkScraperStatus();
+        setError(data.message || "采集未完成");
+        setHistoryNotice(`本次未更新列表，已保留此前可见结果。可从采集记录查看本次任务和部分结果。${crawlReason(failed.completed_reason || failed.error_category || data.error)}`);
+        setSearchLoading(false);
+        void fetch1688History();
+        return;
       }
 
       const task = data.data?.task as CrawlTask | undefined;
@@ -1264,7 +1292,7 @@ export default function SupplyChainPage() {
         const matching=checkpointRows.find(item=>String(item.offer_id || "") === target.offerId);
         if (matching) {matchedEnrichment=true;setEnrichments(current=>({...current,[enrichmentKey(target)]:{item:matching,section:target.section,taskId,status:task?.status || "running"}}));}
         else setHistoryNotice("补充结果未匹配所选商品，原列表未更改，请查看任务记录。");
-      } else if (hasCheckpoint && (checkpointRows.length > 0 || (task?.status === "succeeded" && !checkpointTaskIdsRef.current.has(taskId)))) {if (checkpointRows.length > 0) checkpointTaskIdsRef.current.add(taskId);setRetainedCheckpointTaskId(null);onRealtimeResult?.();setResultTaskId(taskId);setSupplierResults(checkpoint);}
+      } else if (hasCheckpoint && checkpointRows.length > 0 && (task?.status === "succeeded" || (!keepExistingResult && !supplierResults))) {if (checkpointRows.length > 0) checkpointTaskIdsRef.current.add(taskId);setRetainedCheckpointTaskId(null);onRealtimeResult?.();setResultTaskId(taskId);setSupplierResults(checkpoint);}
       const retainedEmptyResult=!target && (!hasCheckpoint || checkpointRows.length === 0) && checkpointTaskIdsRef.current.has(taskId);
       if (retainedEmptyResult) setRetainedCheckpointTaskId(taskId);
       if (target && task && ["succeeded","partial","failed","cancelled","interrupted"].includes(task.status)) setEnrichments(current=>{const key=enrichmentKey(target);return current[key] ? {...current,[key]:{...current[key],status:task.status}} : current;});
@@ -1547,6 +1575,11 @@ export default function SupplyChainPage() {
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
     const requested = query.get("tab");
+    const candidate = query.get("candidate_id") || "";
+    if (/^[a-zA-Z0-9_-]{1,128}$/.test(candidate)) {
+      setCandidateId(candidate);
+      setSearchKeyword((query.get("keyword") || "").slice(0, 200));
+    }
     if (requested && ["calc", "supplier1688", "supplierAlibaba", "full"].includes(requested)) setActiveTab(requested as TabKey);
     const id = query.get("opportunity_id"), asin = query.get("reference_asin");
     if (!id || !asin || !/^[A-Z0-9]{10}$/.test(asin)) return;
@@ -1578,6 +1611,11 @@ export default function SupplyChainPage() {
       <h2 className="text-3xl font-semibold text-slate-900 mb-3">1688找货</h2>
       <p className="text-slate-500 mb-6">搜索商品并核对规格与报价。</p>
 
+      {candidateId && <div className="mb-4 flex flex-wrap gap-3">
+        <Link className="btn-light" href={`/candidates/${candidateId}?workspace=supply`}>返回原候选</Link>
+        {resultTaskId && supplierResults?.quality_gate?.passed && ["1688","1688_snapshot"].includes(supplierResults.source || "") &&
+          <Link className="btn-dark" href={`/candidates/${candidateId}?workspace=supply&supply_task=${encodeURIComponent(resultTaskId)}`}>带回当前采集记录，待核对后绑定</Link>}
+      </div>}
       {findContextError && <p role="status" className="mb-4 text-sm text-slate-600">{findContextError}</p>}
       {findContext && <section aria-label="来自美国站参考商品" className="mb-4 flex flex-wrap items-center gap-3 border-y border-slate-200 py-3">
         <ProductImage source="amazon" url={findContext.image} title={findContext.title} className="h-20 w-20" />
@@ -2116,8 +2154,19 @@ export default function SupplyChainPage() {
             ? `$${supplierResults.avg_price_usd}`
             : "—";
         const priceSubtitle = supplierResults.avg_price_rmb != null ? "RMB" : supplierResults.avg_price_usd != null ? "USD" : "";
-        const visibleSuppliers = supplierResults.results ?? supplierResults.suppliers ?? [];
-        const titleSummary = !isAlibaba ? supplierResults.title_match_summary : undefined;
+        const listTaskId = supplierResults.crawl_status?.task_id || supplierResults.snapshot_task_id || resultTaskId;
+        const visibleSuppliers = (supplierResults.results ?? supplierResults.suppliers ?? []).map(item => {
+          if (!listTaskId || !item.offer_id || isAlibaba) return item;
+          const detail = enrichments[enrichmentKey({sourceTaskId:listTaskId, offerId:String(item.offer_id), section:"detail"})];
+          const match = detail?.item.title_match;
+          return detail?.status === "succeeded" && match?.basis === "title_and_specs" && match.tier !== "neutral"
+            ? {...item, title_match:match} : item;
+        });
+        const titleSummary = !isAlibaba && supplierResults.title_match_summary ? {
+          ...supplierResults.title_match_summary,
+          core: visibleSuppliers.filter(item => item.title_match?.tier === "core").length,
+          conflicts: visibleSuppliers.filter(item => item.title_match?.conflicts?.length).length,
+        } : undefined;
         const titleKey = `${resultTaskId || supplierResults.snapshot_task_id || supplierResults.crawl_status?.task_id || ""}:${supplierResults.keyword || ""}`;
         const titleFilterValue = titleFilter?.key === titleKey ? titleFilter.value : titleSummary?.supported && titleSummary.core > 0 ? "core" : "all";
         const displayedSuppliers = titleFilterValue === "core" && titleSummary?.supported && titleSummary.core > 0 ? visibleSuppliers.filter(item=>item.title_match?.tier === "core") : visibleSuppliers;
@@ -2210,7 +2259,7 @@ export default function SupplyChainPage() {
                 已识别 {supplierResults.data_quality.identified_offer_count} 个商品 ·
                 可核对的数量档 {supplierResults.data_quality.reviewable_quote_count ?? 0} 个商品
               </p>}
-              {titleSummary && <div className="mb-4 rounded-xl border border-slate-200 bg-slate-50 p-4"><p className="text-sm font-medium text-slate-800">原始记录 {titleSummary.total} {titleSummary.supported ? `／标题核心词匹配 ${titleSummary.core}` : "／当前关键词暂无标题规则"}</p><p className="mt-1 text-xs leading-5 text-slate-600">{titleSummary.note || "仅核对标题文字，不代表兼容认证或采购评分。"} {titleSummary.supported && titleSummary.core === 0 ? "没有核心词齐全的标题，已显示全部记录供核对。" : ""}</p>{titleSummary.supported && titleSummary.core > 0 && <div role="group" aria-label="标题匹配筛选" className="mt-3 flex flex-wrap gap-2"><button type="button" aria-pressed={titleFilterValue === "core"} onClick={()=>setTitleFilter({key:titleKey,value:"core"})} className={`rounded-lg border px-3 py-1.5 text-xs ${titleFilterValue === "core" ? "border-slate-800 bg-slate-800 text-white" : "border-slate-300 bg-white text-slate-700"}`}>核心词匹配（{titleSummary.core}）</button><button type="button" aria-pressed={titleFilterValue === "all"} onClick={()=>setTitleFilter({key:titleKey,value:"all"})} className={`rounded-lg border px-3 py-1.5 text-xs ${titleFilterValue === "all" ? "border-slate-800 bg-slate-800 text-white" : "border-slate-300 bg-white text-slate-700"}`}>全部记录（{titleSummary.total}）</button></div>}</div>}
+              {titleSummary && <div className="mb-4 rounded-xl border border-slate-200 bg-slate-50 p-4"><p className="text-sm font-medium text-slate-800">原始记录 {titleSummary.total} {titleSummary.supported ? `／关键条件匹配 ${titleSummary.core}` : "／当前关键词信息不足，请手动核对"}</p><p className="mt-1 text-xs leading-5 text-slate-600">{titleSummary.note || "仅核对标题文字，不代表兼容认证或采购评分。"} {titleSummary.supported && titleSummary.core === 0 ? "没有符合全部关键条件的记录，已显示全部记录供核对。" : ""}</p>{titleSummary.supported && titleSummary.core > 0 && <div role="group" aria-label="标题匹配筛选" className="mt-3 flex flex-wrap gap-2"><button type="button" aria-pressed={titleFilterValue === "core"} onClick={()=>setTitleFilter({key:titleKey,value:"core"})} className={`rounded-lg border px-3 py-1.5 text-xs ${titleFilterValue === "core" ? "border-slate-800 bg-slate-800 text-white" : "border-slate-300 bg-white text-slate-700"}`}>核心词匹配（{titleSummary.core}）</button><button type="button" aria-pressed={titleFilterValue === "all"} onClick={()=>setTitleFilter({key:titleKey,value:"all"})} className={`rounded-lg border px-3 py-1.5 text-xs ${titleFilterValue === "all" ? "border-slate-800 bg-slate-800 text-white" : "border-slate-300 bg-white text-slate-700"}`}>展开全部（待核对 {titleSummary.total - titleSummary.core}，冲突 {titleSummary.conflicts}）</button></div>}</div>}
               <div className="space-y-3">
                 {displayedSuppliers.map((s, i) => {
                   const sourceTaskId=supplierResults.crawl_status?.task_id || supplierResults.snapshot_task_id || resultTaskId;
@@ -2229,7 +2278,7 @@ export default function SupplyChainPage() {
           ) : (
             <div className="text-center py-12 bg-white rounded-xl border border-slate-200">
               <Search size={32} className="mx-auto mb-3 text-slate-200" />
-              {titleSummary && <p className="mb-2 text-sm text-slate-500">原始记录 {titleSummary.total}{titleSummary.supported ? `／标题核心词匹配 ${titleSummary.core}` : "／当前关键词暂无标题规则"}</p>}
+              {titleSummary && <p className="mb-2 text-sm text-slate-500">原始记录 {titleSummary.total}{titleSummary.supported ? `／关键条件匹配 ${titleSummary.core}` : "／当前关键词信息不足，请手动核对"}</p>}
               <p className="text-slate-400">未找到供应商</p>
               <p className="text-slate-300 text-sm mt-1">请尝试其他关键词</p>
             </div>

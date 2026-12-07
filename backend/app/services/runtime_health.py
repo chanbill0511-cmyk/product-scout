@@ -18,7 +18,9 @@ INTERVAL_OPTIONS = (30, 60, 180, 300)
 SETTINGS_NAME = "observer-settings.json"
 DEFAULT_SETTINGS = dict(enabled=True, interval_seconds=INTERVAL, generation="", changed_at=0)
 RETENTION = 7 * 86400
-PORTS = {"web": (3000, "api/v1/auth/status"), "api": (8000, "ready"), "scraper": (8002, "api/v1/health")}
+EXPECTED_SCOPE = os.environ.get("PRODUCTSCOUT_EXPECTED_WORKSPACE", "test")
+_OFFSET = 100 if EXPECTED_SCOPE == "production" else 0
+PORTS = {"web": (3000 + _OFFSET, "api/v1/auth/status"), "api": (8000 + _OFFSET, "ready"), "scraper": (8002 + _OFFSET, "api/v1/health")}
 
 
 def observer_settings(root):
@@ -68,9 +70,9 @@ def probe(name):
         with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/{route}", timeout=3) as r:
             data = json.load(r)
             if name == "web":
-                ok = data["data"]["initialized"] is True and r.headers.get("X-Workspace-Scope") == "test"
+                ok = data["data"]["initialized"] is True and r.headers.get("X-Workspace-Scope") == EXPECTED_SCOPE
             elif name == "api":
-                ok = data["status"] == "ok" and data["workspace"] == "test"
+                ok = data["status"] == "ok" and data["workspace"] == EXPECTED_SCOPE
             else:
                 ok = data["status"] == "ok"
         return {"ok": ok, "ms": round((time.monotonic()-start)*1000, 1),
@@ -116,7 +118,7 @@ def collect(root):
             raise ValueError("Invalid standby endpoint")
         with build_opener(ProxyHandler({})).open(f"http://127.0.0.1:{port}/ready", timeout=2) as r:
             standby = json.load(r)
-            data["standby"] = (standby.get("status") == "ok" and standby.get("workspace") == "test"
+            data["standby"] = (standby.get("status") == "ok" and standby.get("workspace") == EXPECTED_SCOPE
                                and standby.get("version") == other["version"])
     except Exception:
         pass

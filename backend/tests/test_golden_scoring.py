@@ -2366,7 +2366,7 @@ def test_normalize_supplier_item_fills_price_range_from_price_rmb():
 
 
 def test_normalize_supplier_search_payload_item_level_old_cache():
-    """v4.9-hotfix: 旧缓存 payload 所有 supplier 都只有 price_range_rmb → 全部补出 price_rmb"""
+    """v4.9-hotfix: 旧缓存中的价格缺少原始币种证明，不得补成人民币"""
     from app.api.v1.supply_chain import normalize_supplier_search_payload
 
     old_cache = {
@@ -2387,12 +2387,9 @@ def test_normalize_supplier_search_payload_item_level_old_cache():
     assert normalized["suppliers"] is not None
     assert len(normalized["results"]) == 2
 
-    # 每个 supplier 都有 price_rmb
     for supplier in normalized["results"]:
-        assert supplier["price_rmb"] is not None, \
-            f"supplier {supplier['name']} 缺少 price_rmb"
-        assert isinstance(supplier["price_rmb"], (int, float)), \
-            f"supplier {supplier['name']} price_rmb 不是数字: {supplier['price_rmb']}"
+        assert supplier["price_rmb"] is None and not supplier["price_range_rmb"]
+    assert normalized["avg_price_rmb"] is None
 
     # 前端用 results ?? suppliers ?? [] 不崩
     assert normalized["results"] == normalized["suppliers"]
@@ -2852,7 +2849,7 @@ def observed_1688_search(tmp_path, monkeypatch):
                 {
                     "offer_id": str(index),
                     "title": "water bottle",
-                    "price_range": {"min": price, "max": price + 2},
+                    "price_range": {"min": price, "max": price + 2, "currency": "CNY"},
                     "moq": 100,
                     "supplier": {"name": f"Factory {index}", "years": 7, "rating": 4.8},
                     "is_verified": True, "is_factory": True, "is_gold_supplier": True,
@@ -3560,7 +3557,7 @@ def test_supplier_fetcher_preserves_scraper_quality():
         "products": [{
             "offer_id": "123",
             "title": "不锈钢水杯",
-            "price_range": {"min": 8.5, "max": 12.0},
+            "price_range": {"min": 8.5, "max": 12.0, "currency": "CNY"},
             "moq": 100,
             "sales_volume": 230,
             "supplier": {"name": "义乌杯具厂", "rating": 4.5, "years": 5},
@@ -3829,7 +3826,7 @@ async def test_latest_1688_snapshot_endpoint_converts_payload(monkeypatch):
                     "products": [{
                         "offer_id": "123",
                         "title": "不锈钢水杯",
-                        "price_range": {"min": 8.5, "max": 12.0},
+                        "price_range": {"min": 8.5, "max": 12.0, "currency": "CNY"},
                         "moq": 100,
                         "sales_volume": 230,
                         "supplier": {"name": "义乌杯具厂", "rating": 4.5, "years": 5},

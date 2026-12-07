@@ -1,4 +1,6 @@
 "use client";
+import { useState } from "react";
+import SupplierQuoteFields, { emptyTerms } from "./SupplierQuoteFields";
 import Link from "next/link";
 import { sameOpportunityScope } from "@/lib/opportunityScope";
 import ProductImage from "@/components/product/ProductImage";
@@ -46,12 +48,17 @@ export default function OpportunitySourcing(props: any) {
     confirmed,
     setQuote,
   } = props;
+  const [review, setReview] = useState({ match: "", terms: emptyTerms, attributes: [] as string[] });
+  const current = review.match === match ? review : { match, terms: emptyTerms, attributes: [] as string[] };
+  const attributes = [["purpose", "用途"], ["form", "形态"], ["material", "材质"], ["size", "尺寸"], ["bundle", "套装件数"]];
   const detail = matchObj?.source_evidence?.detail_observation;
   const normalizedName = (value?: string) => (value || "").normalize("NFKC").trim().replace(/\s+/g, " ").toLowerCase();
   const supplierMismatch = Boolean(matchObj?.supplier_name) && normalizedName(supplier) !== normalizedName(matchObj?.supplier_name);
   const tierError = minQty && maxQty && Number(minQty) > Number(maxQty) ? "数量档下限不能大于上限" :
     moq && [minQty, maxQty].some(v => v && Number(v) < Number(moq)) ? "数量档不能低于起订量" : "";
   const confirmationError = !confirmed ? "" : matchObj?.match_status !== "confirmed" ? "请先核对货源规格" :
+    !current.terms.sku_id.trim() || !current.terms.freight_terms || !current.terms.quote_source || !Number(minQty)
+      ? "请核对 SKU、书面报价来源、国内运费和数量档下限" :
     supplierMismatch ? "供应商与当前货源不一致，请另建货源" :
     reference.trim().startsWith("1688 商品详情 ") && reference.includes(" · 采集 ") ? "请用实际报价依据替换自动带入的详情记录" :
     !(Number(price) > 0 && currency && Number(moq) > 0 && date && reference.trim().length >= 4)
@@ -150,6 +157,7 @@ export default function OpportunitySourcing(props: any) {
           className={input}
           value={match}
           onChange={(e) => {
+            setReview({ match: e.target.value, terms: emptyTerms, attributes: [] });
             selectMatch(e.target.value);
           }}
         >
@@ -182,6 +190,14 @@ export default function OpportunitySourcing(props: any) {
               <a href={matchObj.offer_url} target="_blank" rel="noreferrer" className="text-sm text-primary-700 underline">打开 1688 商品</a>
             </div>
           </div>
+          <fieldset className="space-y-2">
+            <legend className="font-medium">逐项核对方案与货源</legend>
+            <p className="text-sm">{selected?.variant?.name} · {Object.entries(selected?.variant?.attributes || {}).map(([k,v]) => k + " " + v).join(" · ")} · {selected?.sales_unit?.units_per_sale} 件</p>
+            <div className="flex flex-wrap gap-4">{attributes.map(([key, label]) =>
+              <label key={key}><input type="checkbox" checked={current.attributes.includes(key)} onChange={e =>
+                setReview({ ...current, attributes: e.target.checked ? [...current.attributes, key] : current.attributes.filter(k => k !== key) })} /> {label}</label>)}</div>
+            <p className="text-xs text-slate-600">请打开商品详情或依据供应商资料逐项核实，缺少信息时保留待核对状态。</p>
+          </fieldset>
           <label className="block">
             规格核对说明
             <input
@@ -192,12 +208,12 @@ export default function OpportunitySourcing(props: any) {
           </label>
           <button
             className="btn-light"
-            disabled={busy || reason.length < 4}
+            disabled={busy || reason.trim().length < 4 || current.attributes.length !== attributes.length}
             onClick={async () => {
               if (
                 await write(
                   `/sourcing-matches/${match}`,
-                  { match_status: "confirmed", match_reason: reason },
+                  { match_status: "confirmed", match_reason: reason, verified_attributes: current.attributes },
                   "PATCH",
                 )
               )
@@ -302,6 +318,7 @@ export default function OpportunitySourcing(props: any) {
               />
             </label>
           </div>
+          <SupplierQuoteFields value={current.terms} onChange={terms => { setReview({ ...current, terms }); setConfirmed(false); }} />
           <label className="block">
             报价依据
             <input
@@ -339,6 +356,9 @@ export default function OpportunitySourcing(props: any) {
                   ? new Date(`${date}T00:00:00`).toISOString()
                   : null,
                 quote_reference: reference,
+                sku_id: current.terms.sku_id,
+                quote_source: current.terms.quote_source || null,
+                freight_terms: current.terms.freight_terms || null,
                 quantity_min: minQty === "" ? null : Number(minQty),
                 quantity_max: maxQty === "" ? null : Number(maxQty),
                 lead_time_days: lead === "" ? null : Number(lead),
@@ -359,7 +379,8 @@ export default function OpportunitySourcing(props: any) {
               <p className="py-2 text-sm" key={q.quote_id}>
                 {q.supplier_name} · {q.quote_currency || "未知币种"} {q.quoted_price ?? "未知"} ·
                 起订 {q.moq ?? "未知"} · 数量档 {q.quantity_min ?? "未知"}–
-                {q.quantity_max ?? "未知"} ·{" "}
+                {q.quantity_max ?? "不限"} · SKU {q.sku_id || "待核对"} ·{" "}
+                {q.freight_terms === "included" ? "含运费" : q.freight_terms === "excluded" ? "运费另计" : "运费待确认"} ·{" "}
                 {q.match_confirmed ? "已核对" : "待核对"}
               </p>
             ))}

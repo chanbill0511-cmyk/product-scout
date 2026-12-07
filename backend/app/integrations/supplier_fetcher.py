@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from typing import List, Optional
 from enum import Enum
 
+from app.services.supplier_quote import listing_currency
+
 logger = logging.getLogger(__name__)
 
 
@@ -249,7 +251,8 @@ class SupplierFetcher:
         prices = []
 
         for p in products:
-            price_range = p.get("price_range") or {}
+            currency = listing_currency(p)
+            price_range = (p.get("price_range") or {}) if currency == "CNY" else {}
             price_min = _optional_number(price_range.get("min"), positive=True)
             price_max = _optional_number(price_range.get("max"), positive=True)
             moq = _optional_number(p.get("moq"), positive=True)
@@ -263,7 +266,7 @@ class SupplierFetcher:
                 name=supplier.get("name", ""),
                 price_min=price_min,
                 price_max=price_max,
-                price_unit="元",
+                price_unit=currency or "",
                 moq=int(moq) if moq is not None else None,
                 rating=supplier.get("rating") or 0,
                 monthly_sales=None,
@@ -295,7 +298,9 @@ class SupplierFetcher:
         quality = data.get("quality") or {}
         total = _optional_number(data.get("total_results")) if quality.get("total_source") in {"offer", "dom"} else None
         moqs = [s.moq for s in suppliers if s.moq is not None]
-        status = build_crawl_status(keyword, data, source="1688_scraper")
+        raw_source = data.get("source")
+        status = build_crawl_status(keyword, data, source=raw_source if raw_source in (
+            "mock", "mock_fallback", "simulated", "missing") else "1688_scraper")
         status["total_results"] = int(total) if total is not None else None
         return SupplySearchResult(
             keyword=keyword,

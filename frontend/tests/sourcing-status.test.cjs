@@ -64,3 +64,25 @@ test('result incompleteness is independent of task completion and other platform
   assert.equal(incomplete({ isAlibaba: false, resultTaskId: 'old', crawlStatus: { status: 'succeeded' }, retainedCheckpointTaskId: null }), false);
   assert.equal(incomplete({ isAlibaba: true, resultTaskId: 'old', crawlStatus: { status: 'cancelled' }, retainedCheckpointTaskId: 'old' }), false);
 });
+
+test('details with conflicts leave the core filter and remain visible in all records', () => {
+  const project = compile(`export default (context:any) => {
+    const {supplierResults,enrichments,titleFilter} = context;
+    const resultTaskId = 'list', isAlibaba = false;
+    const enrichmentKey = ({sourceTaskId,offerId,section}) => [sourceTaskId,offerId,section].join(':');
+    ${['listTaskId','visibleSuppliers','titleSummary','titleKey','titleFilterValue','displayedSuppliers'].map(name =>
+      'const '+name+' = '+variable(name)+';').join('\n')}
+    return {titleSummary,displayedSuppliers,titleKey};
+  };`);
+  const context = {
+    supplierResults: {keyword:'保鲜袋', title_match_summary:{supported:true,core:2},
+      results:['1','2'].map(offer_id => ({offer_id,title_match:{tier:'core'}}))},
+    enrichments: {'list:2:detail': {status:'succeeded',item:{title_match:{basis:'title_and_specs',tier:'weak',conflicts:['材质']}}}},
+  };
+  const filtered = project(context);
+  assert.equal(filtered.titleSummary.conflicts, 1);
+  assert.deepEqual(filtered.displayedSuppliers.map(row=>row.offer_id), ['1']);
+  const all = project({...context,titleFilter:{key:filtered.titleKey,value:'all'}});
+  assert.deepEqual(all.displayedSuppliers.map(row=>row.offer_id), ['1','2']);
+  assert.equal(context.supplierResults.results[1].title_match.tier, 'core');
+});

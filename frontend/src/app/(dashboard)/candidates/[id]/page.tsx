@@ -1,5 +1,6 @@
 "use client";
 
+import SupplierQuoteFields, { emptyTerms } from "@/components/candidate/SupplierQuoteFields";
 import {useWriteRecovery} from "@/components/candidate/WriteRecovery";
 import {formatOfficialTopicMetrics} from "@/lib/officialTopicMetrics";
 import AuthenticatedLink from "@/components/ui/AuthenticatedLink";
@@ -97,6 +98,7 @@ type Project = Omit<CandidateImageContext, "amazon_official"> & {
   };
 };
 type Supplier = {
+  offer_id?: string; price_currency?: string; description?: string; title_match?: {tier:string; conflicts?:string[]; missing?:string[]};
   name: string; price_rmb?: number; price_range_rmb?: number[]; moq?: number; location?: string;
   monthly_sales?: number; rating?: number; product_url?: string; supplier_store_url?: string;
   is_factory?: boolean; is_verified?: boolean;
@@ -165,9 +167,11 @@ export default function CandidateDetailPage() {
   const [supplierKeyword, setSupplierKeyword] = useState("");
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [supplyUsable, setSupplyUsable] = useState(false);
+  const [returnTask, setReturnTask] = useState("");
   const [supplyStatus, setSupplyStatus] = useState("来源未标注");
   const [pendingLink, setPendingLink] = useState<{task_id:string; reused:boolean} | null>(null);
   const [supplierForm, setSupplierForm] = useState({
+    ...emptyTerms, quantity_min: "", quantity_max: "",
     supplier_name: "", role: "PRIMARY", match_confirmed: false, quoted_price: "",
     moq: "", lead_time_days: "", reason: "", quote_unit_confirmed: false, quote_currency: "", quote_reference: "", quoted_at: "", offer_id: "", variant: "",
   });
@@ -288,12 +292,14 @@ export default function CandidateDetailPage() {
   }, [currentProjectId, originOpportunityId, originConversionId]);
   useEffect(() => { projectRef.current=null;setProject(null);setLoading(true);conflictRef.current=false;setConflict(null);
     setAmazonForm({asin:"",browse_node_id:"",product_type:""});setOeFile(null);setOePreview(null);setOeMapping({});
-    setSupplierForm(current=>({...current,match_confirmed:false,quote_unit_confirmed:false,supplier_name:"",quoted_price:"",moq:"",reason:"",quote_reference:"",quoted_at:"",offer_id:"",variant:"",quote_currency:""}));
+    setSupplierForm(current=>({...current,match_confirmed:false,quote_unit_confirmed:false,supplier_name:"",quoted_price:"",moq:"",reason:"",quote_reference:"",quoted_at:"",offer_id:"",variant:"",quote_currency:"",...emptyTerms,quantity_min:"",quantity_max:""}));
     setSuppliers([]);setPendingLink(null);setSupplyUsable(false);setSupplierKeyword("");
     void load(); return () => { pollRef.current += 1; }; }, [params.id]);
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
     const workspace = query.get("workspace");
+    const historyId = query.get("supply_task") || "";
+    setReturnTask(/^[a-zA-Z0-9_-]{1,128}$/.test(historyId) ? historyId : "");
     if (workspace && TABS.some(([key]) => key === workspace)) setTab(workspace);
     const taskId = query.get("task_id");
     const horizon = query.get("horizon");
@@ -420,7 +426,11 @@ export default function CandidateDetailPage() {
         await new Promise(resolve => setTimeout(resolve, attempt ? 1400 : 350));
         const response = await fetch(`/api/v1/supply-chain/search/1688-task/${payload.data.task_id}`);
         const status = await response.json();
-        if (!status.success) throw new Error(status.message || "采集状态读取失败");
+        if (pollRef.current !== token) return;
+        if (!status.success) {
+          setSupplyStatus("本次采集失败，已保留此前的结果");
+          throw new Error(status.message || "采集状态读取失败");
+        }
         if (status.data?.task?.status === "succeeded") {
           const result = status.data?.result || {};
           setSuppliers(result.results || result.suppliers || []);
@@ -454,6 +464,10 @@ export default function CandidateDetailPage() {
       ...supplierValues,
       quote_sales_unit: quote_unit_confirmed && project?.sales_unit ? project.sales_unit : null,
       quote_currency: supplierForm.quote_currency || null,
+      quote_source: supplierForm.quote_source || null,
+      freight_terms: supplierForm.freight_terms || null,
+      quantity_min: supplierForm.quantity_min ? Number(supplierForm.quantity_min) : null,
+      quantity_max: supplierForm.quantity_max ? Number(supplierForm.quantity_max) : null,
       quoted_at: supplierForm.quoted_at ? new Date(`${supplierForm.quoted_at}T00:00:00`).toISOString() : null,
       quoted_price: supplierForm.quoted_price ? Number(supplierForm.quoted_price) : null,
       moq: supplierForm.moq ? Number(supplierForm.moq) : null,
@@ -480,6 +494,10 @@ export default function CandidateDetailPage() {
       setSupplyStatus(snapshot.source || "来源未标注");
       setSupplyUsable(["1688", "1688_snapshot"].includes(snapshot.source) && snapshot.quality_gate?.passed === true);
       if (runRecord.keyword) setSupplierKeyword(runRecord.keyword);
+      if (taskId === returnTask && runRecord.task_id === taskId && runRecord.status === "succeeded" && snapshot.quality_gate?.passed) {
+        setPendingLink({ task_id: taskId, reused: true });
+        setReturnTask("");
+      }
       setNotice(`已读取采集记录 ${taskId}，不会重新采集。`);
       return payload.data;
     });
@@ -554,14 +572,20 @@ export default function CandidateDetailPage() {
         importOE={importOE} activeOE={activeOE} latestApi={latestApi} amazonForm={amazonForm}
         setAmazonForm={setAmazonForm} busy={busy} write={candidateWrite} onProject={setCurrentProject} onGenerateTasks={(snapshotId:string)=>postProject("official-followup", `/amazon-official/${encodeURIComponent(snapshotId)}/followup-tasks`, {}, "已处理当前洞察；符合条件的核验任务已保存，已有任务不会重复。")} reviewLatest={async()=>{conflictRef.current=true;await refreshConflict();}}
       /></>}
-      {tab === "supply" && <><SourceDetails project={project} write={candidateWrite} onProject={next => { setCurrentProject(next); setSupplierForm(current => ({...current, match_confirmed:false, quote_unit_confirmed:false})); }} /><SupplyPanel
+      {tab === "supply" && <>
+        <div className="mb-4 flex flex-wrap items-center gap-3">
+          <Link className="btn-light" href={`/supply-chain?tab=supplier1688&candidate_id=${encodeURIComponent(project.project_id)}&keyword=${encodeURIComponent(supplierKeyword.trim())}`}>在独立找货页核对详情</Link>
+          {returnTask && <button className="btn-light" disabled={Boolean(busy)} onClick={() => loadSupplyRecord(returnTask)}>读取带回的采集记录（核对后再绑定）</button>}
+        </div><SourceDetails project={project} write={candidateWrite} onProject={next => { setCurrentProject(next); setSupplierForm(current => ({...current, match_confirmed:false, quote_unit_confirmed:false})); }} /><SupplyPanel
         keyword={supplierKeyword} setKeyword={setSupplierKeyword} search={() => search1688(false)}
         refresh={() => search1688(true)} pendingLink={pendingLink} linkPending={linkPendingSupply} conflict={Boolean(conflict)} suppliers={suppliers} supplyUsable={supplyUsable} supplyStatus={supplyStatus} busy={busy}
         selectSupplier={supplier => {
-          const price = supplier.price_rmb;
-          setSupplierForm(current => ({ ...current, supplier_name: supplier.name, match_confirmed: false, quoted_price: price == null ? "" : String(price), moq: supplier.field_evidence?.moq?.is_scoring_eligible && supplier.moq != null ? String(supplier.moq) : "", reason: "", quote_unit_confirmed: false, quote_currency: "", quote_reference: "", quoted_at: "", offer_id: "", variant: "" }));
+          setSupplierForm(current => ({ ...current, ...emptyTerms, supplier_name: supplier.name,
+            match_confirmed: false, quoted_price: "", moq: "", quantity_min: "", quantity_max: "",
+            reason: "", quote_unit_confirmed: false, quote_currency: "", quote_reference: "", quoted_at: "",
+            offer_id: supplier.offer_id || "", variant: "", lead_time_days: "" }));
         }}
-        form={supplierForm} setForm={(next: typeof supplierForm) => setSupplierForm(current => { const changed = ["supplier_name","quoted_price","moq","reason","quote_currency","quote_reference","quoted_at","offer_id","variant"].some(key => next[key as keyof typeof next] !== current[key as keyof typeof current]); return changed ? {...next,match_confirmed:false,quote_unit_confirmed:false} : next; })} confirm={confirmSupplier} project={project}
+        form={supplierForm} setForm={(next: typeof supplierForm) => setSupplierForm(current => { const changed = ["supplier_name","quoted_price","moq","reason","quote_currency","quote_reference","quoted_at","offer_id","variant","sku_id","quantity_min","quantity_max","freight_terms","quote_source"].some(key => next[key as keyof typeof next] !== current[key as keyof typeof current]); return changed ? {...next,match_confirmed:false,quote_unit_confirmed:false} : next; })} confirm={confirmSupplier} project={project}
         loadRecord={loadSupplyRecord}
       /></>}
       <div hidden={tab !== "profit-risk"}><ProfitRiskPanel
@@ -770,19 +794,24 @@ function SupplyPanel({ keyword, setKeyword, search, refresh, pendingLink, linkPe
       <div className="flex flex-wrap items-end gap-3"><div className="min-w-[240px] flex-1"><Eyebrow>1688 sourcing</Eyebrow><h2 className="mt-1 font-serif text-2xl font-semibold">搜索、选择、确认在同一处完成</h2><div className="relative mt-4"><Search className="absolute left-3 top-3 text-slate-400" size={18} /><input value={keyword} onChange={e => setKeyword(e.target.value)} className="field pl-10" placeholder="输入中文采购关键词" /></div></div><button onClick={search} disabled={busy === "supplier-search"} className="btn-dark">{busy === "supplier-search" ? <Loader2 className="animate-spin" size={16} /> : <Search size={16} />}搜索 / 复用</button><button onClick={refresh} disabled={busy === "supplier-search"} className="btn-light">重新采集</button></div>
       {pendingLink && <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">采集结果已保留，尚未绑定到项目。核对最新项目后可手动绑定，无需重新采集。<button type="button" className="btn-light ml-3" disabled={conflict || busy === "supply-link"} onClick={linkPending}>绑定已保留的采集记录</button></div>}
       <p className="mt-4 text-xs text-slate-500">采集状态：{supplyStatus}。字段来源逐项标注；结果须人工核对。</p>
-      {suppliers.length > 0 && <div className="mt-6 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{suppliers.slice(0, 12).map((supplier: Supplier, index: number) => <button key={`${supplier.name}-${index}`} onClick={() => selectSupplier(supplier)} disabled={!supplyUsable || !supplier.field_evidence?.price_rmb?.is_scoring_eligible} className="disabled:opacity-50 rounded-xl border border-slate-200 p-4 text-left hover:border-amber-500 hover:bg-amber-50/30"><div className="flex justify-between gap-3"><h3 className="line-clamp-1 text-sm font-semibold">{supplier.name}</h3><span className="shrink-0 font-serif text-lg text-amber-800">¥{supplier.price_rmb ?? "未知"}<span className="ml-1 text-xs">{evidenceLabel(supplier.field_evidence?.price_rmb)}</span></span></div><p className="mt-2 text-xs text-slate-500">MOQ {supplier.moq ?? "待确认"}（{evidenceLabel(supplier.field_evidence?.moq)}） · 月销 {supplier.monthly_sales ?? "未知"}（{evidenceLabel(supplier.field_evidence?.monthly_sales)}） · {supplier.location || "地区未知"}</p><div className="mt-3 text-xs font-medium text-amber-800">选择并核对规格 →</div></button>)}</div>}
+      {suppliers.length > 0 && <div className="mt-6 grid gap-3 md:grid-cols-2 xl:grid-cols-3">{suppliers.slice(0, 12).map((supplier: Supplier, index: number) => <button key={`${supplier.name}-${index}`} onClick={() => selectSupplier(supplier)} disabled={!supplyUsable} className="disabled:opacity-50 rounded-xl border border-slate-200 p-4 text-left hover:border-amber-500 hover:bg-amber-50/30"><div className="flex justify-between gap-3"><h3 className="line-clamp-1 text-sm font-semibold">{supplier.name}</h3><span className="shrink-0 font-serif text-lg text-amber-800">{supplier.price_currency === "CNY" && supplier.price_rmb != null ? `¥${supplier.price_rmb}` : supplier.price_currency === "BRL" ? "R$，不可按人民币计价" : "币种或价格待核对"}<span className="ml-1 text-xs">{evidenceLabel(supplier.field_evidence?.price_rmb)}</span></span></div><p className="mt-2 text-sm">{supplier.description}</p>
+          <p className="text-xs text-amber-800">{supplier.title_match?.conflicts?.join("、") || supplier.title_match?.missing?.join("、") || "仍需人工核对同款"}</p>
+          <p className="mt-2 text-xs text-slate-500">MOQ {supplier.moq ?? "待确认"}（{evidenceLabel(supplier.field_evidence?.moq)}） · 月销 {supplier.monthly_sales ?? "未知"}（{evidenceLabel(supplier.field_evidence?.monthly_sales)}） · {supplier.location || "地区未知"}</p><div className="mt-3 text-xs font-medium text-amber-800">仅带入供应商和商品 ID，另行核对报价 →</div></button>)}</div>}
       {searchRecords.length > 0 && <div className="mt-5 border-t border-slate-100 pt-4"><p className="text-xs font-semibold text-slate-500">已绑定采集记录 · 点击直接回看</p><div className="mt-2 flex flex-wrap gap-2">{searchRecords.slice().reverse().slice(0, 8).map(record => <button key={record.task_id} onClick={() => loadRecord(record.task_id)} disabled={busy === `supply-record-${record.task_id}`} className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs hover:border-amber-400"><span className="font-medium">{record.keyword}</span><span className="ml-2 text-slate-400">{record.result_count} 条 · {dateTime(record.finished_at)}</span></button>)}</div></div>}
     </section>
     <section className="grid gap-5 rounded-2xl border border-slate-200 bg-[#f7f7f2] p-6 lg:grid-cols-[1fr_.8fr]">
       <div id="supplier-confirmations" tabIndex={-1}><Eyebrow>Human confirmation</Eyebrow><h2 className="mt-1 font-serif text-2xl font-semibold">规格匹配确认</h2><p className="mt-2 text-sm text-slate-500">只有人工核对材质、尺寸、工艺和包装后，报价/MOQ 才进入正式门禁。</p>
         <div className="mt-5 grid gap-3 md:grid-cols-3"><Field label="供应商"><input value={form.supplier_name} onChange={e => setForm({ ...form, supplier_name: e.target.value })} className="field" /></Field><Field label="每销售单位报价金额（按下方币种）"><input type="number" value={form.quoted_price} onChange={e => setForm({ ...form, quoted_price: e.target.value })} className="field" /></Field><Field label="MOQ"><input type="number" value={form.moq} onChange={e => setForm({ ...form, moq: e.target.value })} className="field" /></Field></div>
-        <div className="mt-3 grid gap-3 md:grid-cols-2">{[["quote_reference","报价依据"],["quoted_at","报价日期"],["offer_id","商品 ID（或填写规格）"],["variant","报价规格（须与候选规格一致）"]].map(([key,label]) => <Field key={key} label={label}><input type={key === "quoted_at" ? "date" : "text"} value={form[key]} onChange={e => setForm({...form,[key]:e.target.value})} className="field" /></Field>)}<Field label="报价币种"><select className="field" value={form.quote_currency} onChange={e=>setForm({...form,quote_currency:e.target.value})}><option value="">未确认</option><option value="CNY">CNY 人民币</option><option value="USD">USD 美元</option></select></Field></div>
+        <div className="mt-3 grid gap-3 md:grid-cols-2">{[["quote_reference","报价依据"],["quoted_at","报价日期"],["offer_id","1688 商品 ID（默认当前货源）"],["variant","报价规格（须与候选规格一致）"]].map(([key,label]) => <Field key={key} label={label}><input type={key === "quoted_at" ? "date" : "text"} value={form[key]} onChange={e => setForm({...form,[key]:e.target.value})} className="field" /></Field>)}<Field label="报价币种"><select className="field" value={form.quote_currency} onChange={e=>setForm({...form,quote_currency:e.target.value})}><option value="">未确认</option><option value="CNY">CNY 人民币</option><option value="USD">USD 美元</option></select></Field></div>
+        <SupplierQuoteFields value={{ sku_id: form.sku_id, quote_source: form.quote_source, freight_terms: form.freight_terms }} onChange={terms => setForm({...form, ...terms})} />
+        <div className="my-3 grid grid-cols-2 gap-3">{[["quantity_min","数量档下限"],["quantity_max","数量档上限（不限可留空）"]].map(([key,label]) =>
+          <Field key={key} label={label}><input type="number" min={1} step={1} value={form[key]} className="field" onChange={e => setForm({...form,[key]:e.target.value})} /></Field>)}</div>
         <Field label="匹配依据"><textarea value={form.reason} onChange={e => setForm({ ...form, reason: e.target.value })} className="field mt-1 min-h-24" placeholder="记录材质、尺寸、工艺、包装和沟通凭证" /></Field>
         <label className="mt-4 flex items-center gap-2 text-sm text-slate-700"><input type="checkbox" checked={form.quote_unit_confirmed} onChange={e => setForm({ ...form, quote_unit_confirmed: e.target.checked })} disabled={!project.sales_unit} />报价对应当前销售单位：{project.sales_unit ? `${project.sales_unit.label}（${project.sales_unit.units_per_sale} 件）` : "尚未绑定销售单位"}</label>
         <label className="mt-4 flex items-center gap-2 text-sm text-slate-700"><input type="checkbox" checked={form.match_confirmed} onChange={e => setForm({ ...form, match_confirmed: e.target.checked })} />我已核对规格和报价依据</label>
         <button onClick={confirm} disabled={!form.match_confirmed || !form.supplier_name || form.reason.trim().length < 2 || busy === "supplier-confirm"} className="btn-dark mt-4"><PackageCheck size={16} />确认规格匹配并归档</button>
       </div>
-      <div><h3 className="text-sm font-semibold">已归档供应商</h3><div className="mt-3 space-y-2">{confirmations.slice().reverse().map(item => <div key={item.confirmation_id} className="rounded-xl border border-slate-200 bg-white p-3"><div className="flex justify-between gap-2 text-sm font-medium"><span>{item.supplier_name}</span><span className="text-emerald-700">{item.match_confirmed ? "已匹配" : "不匹配"}</span></div><p className="mt-1 text-xs text-slate-500">{item.quote_id && (project.reference_options?.quote_ids || []).includes(item.quote_id) ? "当前范围的报价依据" : item.quote_id ? "历史范围报价，需重新核验" : "匹配记录，报价依据待补"} · {item.quote_currency || "币种未知"} {item.quoted_price ?? "—"} · MOQ {item.moq ?? "—"} · {item.reason}</p></div>)}{!confirmations.length && <Empty text="尚未确认规格匹配供应商" />}</div></div>
+      <div><h3 className="text-sm font-semibold">已归档供应商</h3><div className="mt-3 space-y-2">{confirmations.slice().reverse().map(item => <div key={item.confirmation_id} className="rounded-xl border border-slate-200 bg-white p-3"><div className="flex justify-between gap-2 text-sm font-medium"><span>{item.supplier_name}</span><span className="text-emerald-700">{item.match_confirmed ? "已匹配" : "不匹配"}</span></div><p className="mt-1 text-xs text-slate-500">{item.quote_id && (project.reference_options?.quote_ids || []).includes(item.quote_id) ? "当前范围的报价依据" : item.quote_id ? "历史范围报价，需重新核验" : "匹配记录，报价依据待补"} · {item.quote_currency || "币种未知"} {item.quoted_price ?? "—"} · MOQ {item.moq ?? "—"} · SKU {item.sku_id || "待核对"} · 数量档 {item.quantity_min ?? "待核对"}–{item.quantity_max ?? "不限"} · {item.freight_terms === "included" ? "含运费" : item.freight_terms === "excluded" ? "运费另计" : "运费待核对"} · {item.reason}</p></div>)}{!confirmations.length && <Empty text="尚未确认规格匹配供应商" />}</div></div>
     </section>
   </div>;
 }

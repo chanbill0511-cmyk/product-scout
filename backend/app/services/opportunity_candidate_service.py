@@ -445,7 +445,7 @@ class OpportunityCandidateStore:
                     review_reason=record.get("summary", ""), competition_observation=record.get("competition_observation", ""),
                     opportunity_origin=provenance)
                 self.candidates._append_market_import_binding(project, binding)
-            elif record.get("captured_at"):
+            elif record.get("captured_at") and not record.get("review_warning") and record.get("source") != "amazon_badge":
                 self.candidates._append_demand_evidence(project, {"source": "MANUAL", "data_mode": record["data_mode"],
                     "reference": record["source_reference"], "captured_at": record["captured_at"], "marketplace": "US",
                     "keyword": candidate_scope["keyword"], "observations": {key: record.get(key) for key in (

@@ -55,11 +55,14 @@ def healthy(slot, *, public=False):
     try:
         cfg = config()
         meta = cfg[slot]
+        expected = cfg.get("workspace", "test")
+        if expected not in ("test", "production"):
+            return False
         web, api = cfg["public"] if public else meta["ports"]
         ready, headers = get(api, "/ready")
         status = json.loads(ready)
         if (status.get("version") != meta["version"] or status.get("status") != "ok"
-                or status.get("workspace") != "test" or headers.get("X-Workspace-Scope") != "test"):
+                or status.get("workspace") != expected or headers.get("X-Workspace-Scope") != expected):
             return False
         if not json.loads(get(api, "/api/v1/auth/status")[0])["data"]["initialized"]:
             return False
@@ -69,7 +72,7 @@ def healthy(slot, *, public=False):
             get(web, "/api/v1/candidates")
             return False
         except HTTPError as exc:
-            if exc.code != 401 or exc.headers.get("X-Workspace-Scope") != "test":
+            if exc.code != 401 or exc.headers.get("X-Workspace-Scope") != expected:
                 return False
         html, _ = get(web, "/opportunities")
         return bool(meta["build"]) and meta["build"].encode() in html
@@ -305,7 +308,9 @@ def watch():
 
 
 def load(slot):
-    source = Path(config()[slot]["source"])
+    cfg = config()
+    source = Path(cfg[slot]["source"])
+    os.environ["PRODUCTSCOUT_EXPECTED_WORKSPACE"] = cfg.get("workspace", "test")
     os.chdir(source/"backend")
     sys.path.insert(0, os.getcwd())
     from app.main import app

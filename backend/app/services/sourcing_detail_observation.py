@@ -1,4 +1,5 @@
 """Link a completed 1688 detail observation without turning a listing into a quote."""
+from app.services.supplier_quote import listing_currency
 from app.services.opportunity_decision import _number, _timestamp
 
 
@@ -53,15 +54,15 @@ def detail_observation(history, task_id, list_id, offer_id):
     evidence = offer.get("quote_evidence") or {}
     prices = offer.get("price_range") or {}
     low, high = prices.get("min"), prices.get("max")
-    display = low if (prices.get("unit") in {"元", "CNY", "RMB"} and _number(low)
+    display = low if (listing_currency(offer) == "CNY" and _number(low)
                       and _number(high) and low > 0 and low == high) else None
     moq = offer.get("moq")
     moq = moq if evidence.get("moq_explicit") is True and type(moq) is int and moq > 0 else None
-    tiers = _tiers(offer, evidence, moq)
+    tiers = [] if listing_currency(offer) == "BRL" else _tiers(offer, evidence, moq)
     # Only a single SKU with a single evidenced threshold can prefill a price.
     price = tiers[0]["unit_price"] if len(tiers) == 1 else None
     supplier = (offer.get("supplier") or {}).get("name")
     return {"task_id": task_id, "list_task_id": list_id, "offer_id": offer_id, "observed_at": observed_at.isoformat(),
             "supplier_name": supplier[:200] if isinstance(supplier, str) and supplier.strip() else None,
-            "display_price_cny": display, "base_captured_at": base, "tiers": tiers,
+            "display_currency": "CNY" if display is not None else None, "display_price_cny": display, "base_captured_at": base, "tiers": tiers,
             "price": price, "currency": "CNY" if price is not None else None, "moq": moq}

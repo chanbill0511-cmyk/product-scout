@@ -16,6 +16,7 @@ def example():
     scope = project_evidence_scope(p)
     q = dict(scope=scope, quote_id="q", quote_currency="USD", supplier_name="Supplier", quoted_price=2,
              moq=1, quoted_at=datetime.now(timezone.utc).isoformat(), match_confirmed=True,
+             sku_id="SKU-1", quantity_min=1, freight_terms="excluded", quote_source="supplier_written",
              quote_reference="Q123", offer_id="123", variant="red", quote_sales_unit=unit)
     inputs = dict(product_cost=2, selling_price=7, shipping_cost=1, moq=1)
     cost = dict(quote_id="q", scope=scope, inputs_snapshot=inputs, scenarios={}, scenario_breakdowns={})

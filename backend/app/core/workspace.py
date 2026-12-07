@@ -87,6 +87,9 @@ async def initialize_scope(conn):
             check_selection_identity(tx, binding)
         if not row:
             await conn.execute(text("INSERT INTO workspace_scope VALUES(1,'test','')"))
+    expected = os.getenv("PRODUCTSCOUT_EXPECTED_WORKSPACE")
+    if expected and expected != ("production" if binding else "test"):
+        raise RuntimeError("Unexpected workspace identity")
     _active = db.path.absolute(), binding
     _state = "production" if binding else "test"
 

@@ -170,6 +170,7 @@ def test_duplicate_report_is_not_appended_and_gate_uses_official_snapshot(tmp_pa
         "match_confirmed": True,
         "quoted_price": 5,
         "quote_currency": "CNY",
+        "sku_id": "fixture-SKU", "quantity_min": 100, "freight_terms": "excluded", "quote_source": "supplier_written",
         "quote_reference": "Written supplier quote fixture",
         "quoted_at": datetime.now(timezone.utc).isoformat(),
         "variant": "500mL",

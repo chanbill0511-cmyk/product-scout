@@ -20,6 +20,7 @@ type Opportunity = {
   summary?: { reference_count?: number; concept_count?: number };
   readiness?: { next_action?: string };
   decision_next_step?: string;
+  evidence_review?: {code:string;record_id:string;message:string}[];
   profit_screen_summary?: ScreenSummary;
   profit_threshold_summary?: Pick<Threshold, "limit" | "stale">;
 };
@@ -36,7 +37,20 @@ export default function Opportunities() {
   const [coverResults, setCoverResults] = useState<Record<string, string>>({});
   const [coverNotice, setCoverNotice] = useState("");
   const [view, setView] = useState("active");
-  const visibleItems = (items || []).filter((item) => view === "all" || (view === "archived" ? item.status === "archived" : item.status !== "archived"));
+  const [history,setHistory] = useState<{project_id:string;keyword:string;findings:{message:string}[]}[] | null>(null);
+  const [scanFailed,setScanFailed] = useState(false);
+  useEffect(() => {
+    if (view !== "review") return;
+    const controller = new AbortController();
+    setHistory(null);
+    setScanFailed(false);
+    apiRequest<{candidates:NonNullable<typeof history>}>("/api/v1/opportunities/review/candidates",{signal:controller.signal})
+      .then(result => { if (!controller.signal.aborted) setHistory(result.candidates); })
+      .catch(() => { if (!controller.signal.aborted) setScanFailed(true); });
+    return () => controller.abort();
+  },[view]);
+  const needsReview = (items || []).filter(item => item.evidence_review?.length);
+  const visibleItems = (items || []).filter((item) => view === "review" ? Boolean(item.evidence_review?.length) : view === "all" || (view === "archived" ? item.status === "archived" : item.status !== "archived"));
   const router = useRouter();
   const pending = useRef<{ key: string; requestId: string } | null>(null);
   const submitting = useRef(false);
@@ -167,9 +181,16 @@ export default function Opportunities() {
       )}
       <section className="mt-10">
         <div className="flex items-center justify-between gap-3">
-          <h2 className="text-lg font-semibold">{view === "archived" ? "已归档机会" : "最近机会"}</h2>
-          <label className="text-sm"><span className="sr-only">机会状态</span><select className="rounded-lg border border-slate-200 bg-white px-3 py-2" value={view} onChange={(event) => { setView(event.target.value); setCovers([]); }}><option value="active">进行中与观察</option><option value="archived">已归档</option><option value="all">全部</option></select></label>
+          <h2 className="text-lg font-semibold">{view === "review" ? "历史资料复核" : view === "archived" ? "已归档机会" : "最近机会"}</h2>
+          <label className="text-sm"><span className="sr-only">机会状态</span><select className="rounded-lg border border-slate-200 bg-white px-3 py-2" value={view} onChange={(event) => { setView(event.target.value); setCovers([]); }}><option value="active">进行中与观察</option><option value="archived">已归档</option><option value="review">待复核（{needsReview.length} 个机会）</option><option value="all">全部</option></select></label>
         </div>
+        {view === "review" && <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm">
+          <h3 className="font-semibold">候选项目复核</h3>
+          {scanFailed ? <p role="alert">读取候选资料失败，请重新进入待复核。</p> : !history ? <p>正在检查历史记录…</p> : history.length === 0 ? <p>未发现需要核对的候选记录。</p> :
+            history.map(row => <Link key={row.project_id} href={`/candidates/${row.project_id}`} className="mt-2 block border-t border-amber-200 pt-2">
+              <span className="font-medium underline">{row.keyword} · {row.findings.length} 项</span>
+              <span className="ml-2">{[...new Set(row.findings.map(f => f.message))].join(" · ")}</span></Link>)}
+        </div>}
         {visibleItems.some(item => !item.presentation?.image && item.presentation?.lookup_asin) && <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
           <button type="button" className="btn-light" disabled={coverBusy}
             onClick={() => setCovers(visibleItems.filter(item => !item.presentation?.image && item.presentation?.lookup_asin).slice(0, 20).map(item => item.opportunity_id))}>选择本页缺图</button>
@@ -181,7 +202,7 @@ export default function Opportunities() {
           <p className="mt-5 text-sm text-slate-500">加载中…</p>
         ) : visibleItems.length === 0 ? (
           <p className="mt-5 text-sm text-slate-500">
-            {view === "archived" ? "暂无归档机会。" : "暂无进行中的机会，输入关键词开始。"}
+            {view === "review" ? "暂无待复核记录。" : view === "archived" ? "暂无归档机会。" : "暂无进行中的机会，输入关键词开始。"}
           </p>
         ) : (
           <div className="mt-3 divide-y divide-slate-200 border-y border-slate-200">
@@ -196,6 +217,7 @@ export default function Opportunities() {
                   <ProductImage source={cover?.source || "amazon"} url={cover?.url} title={title} className="h-16 w-16" />
                   <span className="min-w-0">
                     <b className="break-words">{title}</b>
+                    {!!o.evidence_review?.length && <span className="mt-1 block text-xs text-amber-800">待复核 {o.evidence_review.length} 项 · {o.evidence_review[0].message}</span>}
                     <span className="mt-1 block break-words text-xs text-slate-600">
                       {title !== o.keyword && `${o.keyword} · `}
                       美国站 · {o.summary?.reference_count ?? "未知"} 个参考商品 · {o.summary?.concept_count ?? "未知"} 个方案

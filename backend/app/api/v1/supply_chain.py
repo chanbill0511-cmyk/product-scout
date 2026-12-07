@@ -37,6 +37,7 @@ from app.services.decision_run_service import (
     record_decision_run_from_supply_chain,
 )
 from app.services.integration_runtime_service import SCRAPER_1688, RuntimeDenied, integration_runtime
+from app.services.supplier_quote import listing_currency
 from app.services.supplier_title_match import annotate_title_matches
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,7 @@ supply_service = SupplyChainServiceV2()
 SCRAPER_HISTORY_REUSE_HOURS = 24
 CDP_URL = "http://127.0.0.1:9222"
 CHROME_BIN = Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-SCRAPER_DIR = Path(__file__).resolve().parents[5] / "1688-scraper"
+SCRAPER_DIR = Path(os.getenv("PRODUCTSCOUT_SCRAPER_ROOT") or Path(__file__).resolve().parents[5] / "1688-scraper").expanduser().resolve()
 CHROME_PROFILE_DIR = SCRAPER_DIR / "data" / "chrome_profile"
 IMAGE_HOSTS = {"cbu01.alicdn.com", "img.1688.com", "img.alicdn.com"}
 _image_slots = asyncio.Semaphore(3)
@@ -355,6 +356,18 @@ def normalize_supplier_search_payload(payload: dict, platform: str) -> dict:
             if not isinstance(supplier, dict):
                 continue
             supplier["monthly_sales"] = None
+            supplier["price_currency"] = listing_currency(supplier)
+            if supplier["price_currency"] != "CNY":
+                if supplier.get("price_rmb") is not None:
+                    payload.update(avg_price_rmb=None, price_range_rmb=[])
+                supplier.update(price_rmb=None, price_range_rmb=[])
+                if supplier.get("field_evidence"):
+                    supplier["field_evidence"]["price_rmb"] = field_evidence(
+                        None, SourceType.UNKNOWN, eligible=False, missing_reason="CURRENCY_UNVERIFIED")
+            if supplier["price_currency"] == "BRL" or any(
+                not isinstance(t, dict) or t.get("currency") != "CNY" for t in supplier.get("price_tiers") or []
+            ):
+                supplier.update(price_tiers=[], quote_evidence={"status": "unverified"})
             if not trusted or not supplier.get("field_evidence"):
                 source_type = SourceType.SIMULATED if source == "mock" else SourceType.UNKNOWN
                 supplier["field_evidence"] = {
@@ -362,6 +375,12 @@ def normalize_supplier_search_payload(payload: dict, platform: str) -> dict:
                                           missing_reason="SOURCE_NOT_VERIFIED")
                     for field in ("price_rmb", "moq", "monthly_sales")
                 }
+            if source == "mock":
+                supplier["field_evidence"]["price_rmb"]["source_type"] = SourceType.SIMULATED.value
+            for field in ("price_rmb", "moq"):
+                point = supplier["field_evidence"].get(field)
+                if isinstance(point, dict):
+                    point.update(is_scoring_eligible=False, fact_kind="LISTING_OBSERVATION")
             proof = supplier.get("years_evidence") or {}
             value = supplier.get("years")
             established, as_of = proof.get("established_year"), proof.get("as_of_year")
@@ -374,6 +393,15 @@ def normalize_supplier_search_payload(payload: dict, platform: str) -> dict:
                 **field_evidence(value, kind, eligible=trusted and (observed or derived),
                                  missing_reason=None if observed or derived else "YEARS_SOURCE_UNCONFIRMED"),
                 "captured_at": proof.get("observed_at") or payload.get("captured_at"), "basis": proof,
+            }
+        diff = payload.get("snapshot_diff") or {}
+        if diff and diff.get("price_currency") != "CNY":
+            # Legacy comparisons mixed currencies. Keep non-price changes only.
+            payload["snapshot_diff"] = {
+                **diff, "summary": "旧快照缺少币种依据，价格变化不可比",
+                "price_down_count": None, "price_up_count": None,
+                "changes": [{**row, "old_price": None, "new_price": None} for row in diff.get("changes") or []
+                            if isinstance(row, dict) and row.get("type") not in ("price_down", "price_up")],
             }
         annotate_title_matches(payload)
     return payload
@@ -504,23 +532,33 @@ async def search_1688(
     filters = _build_filter_dict(price_min, price_max, net_type, tags, prov, city, sort)
     cache_key = "1688:" + json.dumps([keyword, filters], sort_keys=True, ensure_ascii=False)
 
-    if not force_refresh:
-        cached = await cache.get_supplier(cache_key)
-        if cached:
-            cached_payload = normalize_supplier_search_payload(cached, "1688")
-            cached_payload["crawl_status"] = normalize_crawl_status(cached_payload, "1688", {"cache_hit": True})
-            return APIResponse(
-                data=cached_payload,
-                source=cached_payload.get("source", "missing"),
-                cache_hit=True,
-                data_timestamp=cached_payload.get("captured_at"),
-            )
+    cached = await cache.get_supplier(cache_key)
+    previous = normalize_supplier_search_payload(cached, "1688") if cached else None
+    if previous and (previous.get("source") != "1688" or not previous.get("results")):
+        if not force_refresh:
+            return APIResponse(success=False, error="SCRAPER_CACHE_UNUSABLE", source=previous["source"],
+                               cache_hit=True, data=previous, data_timestamp=previous.get("captured_at"),
+                               message="历史记录仅供查看，请重新采集")
+        previous = None
+    if previous and not force_refresh:
+        previous["crawl_status"] = normalize_crawl_status(previous, "1688", {"cache_hit": True})
+        return APIResponse(data=previous, source="1688", cache_hit=True, data_timestamp=previous.get("captured_at"))
 
     result = await supply_service.search_1688(keyword, filters=filters, force_refresh=force_refresh)
     result = normalize_supplier_search_payload(result, "1688")
-    if result.get("source") == "1688":
-        await cache.set_supplier(cache_key, result)
-    return APIResponse(data=result, source=result.get("source", "missing"),
+    if result["source"] != "1688" or not result["results"]:
+        if previous:
+            result["historical_snapshot"] = {
+                **previous, "source": "1688_snapshot", "snapshot": True, "stale": True,
+                "crawl_status": normalize_crawl_status(previous, "1688", {
+                    "cache_hit": True, "snapshot": True, "stale": True, "source": "1688_snapshot",
+                }),
+            }
+        error = result["crawl_status"].get("error") or ("SCRAPER_EMPTY_RESULT" if not result["results"] else "SCRAPER_LOW_QUALITY")
+        return APIResponse(success=False, error=str(error), source=result["source"], data=result,
+                           message="1688 本次未取得可用结果，历史记录未被覆盖")
+    await cache.set_supplier(cache_key, result)
+    return APIResponse(data=result, source=result["source"],
                        cache_hit=result["crawl_status"]["cache_hit"], data_timestamp=result.get("captured_at"))
 
 
@@ -689,6 +727,9 @@ async def submit_1688_search_task(request: CrawlSearchRequest):
             message="1688 采集任务提交失败，请检查爬虫服务日志",
         )
 
+    if not task.get("task_id") or task.get("status") in {"failed", "error", "cancelled", "interrupted", "partial"}:
+        return APIResponse(success=False, error=task.get("error_category") or "TASK_SUBMIT_FAILED",
+                           source="missing", data=task, message="1688 任务未能正常启动，历史记录已保留")
     return APIResponse(data=task, source="real", message="采集任务已提交")
 
 
@@ -749,7 +790,19 @@ async def get_1688_search_task(task_id: str):
             "1688",
         )
 
+    task = task_payload.get("task") or {}
+    status = task.get("status")
+    error = None
+    if status == "succeeded":
+        if not supplier_result or not supplier_result["results"]:
+            error = "SCRAPER_EMPTY_RESULT"
+        elif task.get("task_type") != "enrich" and supplier_result["source"] != "1688":
+            error = "SCRAPER_LOW_QUALITY"
+    elif status not in {"queued", "pending", "running", "retrying"}:
+        error = task.get("error_category") or f"TASK_{str(status or 'INVALID').upper()}"
     return APIResponse(
+        success=not error, error=error,
+        message="1688 任务未取得可用结果，已有记录仍可查看" if error else "ok",
         data={
             "task": task_payload.get("task"),
             "result": supplier_result,

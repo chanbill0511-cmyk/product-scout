@@ -243,7 +243,7 @@ def list_opportunities(status: Optional[str] = Query(default=None, pattern="^(ac
     items = market_opportunity_store.list_opportunities(status=status)
     if compact:
         fields = ("opportunity_id", "revision", "keyword", "status", "presentation", "summary",
-                  "readiness", "decision_next_step", "profit_screen_summary", "profit_threshold_summary")
+                  "readiness", "evidence_review", "decision_next_step", "profit_screen_summary", "profit_threshold_summary")
         items = [{field: item.get(field) for field in fields} for item in items]
     return APIResponse(data={"opportunities": items}, source="real")
 
@@ -267,6 +267,16 @@ async def discover_reports(keyword: str = Query(min_length=1, max_length=200)):
 @router.post("/covers/backfill")
 async def backfill_covers(payload: CoverBatch):
     return APIResponse(data={"results": await opportunity_discovery.fill_covers(payload.opportunities)}, source="real")
+
+
+@router.get("/review/candidates")
+def review_candidate_history():
+    from app.services.evidence_quality import candidate_review
+    from app.services.candidate_project_service import candidate_project_store, CANDIDATE_NAMESPACE
+    with candidate_project_store.db.read() as tx:
+        rows = [dict(project_id=row.id, keyword=row.payload.get("keyword"), findings=issues)
+                for row in tx.list(CANDIDATE_NAMESPACE) if (issues := candidate_review(row.payload))]
+    return APIResponse(data={"candidates": rows}, source="real")
 
 
 @router.get("/{opportunity_id}")

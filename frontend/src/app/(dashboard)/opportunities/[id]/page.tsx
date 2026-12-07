@@ -680,6 +680,12 @@ export default function OpportunityDetail() {
           {o.readiness?.next_action || "继续研究"} →
         </button>}
       </div>
+      {!!o.evidence_review?.length && <details open className="my-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+        <summary className="cursor-pointer font-medium">历史资料待复核 · {o.evidence_review.length} 项</summary>
+        <ul className="mt-2 list-disc space-y-1 pl-5">{o.evidence_review.map((finding: {message:string;record_id:string}, index:number) =>
+          <li key={index}>{finding.message} <span className="text-xs text-amber-800">记录 {finding.record_id?.slice(0,10)}</span></li>)}</ul>
+        <p className="mt-2">保留原始记录。请在对应步骤核对商品、补录需求或添加新报价。</p>
+      </details>}
       {o.decision_analysis && <OpportunityDecision decision={o.decision_analysis} onNext={openOpportunityNextStep} />}
       {o.recommendation_reason && <section aria-label="推荐理由" className="mt-3 rounded-lg border border-slate-200 px-4 py-3">
         <h2 className="text-sm font-semibold">推荐理由</h2>

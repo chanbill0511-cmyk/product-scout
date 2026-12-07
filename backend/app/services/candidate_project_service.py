@@ -784,7 +784,7 @@ class CandidateProjectStore:
             "scope": project_evidence_scope(project),
             "quote_selection_generation": int(project.get("quote_selection_generation") or 0),
             "confirmed_at": _now_iso(),
-            **{key: deepcopy(payload[key]) for key in ("quantity_min", "quantity_max", "original_supplier_moq", "opportunity_origin") if key in payload},
+            **{key: deepcopy(payload[key]) for key in ("quantity_min", "quantity_max", "original_supplier_moq", "opportunity_origin", "sku_id", "freight_terms", "quote_source") if key in payload},
         }
         confirmation["quote_id"] = confirmation["confirmation_id"] if _is_identified_quote(confirmation) else None
         section.setdefault("supplier_confirmations", []).append(confirmation)
@@ -816,6 +816,9 @@ class CandidateProjectStore:
         source_type = {"observed": SourceType.OBSERVED, "estimated": SourceType.INFERRED}.get(
             data_mode, SourceType.UNKNOWN,
         )
+        from app.services.evidence_quality import demand_problem
+        if demand_problem(payload):
+            source_type = SourceType.UNKNOWN
         bundle = {
             **deepcopy(payload),
             "bundle_id": str(uuid.uuid4()), "scope": scope,
@@ -1541,7 +1544,9 @@ def _evidence_gate(
     active_demand = _active_demand_bundle(project)
     demand_observations = (active_demand or {}).get("observations") or {}
     traffic_binding, competition_binding = _active_market_bindings(project, scope)
+    from app.services.evidence_quality import demand_problem
     reviewed_demand = bool(
+        not demand_problem(active_demand or {}) and
         active_demand and active_demand.get("source") == "MANUAL"
         and active_demand.get("data_mode") == "observed"
         and active_demand.get("source_type") == SourceType.OBSERVED.value
@@ -1884,6 +1889,9 @@ def project_evidence_scope(project: dict) -> dict:
 
 
 def _is_identified_quote(quote: dict) -> bool:
+    from app.services.supplier_quote import quote_admission_issues
+    if quote_admission_issues(quote):
+        return False
     price = _number_or_none(quote.get("quoted_price"))
     moq = _number_or_none(quote.get("moq"))
     identity = (quote.get("scope") or {}).get("source_identity")

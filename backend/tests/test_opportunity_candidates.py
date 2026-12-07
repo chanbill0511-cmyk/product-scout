@@ -33,10 +33,10 @@ def selection(op):
 def with_source(store, op, *, confirmed=True):
     op = store.add_sourcing_match(op["opportunity_id"], {"concept_version_id": op["concepts"][0]["current_version_id"],
         "source": {"kind": "OFFER_URL", "url": "https://detail.1688.com/offer/12345.html"},
-        "match_status": "confirmed" if confirmed else "proposed", "match_reason": "Exact two-piece sales unit confirmed"},
+        "verified_attributes": ["purpose","form","material","size","bundle"], "match_status": "confirmed" if confirmed else "proposed", "match_reason": "Exact two-piece sales unit confirmed"},
         expected_revision=op["revision"], request_id="source")["opportunity"]
     return store.add_quote(op["opportunity_id"], op["sourcing_matches"][0]["match_id"], {
-        "supplier_name": "Fixture supplier", "quoted_price": 10, "quote_currency": "USD", "moq": 100,
+        "supplier_name": "Fixture supplier", "quoted_price": 10, "quote_currency": "USD", "moq": 100, "sku_id": "pair-a", "freight_terms": "excluded", "quote_source": "supplier_written",
         "quantity_min": 200, "quantity_max": 500, "quoted_at": datetime.now(timezone.utc).isoformat(),
         "quote_reference": "Written fixture quotation", "match_confirmed": confirmed, "reason": "Exact package and price tier",
         "quote_sales_unit": {"label": "pair", "units_per_sale": 2}}, expected_revision=op["revision"], request_id="quote")["opportunity"]
@@ -120,7 +120,7 @@ def test_explicit_reuse_preserves_history_and_invalidates_old_quote(work, new_qu
     op = store.get(op["opportunity_id"])
     selection_b = {**old_selection, "quote_id": None}
     if new_quote_kind != "none":
-        payload = {"supplier_name": "Fixture supplier", "quoted_price": 9, "quote_currency": "USD", "moq": 100,
+        payload = {"supplier_name": "Fixture supplier", "quoted_price": 9, "quantity_min": 100, "quote_currency": "USD", "moq": 100, "sku_id": "pair-a", "freight_terms": "excluded", "quote_source": "supplier_written",
                    "quoted_at": datetime.now(timezone.utc).isoformat(), "quote_reference": "New written fixture quotation",
                    "match_confirmed": new_quote_kind == "confirmed", "reason": "Exact package and tier",
                    "quote_sales_unit": {"label": "pair", "units_per_sale": 2} if new_quote_kind == "confirmed" else None}
@@ -175,7 +175,7 @@ def test_reuse_stale_preview_and_cross_opportunity_are_rejected(work):
     project = first["project"]
     op = store.get(op["opportunity_id"])
     op = store.add_quote(op["opportunity_id"], op["sourcing_matches"][0]["match_id"], {
-        "supplier_name": "Fixture supplier", "quoted_price": 9, "quote_currency": "USD", "moq": 100,
+        "supplier_name": "Fixture supplier", "quoted_price": 9, "quantity_min": 100, "quote_currency": "USD", "moq": 100, "sku_id": "pair-a", "freight_terms": "excluded", "quote_source": "supplier_written",
         "quoted_at": datetime.now(timezone.utc).isoformat(), "quote_reference": "Written fixture quotation B",
         "match_confirmed": True, "reason": "Same item and sales unit", "quote_sales_unit": {"label": "pair", "units_per_sale": 2},
     }, expected_revision=op["revision"], request_id="quote-b")["opportunity"]
@@ -207,7 +207,7 @@ def test_reuse_old_selection_requires_review_and_distinct_variant_gets_new_candi
     candidate_id = first["project"]["project_id"]
     op = store.get(op["opportunity_id"])
     op = store.add_quote(op["opportunity_id"], op["sourcing_matches"][0]["match_id"], {
-        "supplier_name": "Fixture supplier", "quoted_price": 9, "quote_currency": "USD", "moq": 100,
+        "supplier_name": "Fixture supplier", "quoted_price": 9, "quantity_min": 100, "quote_currency": "USD", "moq": 100, "sku_id": "pair-a", "freight_terms": "excluded", "quote_source": "supplier_written",
         "quoted_at": datetime.now(timezone.utc).isoformat(), "quote_reference": "Second written fixture quotation",
         "match_confirmed": True, "reason": "Same selected package", "quote_sales_unit": {"label": "pair", "units_per_sale": 2},
     }, expected_revision=op["revision"], request_id="quote-b")["opportunity"]
@@ -327,7 +327,7 @@ def test_first_legacy_reuse_freezes_hydrated_prior_research_refs(work):
                    expected_revision=doc.revision, updated_at=datetime.now(timezone.utc).isoformat())
     op = store.get(op["opportunity_id"])
     op = store.add_quote(op["opportunity_id"], op["sourcing_matches"][0]["match_id"], {
-        "supplier_name": "Fixture supplier", "quoted_price": 9, "quote_currency": "USD", "moq": 100,
+        "supplier_name": "Fixture supplier", "quoted_price": 9, "quantity_min": 100, "quote_currency": "USD", "moq": 100, "sku_id": "pair-a", "freight_terms": "excluded", "quote_source": "supplier_written",
         "quoted_at": datetime.now(timezone.utc).isoformat(), "quote_reference": "Second written quotation",
         "match_confirmed": True, "reason": "Same selected item", "quote_sales_unit": {"label": "pair", "units_per_sale": 2},
     }, expected_revision=op["revision"], request_id="quote-b")["opportunity"]
@@ -354,7 +354,7 @@ def test_same_identity_reuse_preserves_known_manual_risk_review(work, result):
     old_review = deepcopy(project["sections"]["risk"]["manual_reviews"][-1])
     op = store.get(op["opportunity_id"])
     op = store.add_quote(op["opportunity_id"], op["sourcing_matches"][0]["match_id"], {
-        "supplier_name": "Fixture supplier", "quoted_price": 9, "quote_currency": "USD", "moq": 100,
+        "supplier_name": "Fixture supplier", "quoted_price": 9, "quantity_min": 100, "quote_currency": "USD", "moq": 100, "sku_id": "pair-a", "freight_terms": "excluded", "quote_source": "supplier_written",
         "quoted_at": datetime.now(timezone.utc).isoformat(), "quote_reference": "Second written quotation",
         "match_confirmed": True, "reason": "Same selected product", "quote_sales_unit": {"label": "pair", "units_per_sale": 2},
     }, expected_revision=op["revision"], request_id="quote-b")["opportunity"]
@@ -412,7 +412,7 @@ def test_reuse_rolls_back_candidate_and_opportunity_on_final_index_failure(work,
     original_project = first["project"]
     op = store.get(op["opportunity_id"])
     op = store.add_quote(op["opportunity_id"], op["sourcing_matches"][0]["match_id"], {
-        "supplier_name": "Fixture supplier", "quoted_price": 9, "quote_currency": "USD", "moq": 100,
+        "supplier_name": "Fixture supplier", "quoted_price": 9, "quantity_min": 100, "quote_currency": "USD", "moq": 100, "sku_id": "pair-a", "freight_terms": "excluded", "quote_source": "supplier_written",
         "quoted_at": datetime.now(timezone.utc).isoformat(), "quote_reference": "Second written quotation",
         "match_confirmed": True, "reason": "Same selected item", "quote_sales_unit": {"label": "pair", "units_per_sale": 2},
     }, expected_revision=op["revision"], request_id="quote-b")["opportunity"]
@@ -512,7 +512,7 @@ async def test_reuse_http_preview_confirm_and_read_only_refs(work, monkeypatch):
     first = converter.convert(op["opportunity_id"], source_selection(op), request_id="convert-a", expected_revision=op["revision"])
     op = store.get(op["opportunity_id"])
     op = store.add_quote(op["opportunity_id"], op["sourcing_matches"][0]["match_id"], {
-        "supplier_name": "Fixture supplier", "quoted_price": 9, "quote_currency": "USD", "moq": 100,
+        "supplier_name": "Fixture supplier", "quoted_price": 9, "quantity_min": 100, "quote_currency": "USD", "moq": 100, "sku_id": "pair-a", "freight_terms": "excluded", "quote_source": "supplier_written",
         "quoted_at": datetime.now(timezone.utc).isoformat(), "quote_reference": "Second written quotation",
         "match_confirmed": True, "reason": "Same selected product", "quote_sales_unit": {"label": "pair", "units_per_sale": 2},
     }, expected_revision=op["revision"], request_id="quote-b")["opportunity"]

@@ -9,14 +9,17 @@ root = Path(os.environ["SCOUT_CONTROL"])
 if root.is_symlink():
     raise SystemExit("Control directory must not be a symlink")
 root = root.resolve(strict=True)
-label = "com.productscout.observer"
+import json
+production = (root/"deployment.json").is_file() and json.loads((root/"deployment.json").read_text()).get("workspace") == "production"
+prefix = "com.productscout.production" if production else "com.productscout"
+label = prefix + ".observer"
 folder = Path.home()/"Library/LaunchAgents"
 agent = folder/(label+".plist")
 domain = f"gui/{os.getuid()}"
 if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
     raise SystemExit("Control directory must be private")
 os.umask(0o077)
-data = plistlib.loads((root/"com.productscout.jobs.plist").read_bytes())
+data = plistlib.loads((root/(prefix+".jobs.plist")).read_bytes())
 target = root/"runtime_health.py"
 if agent.is_symlink() or target.is_symlink():
     raise SystemExit("Refusing symlinked observer files")
@@ -29,7 +32,7 @@ source = Path(__file__).resolve().parents[1]/"backend/app/services/runtime_healt
 data.update(Label=label,ProgramArguments=[data["ProgramArguments"][0],str(target)],
             StandardOutPath="/dev/null",StandardErrorPath="/dev/null")
 data["EnvironmentVariables"] = {k:v for k,v in data["EnvironmentVariables"].items()
-                                if k in ("SCOUT_CONTROL","PATH","REDIS_URL","PYTHONDONTWRITEBYTECODE")}
+                                if k in ("SCOUT_CONTROL","PATH","REDIS_URL","PYTHONDONTWRITEBYTECODE","PRODUCTSCOUT_EXPECTED_WORKSPACE")}
 data["EnvironmentVariables"]["SCOUT_CONTROL"] = str(root)
 folder.mkdir(parents=True, exist_ok=True)
 

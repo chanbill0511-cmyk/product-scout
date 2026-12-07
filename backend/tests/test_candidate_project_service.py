@@ -168,6 +168,7 @@ def test_supplier_confirmation_and_risk_relevance_are_auditable(tmp_path):
         "match_confirmed": True,
         "quoted_price": 12.5,
         "quote_currency": "CNY",
+        "sku_id": "fixture-SKU", "quantity_min": 300, "freight_terms": "excluded", "quote_source": "supplier_written",
         "quote_reference": "Supplier message with reference A01",
         "quoted_at": datetime.now(timezone.utc).isoformat(),
         "variant": "500mL clear glass",

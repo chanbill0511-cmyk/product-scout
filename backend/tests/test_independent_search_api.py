@@ -16,7 +16,7 @@ def raw_result():
         "keyword": "Macmini m4 散热", "source": "1688", "captured_at": "2026-11-08T14:00:00Z",
         "quality": {"score": 99, "usable_for_recommendation": True, "total_source": "page_size",
                     "pipeline_version": "independent_search.v1"},
-        "products": [{"offer_id": "123456", "title": "合成 Mac mini M4 散热底座", "price_range": {"min": 10, "max": 10},
+        "products": [{"offer_id": "123456", "title": "合成 Mac mini M4 散热底座", "price_range": {"min": 10, "max": 10, "currency": "CNY"},
                       "moq": 100, "supplier": {"name": "合成供应商", "years": None},
                       "product_url": "https://detail.1688.com/offer/123456.html"}],
     }
@@ -31,6 +31,7 @@ async def test_any_available_checkpoint_is_visible_but_not_a_formal_recommendati
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
         response = await c.get("/api/v1/supply-chain/search/1688-task/one")
         assert response.status_code == 200
+        assert response.json()["success"] is (status == "running")
         data = response.json()["data"]
         assert data["task"]["status"] == status
         assert data["result"]["result_count"] == 1 and data["result"]["results"][0]["description"] == "合成 Mac mini M4 散热底座"
@@ -99,3 +100,64 @@ async def test_cancel_accepts_existing_enrichment_identifiers_without_allowing_a
         assert seen == [("POST", "/crawl/tasks/" + identity + "/cancel")]
         bad = await c.post("/api/v1/supply-chain/search/1688-task/bad.dot/cancel")
         assert bad.status_code == 422 and len(seen) == 1
+
+
+async def test_sync_refresh_failure_preserves_history_separately(monkeypatch):
+    cached = supply_chain.supply_service.to_search_payload(
+        SupplierFetcher()._convert_scraper_result("fixture", raw_result()))
+    before = deepcopy(cached)
+
+    async def read(_):
+        return deepcopy(cached)
+
+    async def failed(*args, **kwargs):
+        return {"source": "missing", "results": [], "crawl_status": {"status": "failed", "error": "SCRAPER_UNAVAILABLE"}}
+
+    async def unexpected_write(*args):
+        pytest.fail("failed refresh must not overwrite cached suppliers")
+
+    monkeypatch.setattr(supply_chain.cache, "get_supplier", read)
+    monkeypatch.setattr(supply_chain.cache, "set_supplier", unexpected_write)
+    monkeypatch.setattr(supply_chain.supply_service, "search_1688", failed)
+    response = await supply_chain.search_1688("fixture", force_refresh=True)
+    assert not response.success and response.error == "SCRAPER_UNAVAILABLE"
+    assert response.data["results"] == [] and response.data["historical_snapshot"]["stale"]
+    assert response.data["historical_snapshot"]["results"][0]["offer_id"] == "123456"
+    assert cached == before
+    assert (await supply_chain.search_1688("fixture")).cache_hit
+
+
+@pytest.mark.parametrize("result", [None, {"products": []}, {"products": [{"title": "x"}], "quality": {"partial": True}}])
+async def test_successful_task_without_usable_products_is_not_search_success(monkeypatch, result):
+    async def read(_):
+        return {"task": {"task_id": "one", "status": "succeeded"}, "result": result}
+    monkeypatch.setattr(scraper_1688_client.scraper_1688, "get_crawl_task", read)
+    response = await supply_chain.get_1688_search_task("one")
+    assert not response.success and response.error in {"SCRAPER_EMPTY_RESULT", "SCRAPER_LOW_QUALITY"}
+
+
+def test_observed_listing_price_and_moq_never_claim_formal_cost():
+    raw = raw_result()
+    converted = SupplierFetcher()._convert_scraper_result("fixture", raw)
+    payload = supply_chain.supply_service.to_search_payload(converted)
+    for key in ("price_rmb", "moq"):
+        point = payload["results"][0]["field_evidence"][key]
+        assert point["source_type"] == "OBSERVED" and point["fact_kind"] == "LISTING_OBSERVATION"
+        assert not point["is_scoring_eligible"]
+    raw["source"] = "mock"
+    converted = SupplierFetcher()._convert_scraper_result("fixture", raw)
+    assert supply_chain.supply_service.to_search_payload(converted)["source"] == "mock"
+
+
+@pytest.mark.parametrize("price,extra", [
+    ({"unit": "元"}, {}), ({}, {}), ({"currency": "BRL"}, {}),
+    ({"currency": "CNY", "unit": "R$"}, {}), ({"currency": "CNY"}, {"price_text": "R$ 12,99"}),
+])
+def test_currency_cannot_be_inferred_from_a_number_or_historical_default(price, extra):
+    raw = raw_result()
+    raw["products"][0].update(price_range={**price, "min": 13, "max": 14}, **extra)
+    result = SupplierFetcher()._convert_scraper_result("fixture", raw)
+    payload = supply_chain.normalize_supplier_search_payload(supply_chain.supply_service.to_search_payload(result), "1688")
+    assert payload["results"][0]["price_rmb"] is None
+    assert payload["avg_price_rmb"] is None
+    assert payload["results"][0]["price_currency"] != "CNY"

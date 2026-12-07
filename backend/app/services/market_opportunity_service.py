@@ -157,8 +157,23 @@ def scoped_catalog(record, scope, *, only_asin=None):
 
 
 def opportunity_storage_payload(opportunity):
-    return {key: deepcopy(value) for key, value in opportunity.items()
-            if key not in {"revision", "created_at", "updated_at", "summary", "readiness", "research_scope", "decision_analysis", "decision_next_step", "presentation", "unavailable_candidate_ids", "profit_screen_summary", "profit_screen_views", "profit_threshold_views", "profit_threshold_summary"}}
+    # Read-time downgrades must not edit historical records during unrelated writes.
+    payload = {key: deepcopy(value) for key, value in opportunity.items()
+            if key not in {"evidence_review", "revision", "created_at", "updated_at", "summary", "readiness", "research_scope", "decision_analysis", "decision_next_step", "presentation", "unavailable_candidate_ids", "profit_screen_summary", "profit_screen_views", "profit_threshold_views", "profit_threshold_summary"}}
+
+    for item in payload.get("demand_evidence", []):
+        if item.pop("review_warning", None):
+            item["is_demand_evidence"] = True
+    for match in payload.get("sourcing_matches", []):
+        detail = (match.get("source_evidence") or {}).get("detail_observation") or {}
+        if "legacy_unverified_amount" in detail:
+            detail["display_price_cny"] = detail.pop("legacy_unverified_amount")
+        if match.pop("review_warning", None):
+            match["match_status"] = "confirmed"
+        for quote in match.get("quotes", []):
+            if quote.pop("review_warning", None):
+                quote["match_confirmed"] = True
+    return payload
 
 
 def opportunity_from_document(document, *, include_decision=True, include_next_step=False):
@@ -168,6 +183,8 @@ def opportunity_from_document(document, *, include_decision=True, include_next_s
             or any(not isinstance(value.get(key), list) or any(not isinstance(item, dict) for item in value[key])
                    for key in ("references", "concepts", "sourcing_matches", "demand_evidence", "research_results", "conversions"))):
         raise SelectionDatabaseError("Invalid opportunity document")
+    from app.services.evidence_quality import review_opportunity
+    review_opportunity(value)
     value.update(revision=document.revision, created_at=document.created_at, updated_at=document.updated_at)
     scope = opportunity_research_scope(value)
     references = [item for item in value.get("references", []) if item.get("scope") == scope]
@@ -685,6 +702,9 @@ class MarketOpportunityStore:
                     raise OpportunityError("CAPTURE_SOURCE_UNVERIFIED", "须先核对已保存采集记录中的商品身份")
             if data.get("match_status") == "confirmed" and len(data.get("match_reason", "")) < 4:
                 raise OpportunityError("MATCH_REASON_REQUIRED", "确认匹配需要规格核对说明")
+            from app.services.evidence_quality import check_match
+            if data.get("match_status") == "confirmed" and not check_match(data):
+                raise OpportunityError("MATCH_ATTRIBUTES_REQUIRED", "请逐项核对用途、形态、材质、尺寸和套装")
             detail = (verified_source or {}).get("detail_observation")
             if source.get("detail_task_id") and (not detail or detail.get("task_id") != source["detail_task_id"]
                                                 or detail.get("list_task_id") != source["capture_task_id"]
@@ -709,6 +729,11 @@ class MarketOpportunityStore:
             proposed = {**match, **data}
             if proposed.get("match_status") == "confirmed" and len(proposed.get("match_reason") or "") < 4:
                 raise OpportunityError("MATCH_REASON_REQUIRED", "确认匹配需要规格核对说明")
+            from app.services.evidence_quality import check_match
+            if proposed.get("match_status") == "confirmed" and not check_match(proposed):
+                raise OpportunityError("MATCH_ATTRIBUTES_REQUIRED", "请逐项核对用途、形态、材质、尺寸和套装")
+            if "match_status" in data:
+                match.pop("review_warning", None)
             if data.get("match_status", match["match_status"]) is None:
                 raise OpportunityError("INVALID_MATCH_STATUS", "匹配状态不能为 null")
             if _key(match.get("supplier_name")) != _key(proposed.get("supplier_name")):
@@ -724,6 +749,7 @@ class MarketOpportunityStore:
 
     def add_quote(self, opportunity_id, match_id, payload, *, expected_revision, request_id):
         from app.schemas.opportunity import OpportunityQuoteCreate
+        check_quote_supplier({}, payload)
         payload = OpportunityQuoteCreate(**{**payload, "request_id": request_id}).model_dump(mode="json", exclude={"request_id"})
         def change(value, data, _tx):
             match = find_sourcing_match(value, match_id)

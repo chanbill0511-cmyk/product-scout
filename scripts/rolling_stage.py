@@ -14,7 +14,8 @@ def update_agents(slot, source):
     domain = f"gui/{os.getuid()}"
     directory = Path.home()/"Library/LaunchAgents"
     for kind, folder in (("api", "backend"), ("web", "frontend")):
-        label = f"com.productscout.{slot}.{kind}"
+        prefix = "com.productscout.production" if config().get("workspace") == "production" else "com.productscout"
+        label = f"{prefix}.{slot}.{kind}"
         name = label+".plist"
         agent = directory/name
         body = plistlib.loads((ROOT/name).read_bytes())

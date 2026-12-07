@@ -76,6 +76,7 @@ def quote():
     return {
         "supplier_name": "Fixture supplier", "role": "PRIMARY", "match_confirmed": True,
         "quoted_price": 20, "quote_currency": "CNY", "quoted_at": timestamp(),
+        "sku_id": "fixture-SKU", "quantity_min": 10, "freight_terms": "excluded", "quote_source": "supplier_written",
         "quote_reference": "Fixture quotation Q-001", "offer_id": "123456", "variant": "Black, 500mL",
         "quote_sales_unit": {"label": "retail pack", "units_per_sale": 2},
         "moq": 10, "reason": "Written supplier quote names the selected product and pack size.",

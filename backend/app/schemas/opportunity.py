@@ -200,6 +200,7 @@ class OpportunityCapture(OpportunityModel):
 
 
 class SourcingMatchCreate(RequestIdentity):
+    verified_attributes: list[Literal["purpose","form","material","size","bundle"]] = Field(default_factory=list, max_length=5)
     concept_version_id: str = Field(min_length=1, max_length=200)
     source: Annotated[Union[OpportunityOfferURL, OpportunityCapture], Field(discriminator="kind")]
     supplier_name: Optional[str] = Field(default=None, max_length=200)
@@ -209,12 +210,16 @@ class SourcingMatchCreate(RequestIdentity):
 
 
 class SourcingMatchUpdate(OpportunityModel):
+    verified_attributes: list[Literal["purpose","form","material","size","bundle"]] = Field(default_factory=list, max_length=5)
     supplier_name: Optional[str] = Field(default=None, max_length=200)
     match_status: Optional[Literal["proposed", "confirmed", "rejected"]] = None
     match_reason: Optional[str] = Field(default=None, max_length=2000)
 
 
 class OpportunityQuoteCreate(RequestIdentity):
+    sku_id: str = Field(default="", max_length=200)
+    freight_terms: Optional[Literal["included","excluded"]] = None
+    quote_source: Optional[Literal["supplier_written","supplier_contract"]] = None
     supplier_name: str = Field(min_length=1, max_length=200)
     quoted_price: Optional[float] = Field(default=None, ge=0, le=1e9)
     quote_currency: Optional[Literal["CNY", "USD"]] = None
@@ -240,6 +245,10 @@ class OpportunityQuoteCreate(RequestIdentity):
             and self.moq and self.quoted_at and len(self.quote_reference) >= 4 and self.quote_sales_unit
         ):
             raise ValueError("确认报价须提供正数价格、币种、MOQ、日期、依据和销售单位")
+        if self.match_confirmed:
+            from app.services.supplier_quote import quote_admission_issues
+            if quote_admission_issues(self.model_dump(mode="json")):
+                raise ValueError("确认报价需供应商书面依据、SKU、数量档下限及运费口径，不能使用展示价")
         return self
 
 
@@ -260,6 +269,13 @@ class OpportunityDemandCreate(RequestIdentity):
 
     @model_validator(mode="after")
     def evidence_shape(self):
+        from app.services.evidence_quality import demand_problem
+        if self.source == "manual" and self.data_mode == "observed":
+            issue = demand_problem(self.model_dump())
+            if issue:
+                raise ValueError(issue)
+        if self.metric in {"SEARCH_VOLUME", "UNITS_SOLD", "SEARCH_FREQUENCY_RANK"} and self.value is not None and not self.value.is_integer():
+            raise ValueError("数量或排名须为整数")
         if self.captured_at and self.captured_at > datetime.now(timezone.utc):
             raise ValueError("资料时间不能晚于现在")
         if self.metric == "CONVERSION_RATE" and self.value is not None and self.value > 1:

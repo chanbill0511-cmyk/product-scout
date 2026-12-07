@@ -28,6 +28,7 @@ def source_edit(payload):
 def quotation(*, units=2, variant="Clear glass"):
     return {
         "supplier_name": "Verified supplier", "role": "PRIMARY", "match_confirmed": True,
+        "sku_id": "fixture-SKU", "quantity_min": 10, "freight_terms": "excluded", "quote_source": "supplier_written",
         "quoted_price": 18, "quote_currency": "CNY", "quote_reference": "Written quote fixture 1",
         "quoted_at": datetime.now(timezone.utc).isoformat(), "variant": variant,
         "quote_sales_unit": {"label": "retail pack", "units_per_sale": units},
@@ -177,3 +178,15 @@ def test_candidate_source_index_race_and_rekey_rollback(tmp_path, monkeypatch):
     assert reused and old["project_id"] == project["project_id"] and old["revision"] == 1
     new, reused = right.create_from_source(first, source, first["variant"], other_unit)
     assert not reused and new["project_id"] != project["project_id"]
+
+
+@pytest.mark.parametrize("change", [
+    {"quote_reference": "供应商 R$ 13.50"}, {"quote_reference": "报价币种不明"}, {"quote_source": None}, {"quote_source": "listing"}, {"quote_currency": None}, {"sku_id": ""},
+    {"freight_terms": None}, {"quantity_min": None}, {"quantity_min": 9}, {"quantity_max": 9},
+    {"quote_reference": "1688 商品详情 页面记录"}, {"quote_reference": "1688 列表价 18元"},
+    {"quote_reference": "https://detail.1688.com/offer/123456.html"},
+])
+def test_incomplete_or_display_price_is_not_a_supplier_quote(change):
+    from app.services.supplier_quote import quote_admission_issues
+    assert not quote_admission_issues(quotation())
+    assert quote_admission_issues({**quotation(), **change})

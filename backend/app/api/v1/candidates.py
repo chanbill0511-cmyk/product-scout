@@ -309,6 +309,11 @@ class SupplierConfirmationCreate(BaseModel):
     offer_id: str = Field(default="", max_length=100)
     variant: str = Field(default="", max_length=400)
     quote_sales_unit: Optional[CandidateSalesUnit] = None
+    sku_id: str = Field(default="", max_length=200)
+    freight_terms: Optional[Literal["included", "excluded"]] = None
+    quote_source: Optional[Literal["supplier_written", "supplier_contract"]] = None
+    quantity_min: Optional[int] = Field(default=None, gt=0, le=100000000, strict=True)
+    quantity_max: Optional[int] = Field(default=None, gt=0, le=100000000, strict=True)
 
 
 class DemandObservations(BaseModel):
@@ -744,6 +749,10 @@ async def create_supplier_confirmation(project_id: str, payload: SupplierConfirm
         raise HTTPException(status_code=422, detail="供应商角色仅支持 PRIMARY / ALTERNATIVE")
     if payload.quoted_at is not None and payload.quoted_at > datetime.now(timezone.utc):
         raise HTTPException(status_code=422, detail="报价时间不可晚于当前时间")
+    if payload.match_confirmed and payload.quote_sales_unit:
+        from app.services.supplier_quote import quote_admission_issues
+        if quote_admission_issues(payload.model_dump(mode="json")):
+            raise HTTPException(status_code=422, detail="确认报价须提供供应商书面依据、SKU、价格币种、起订量、数量档、日期及运费口径，不能使用展示价")
     project = await run_in_threadpool(candidate_project_store.add_supplier_confirmation, project_id, payload.model_dump(mode="json"), expected_revision=expected_revision)
     if not project:
         raise HTTPException(status_code=404, detail="Candidate project not found")
@@ -759,6 +768,9 @@ async def add_candidate_demand_evidence(project_id: str, payload: DemandEvidence
     if payload.captured_at > datetime.now(timezone.utc):
         raise HTTPException(status_code=422, detail="需求证据采集时间不可晚于当前时间")
     record = payload.model_dump(mode="json")
+    from app.services.evidence_quality import demand_problem
+    if payload.data_mode == "observed" and (issue := demand_problem(record)):
+        raise HTTPException(status_code=422, detail=issue)
     record["keyword"] = keyword
     if payload.source == "CSV":
         linked = await _linked_csv_demand(keyword, payload)

@@ -221,12 +221,13 @@ def test_supplier_price_does_not_claim_like_for_like_change_when_moq_changes():
         "quote_id": "quote-1", "scope": scope, "supplier_name": "Fixture supplier",
         "offer_id": "123456", "variant": "blue", "quote_sales_unit": p["sales_unit"],
         "quoted_price": 12, "quote_currency": "CNY", "moq": 500, "match_confirmed": True,
+        "sku_id": "fixture-SKU", "quantity_min": 500, "freight_terms": "excluded", "quote_source": "supplier_written",
         "quoted_at": "2026-11-01T00:00:00Z", "quote_reference": "explicit supplier quote",
     }
     p["sections"]["supply_chain"]["supplier_confirmations"] = [quote]
     freeze(p)
     quote["quoted_price"] = 10
-    quote["moq"] = 1000
+    quote["moq"] = quote["quantity_min"] = 1000
     quote["quote_id"] = "quote-2"
     changes = {x["field"]: x for x in build_candidate_changes(p)["items"]}
     assert changes["quote.quoted_price"]["status"] == "not_comparable"

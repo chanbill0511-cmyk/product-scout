@@ -1,12 +1,15 @@
-"""Bounded, read-only HTTP soak check for an existing local ProductScout test stack."""
+"""Bounded, read-only HTTP soak check for an existing local ProductScout stack."""
 import argparse
+import os
 import concurrent.futures
 import json
 import math
 import time
 from urllib.request import build_opener, ProxyHandler
 
-URLS = {3000: "api/v1/auth/status", 8000: "ready", 8002: "api/v1/health"}
+EXPECTED = os.environ.get("PRODUCTSCOUT_EXPECTED_WORKSPACE", "test")
+SHIFT = 100 if EXPECTED == "production" else 0
+URLS = {3000+SHIFT: "api/v1/auth/status", 8000+SHIFT: "ready", 8002+SHIFT: "api/v1/health"}
 
 
 def check(port):
@@ -16,10 +19,10 @@ def check(port):
             f"http://127.0.0.1:{port}/{URLS[port]}", timeout=4
         ) as response:
             body = json.load(response)
-        if port == 3000:
-            ok = body["data"]["initialized"] is True and response.headers.get("X-Workspace-Scope") == "test"
-        elif port == 8000:
-            ok = body["status"] == "ok" and body["workspace"] == "test"
+        if port == 3000+SHIFT:
+            ok = body["data"]["initialized"] is True and response.headers.get("X-Workspace-Scope") == EXPECTED
+        elif port == 8000+SHIFT:
+            ok = body["status"] == "ok" and body["workspace"] == EXPECTED
         else:
             ok = body["status"] == "ok" and body["cache_connected"] is True
         status = "ok" if ok else "not_ready"

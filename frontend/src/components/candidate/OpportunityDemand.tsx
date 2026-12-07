@@ -154,6 +154,7 @@ export default function OpportunityDemand({
                 {record.amazon_badge.promo_price_usd != null && ` · 促销价 $${record.amazon_badge.promo_price_usd.toFixed(2)}`}
                 {` · ${new Date(record.captured_at).toLocaleDateString("zh-CN")} · 页面观测`}
               </> : <>{record.summary || marketMetricLabel(record.metric)} · {record.value ?? "定性"} · {dataModeLabel(record.data_mode)}</>}
+              {record.review_warning && <strong className="block text-amber-800">待复核 · {record.review_warning}。原记录已保留，不计入定量需求。</strong>}
               {record.period ? ` · 周期 ${record.period}` : " · 周期未知"}
             </p>
           ))}
@@ -213,6 +214,7 @@ export default function OpportunityDemand({
       </form> : (
         <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
           <p className="text-sm font-medium">手工记录需求依据</p>
+          <p className="text-sm text-slate-600">请按原始报表填写件数或搜索量。看到「1K+ bought in past month」时，请使用<button type="button" onClick={() => setSource("amazon_badge")} className="mx-1 text-primary-700 underline">Amazon 商品页观测</button>。排名和趋势指数只能作参考。</p>
           <label className="block text-sm">来源方法
             <select className="field mt-1" value={mode} onChange={(event) => setMode(event.target.value)}>
               <option value="unknown">未知</option><option value="estimated">估算</option><option value="observed">实际观察</option>
