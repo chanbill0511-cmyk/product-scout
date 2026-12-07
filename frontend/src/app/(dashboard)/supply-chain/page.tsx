@@ -1080,18 +1080,20 @@ export default function SupplyChainPage() {
   // 仅在用户主动检查时访问本地采集服务，不在页面加载时探测。
   const [blockedUntil, setBlockedUntil] = useState<string>();
   const [siteSession, setSiteSession] = useState<SiteObservation>({});
+  const [diagnostics,setDiagnostics] = useState<{main_enabled?:boolean;navigation_enabled?:boolean;remaining?:number;last_success?:{at?:string;count?:number}}>();
   const checkScraperStatus = async () => {
     try {
       const res = await fetch("/api/v1/supply-chain/scraper-status");
       const data = await res.json();
       const d = data?.data;
+      setDiagnostics(d);
       setScraperOnline(d?.connected ?? false);
       setBrowserReady(d?.browser_ready ?? false);
       setProfileEnrichment(d?.profile_enrichment ?? null);
       setDetailEnrichment(d?.detail_enrichment ?? null);
       setSiteSession(d?.site_session ?? {});
       setBlockedUntil(d?.blocked_until || undefined);
-    } catch { setScraperOnline(false); setBrowserReady(false); setSiteSession({}); }
+    } catch { setDiagnostics(undefined); setScraperOnline(false); setBrowserReady(false); setSiteSession({}); setBlockedUntil(undefined); }
   };
 
   useEffect(() => {
@@ -1721,6 +1723,11 @@ export default function SupplyChainPage() {
                 {blockedUntil && <b className="text-amber-900"> · 冷却至 {new Date(blockedUntil).toLocaleTimeString("zh-CN")}</b>}
                 {siteSession.observed_at && ` · ${formatSnapshotTime(siteSession.observed_at)} 观测`}
               </span>
+              {diagnostics && <div className="w-full text-xs leading-6 text-slate-700" role="status">
+                主开关 {diagnostics.main_enabled == null ? "未知" : diagnostics.main_enabled ? "已开启" : "已关闭"} · 浏览器导航 {diagnostics.navigation_enabled == null ? "未检查" : diagnostics.navigation_enabled ? "已开启" : "已关闭"} · 今日剩余 {diagnostics.remaining ?? "未知"} 页（UTC）
+                <span className="ml-2">最近成功采集 {diagnostics.last_success?.at ? formatSnapshotTime(diagnostics.last_success.at) + " · " + (diagnostics.last_success.count ?? "未知") + " 件" : "暂无可核对记录"}</span>
+                {(!diagnostics.main_enabled || diagnostics.navigation_enabled === false || diagnostics.remaining === 0) && <Link href={diagnostics.main_enabled ? "/settings#scraper-control" : "/settings#runtime-scraper_1688"} className="ml-2 underline">核对许可和额度</Link>}
+              </div>}
               <StartScraperService serviceOnline={scraperOnline === true} onReady={result=>{setScraperOnline(result.service_ready);setBrowserReady(result.browser_ready);setBudgetRefresh(n=>n+1);}} />
               {profileEnrichment?.enabled && (
                 <span
@@ -1794,12 +1801,13 @@ export default function SupplyChainPage() {
                     } catch (e: any) {
                       const failure=scraperFailure(e,"浏览器准备失败，请检查后端状态");setScraperError(failure.message);setScraperErrorCode(failure.code);
                     }
+                    await checkScraperStatus();
                     setScraperRestarting(false);
                   }}
                   disabled={scraperRestarting}
                   className="text-xs px-2 py-0.5 bg-primary text-white rounded hover:bg-primary-700 disabled:opacity-50 transition"
                 >
-                  {scraperRestarting ? "准备中..." : "准备采集浏览器"}
+                  {scraperRestarting ? "检查中…" : "检查并恢复采集环境"}
                 </button>
               {scraperError && (
                 <span role="alert" className="text-xs text-red-600 ml-1">{scraperError}{scraperErrorCode && SCRAPER_SETTINGS_CODES.has(scraperErrorCode) && <> · <Link href={scraperErrorCode === "INTEGRATION_DISABLED" ? "/settings#runtime-scraper_1688" : "/settings#scraper-control"} className="underline">前往设置许可与额度</Link></>}{scraperErrorCode === "AUTH_REQUIRED" && <> · 请完成验证并等待冷却，不会自动清除。</>}</span>

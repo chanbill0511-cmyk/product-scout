@@ -144,6 +144,14 @@ async def test_scraper_status_reports_live_source(monkeypatch):
         async def get_product_detail_status(self):
             return {"status": "ready"}
 
+        async def get_latest_success(self):
+            return {"run":{"status":"succeeded","finished_at":"2026-12-01T00:00:00Z"},"result":{"products":[{},{}]}}
+
+        async def runtime_request(self, method, path):
+            if path.endswith("site-session"):
+                return {"state":"unknown"}
+            return {"budget":{"remaining":7},"policy":{"enabled":True}}
+
     from app.integrations import scraper_1688_client
 
     monkeypatch.setattr(scraper_1688_client, "scraper_1688", FakeScraper())
@@ -153,6 +161,8 @@ async def test_scraper_status_reports_live_source(monkeypatch):
     assert response.status_code == 200
     assert response.json()["source"] == "real"
     assert response.json()["data"]["mode"] == "live"
+    assert response.json()["data"]["remaining"] == 7
+    assert response.json()["data"]["last_success"]["count"] == 2
 
 
 async def test_1688_task_reuses_matching_persistent_history(monkeypatch):

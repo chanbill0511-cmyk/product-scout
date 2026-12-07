@@ -64,7 +64,10 @@ def active_profit_screen(value, version_id=None, *, latest=False):
     record = max(screens.values(), key=lambda row: row["at"], default=None) if latest else screens.get(version_id or "draft")
     if not record:
         return None
-    context, _ = screen_context(value, record["context"]["version_id"])
+    from app.services.amazon_comparable import frozen_conflicts
+    context, version = screen_context(value, record["context"]["version_id"])
+    if version and frozen_conflicts(version, value):
+        return {**record, "stale": True, "benchmark": None}
     fresh = datetime.now(timezone.utc) - datetime.fromisoformat(record["at"]) <= timedelta(days=30)
     return {**record, "stale": not fresh or context != record["context"]}
 
@@ -80,6 +83,8 @@ def calculate_profit_screen(value, data, context, version):
         **({"duty_tax_ratio": data["duty_rate"]} if data.get("duty_rate") is not None else {}))
     comparable = None
     if version:
+        from app.services.amazon_comparable import guard_benchmark
+        guard_benchmark(version, value)
         scoped = {**value, "research_scope": context["scope"]}
         asins = sorted(comparable_concept_asins(scoped, version, context["scope"]))
         comparable = build_concept_benchmark(scoped, version, reference={"asin": asins[0]} if asins else None)
@@ -123,7 +128,10 @@ def profit_threshold_views(value):
     views = {}
     now = datetime.now(timezone.utc)
     for key, record in (value.get("profit_thresholds") or {}).items():
-        context, _ = screen_context(value, record["context"]["version_id"])
+        from app.services.amazon_comparable import frozen_conflicts
+        context, version = screen_context(value, record["context"]["version_id"])
+        if version and frozen_conflicts(version, value):
+            context = None
         age = now - datetime.fromisoformat(record["at"])
         views[key] = {**record, "stale": context != record["context"] or not timedelta(0) <= age <= timedelta(days=30)}
     return views

@@ -108,6 +108,9 @@ def _fee_reference(results, scope, asin, target_price, fulfillment, now, *, ship
 
 
 def comparable_concept_asins(opportunity, version, scope):
+    from app.services.amazon_comparable import frozen_conflicts
+    if frozen_conflicts(version, opportunity):
+        return set()
     confirmed = set(version.get("comparable_reference_ids") or [])
     frozen = {item["reference_id"]: item for item in version.get("reference_snapshots") or []}
     return {item["asin"] for item in opportunity["references"] if item["reference_id"] in confirmed
@@ -126,6 +129,8 @@ def build_concept_benchmark(opportunity, version, *, reference=None, now=None):
     return {"version_id": version["version_id"], "target_price_usd": version.get("target_price_usd"),
             "sales_unit": version["sales_unit"], "fulfillment": opportunity.get("fulfillment"),
             "prices": [{"asin": asin, **observations[asin]} for asin in sorted(observations)],
+            "search_page_observations": [r["search_observations"][-1] for r in version.get("reference_snapshots") or []
+                                         if r.get("asin") in comparable and r.get("search_observations")],
             "fee_reference": _fee_reference(opportunity["research_results"], scope,
                                             fee_asin if fee_asin in comparable else None,
                                             version.get("target_price_usd"), opportunity.get("fulfillment"), now)}

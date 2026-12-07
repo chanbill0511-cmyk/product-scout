@@ -1,3 +1,4 @@
+import SearchEvidence, { type SearchEvidenceRow } from "@/components/research/SearchEvidence";
 import Link from "next/link";
 
 export type ConceptEconomicsData = {
@@ -6,6 +7,7 @@ export type ConceptEconomicsData = {
   version?: number;
   target_price_usd?: number | null;
   sales_unit?: { label: string; units_per_sale: number };
+  search_page_observations?: SearchEvidenceRow[];
   prices?: { asin: string; state: string; price_min_usd?: number; price_max_usd?: number; snapshot_id?: string; observed_at?: string }[];
   fee_reference?: { amount_usd: number; asin: string; snapshot_id: string; selling_price_usd: number; fulfillment: string; historical: boolean; observed_at?: string } | null;
   quote?: { quote_id: string; quoted_price: number; quote_currency: string; supplier_name: string; moq: number; quantity_min?: number; quantity_max?: number; historical: boolean };
@@ -36,6 +38,7 @@ export default function ConceptEconomics({ data, onProfit }: { data: ConceptEcon
     <details className="mt-3 border-t border-slate-200 pt-2 text-sm">
       <summary className="cursor-pointer font-medium text-blue-700">查看方案转入时的市场和费用依据</summary>
       <p className="mt-2 text-xs text-slate-600">价格来自已核对规格与件数的直接竞品，按商品页面计且不含运费。</p>
+      <SearchEvidence rows={data.search_page_observations}/>
       {priceRows.length ? <ul className="mt-1 space-y-1 text-xs">{priceRows.map((item) => <li key={item.asin}>{item.asin} · {usd(item.price_min_usd)}{item.price_min_usd !== item.price_max_usd ? `–${usd(item.price_max_usd)}` : ""}{item.state === "historical" ? " · 历史报价" : ""} · {item.observed_at ? new Date(item.observed_at).toLocaleString("zh-CN") : "时间待核对"}{item.snapshot_id && <> · <Link className="text-blue-700 underline" href={original(item.snapshot_id)}>查看出处</Link></>}</li>)}</ul> : <p className="mt-1 text-xs text-slate-600">暂无该方案已核对的竞品报价。</p>}
       {fee && <div className="mt-3 text-xs">
         <p>参考 ASIN {fee.asin} · 售价 {usd(fee.selling_price_usd)} · {fee.fulfillment} · 买家运费 $0 · 估算 {usd(fee.amount_usd)}{fee.historical ? " · 历史估算" : ""} · <Link className="text-blue-700 underline" href={original(fee.snapshot_id)}>查看出处</Link></p>

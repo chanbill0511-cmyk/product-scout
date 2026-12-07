@@ -7,6 +7,7 @@ sampling, cash, risk and execution eligibility.
 from copy import deepcopy
 import uuid
 
+from app.services.amazon_comparable import guard_benchmark
 from app.services.opportunity_concept_analysis import build_concept_benchmark
 
 from app.core.selection_db import SelectionDB, RevisionConflict, SelectionDatabaseError
@@ -233,6 +234,7 @@ class OpportunityCandidateStore:
             live = next((r for r in opportunity["references"] if r.get("reference_id") == data["primary_reference_id"]), None)
             if not reference or not live or live.get("scope") != scope or live.get("role") == "excluded":
                 raise OpportunityError("PRIMARY_REFERENCE_MISMATCH", "主参考须属于当前方案且未被排除")
+        guard_benchmark(version, opportunity, reference)
         match = find_sourcing_match(opportunity, data.get("match_id")) if data.get("match_id") else None
         if not match or match.get("concept_version_id") != version["version_id"] or match.get("scope") != scope or match.get("match_status") == "rejected":
             raise OpportunityError("SOURCE_MATCH_MISMATCH", "复用须选择当前方案未排除的同一实物货源")
@@ -352,6 +354,7 @@ class OpportunityCandidateStore:
                 live = next((r for r in opportunity["references"] if r["reference_id"] == payload["primary_reference_id"]), None)
                 if not reference or not live or live["scope"] != scope or live["role"] == "excluded":
                     raise OpportunityError("PRIMARY_REFERENCE_MISMATCH", "主参考须属于当前方案且未被排除")
+            guard_benchmark(version, opportunity, reference)
             match = find_sourcing_match(opportunity, payload["match_id"]) if payload["match_id"] else None
             if payload["match_id"] and (not match or match["concept_version_id"] != version["version_id"]
                     or match["scope"] != scope or match["match_status"] == "rejected"):

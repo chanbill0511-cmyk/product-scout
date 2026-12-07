@@ -24,7 +24,7 @@ def build_keyword_opportunity_matrix(
     keyword = _normalize_keyword(keyword)
     related_keywords = related_keywords or []
     trend_points = trend_points or []
-    if observed_only:
+    if observed_only or search_volume is None or competition_index is None or cpc is None:
         return _build_observed_matrix(keyword, search_volume, competition_index, cpc, related_keywords, competitor_evidence, limit)
 
     candidates = _candidate_keywords(
@@ -94,9 +94,9 @@ def _build_observed_matrix(
         candidate_cpc = candidate["cpc"]
         items.append({
             **candidate,
-            "rank": rank,
+            "rank": None,
             "opportunity_score": None,
-            "priority": "WATCH",
+            "priority": None,
             "intent": _intent_label(candidate["keyword"]),
             "score_breakdown": {
                 "demand": round(_demand_score(volume), 1) if volume is not None else None,
@@ -107,7 +107,7 @@ def _build_observed_matrix(
                 "competitor": None,
             },
             "reason_codes": ["NEEDS_VERIFIED_METRICS"],
-            "next_action": _next_action("WATCH", candidate["keyword"]),
+            "next_action": "补充可核验的同口径数据",
         })
     competitor = _competitor_signal(competitor_evidence if competition_index is not None else None)
     return {
@@ -129,17 +129,8 @@ async def build_keyword_opportunity_matrix_for_keyword(
     related_keywords: Optional[list[dict]] = None,
     limit: int = 12,
 ) -> dict:
-    evidence = await load_competitor_evidence(keyword)
-    return build_keyword_opportunity_matrix(
-        keyword=keyword,
-        search_volume=search_volume,
-        competition_index=competition_index,
-        cpc=cpc,
-        trend_points=trend_points,
-        related_keywords=related_keywords,
-        competitor_evidence=evidence,
-        limit=limit,
-    )
+    from app.services.keyword_outlook import evidence_matrix
+    return await evidence_matrix(keyword, [row.get("keyword") for row in related_keywords or []], limit)
 
 
 def _candidate_keywords(
@@ -175,10 +166,10 @@ def _candidate_keywords(
     return candidates
 
 
-def _score_keyword(candidate: dict, root_keyword: str, trend_signal: dict, competitor_signal: dict) -> dict:
+def _score_keyword(candidate: dict, root_keyword: str, trend_signal: dict, competitor_signal: dict, *, percent_scale=False) -> dict:
     kw = candidate["keyword"]
     volume = _safe_int(candidate.get("search_volume"))
-    competition = _normalize_competition(candidate.get("competition_index"))
+    competition = candidate["competition_index"] if percent_scale else _normalize_competition(candidate.get("competition_index"))
     cpc = _safe_float(candidate.get("cpc"), 0.8)
 
     demand_score = _demand_score(volume)

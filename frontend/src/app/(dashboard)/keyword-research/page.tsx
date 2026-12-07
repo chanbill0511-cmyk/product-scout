@@ -5,6 +5,8 @@ import Link from "next/link";
 import { BarChart3, ExternalLink, Search, Target } from "lucide-react";
 import MarketImport from "@/components/market/MarketImport";
 import OpportunityToolContext from "@/components/research/OpportunityToolContext";
+import SearchObservation from "@/components/research/SearchObservation";
+import KeywordOutlook from "@/components/research/KeywordOutlook";
 import ResearchSave from "@/components/research/ResearchSave";
 import AuthenticatedLink from "@/components/ui/AuthenticatedLink";
 import { apiRequest } from "@/lib/api";
@@ -77,7 +79,7 @@ export default function KeywordResearchPage() {
     <OpportunityToolContext />
     <header className="mb-5">
       <h1 className="text-3xl font-bold tracking-tight text-slate-900">关键词研究</h1>
-      <p className="mt-1 text-sm text-slate-600">核对 Amazon 美国站完整搜索词的需求变化和头部点击商品。</p>
+      <p className="mt-1 text-sm text-slate-600">输入美国站关键词，查看已归档的官方报告、搜索结果观察和两年趋势。</p>
     </header>
     <form className="flex flex-wrap items-end gap-3 rounded-xl border border-slate-200 bg-white p-4" onSubmit={event => { event.preventDefault(); void search(query); }}>
       <label className="min-w-0 flex-1 text-sm font-medium">美国站关键词
@@ -87,6 +89,7 @@ export default function KeywordResearchPage() {
     </form>
     {error && <p role="alert" className="mt-3 text-sm text-red-700">{error}</p>}
 
+    <SearchObservation keyword={results?.keyword || query} />
     {results && <div className="mt-5 space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="break-all text-lg font-semibold text-slate-900">{results.keyword}</h2>
@@ -96,6 +99,7 @@ export default function KeywordResearchPage() {
         </div>
       </div>
 
+      <p className="text-xs leading-5 text-slate-600">没有品牌备案也可以先发现商品，或在卖家后台查看<a className="underline" href="https://sell.amazon.com/tools/product-opportunity-explorer" target="_blank" rel="noreferrer">商品机会探测器（POE）</a>的账号权限。搜索查询绩效（SQP）需要相应的品牌分析权限。</p>
       {importing && <MarketImport key={results.keyword} keyword={results.keyword} officialKeyword onImported={() => void search(results.keyword, true)} />}
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]">
@@ -148,6 +152,7 @@ export default function KeywordResearchPage() {
           </>}
         </section>
       </div>
+      <KeywordOutlook keyword={results.keyword} key={results.keyword + JSON.stringify(results.trend_series.map(s=>s.points.at(-1)?.sources[0]?.import_id))} />
       <ResearchSave entrypoint="keyword_research" keyword={results.keyword} title={results.keyword} summary={`关键词 ${results.keyword} 的研究线索。`} />
     </div>}
   </div>;

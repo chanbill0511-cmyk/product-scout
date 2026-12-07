@@ -75,12 +75,14 @@ export default function OpportunityConcept(props: any) {
       <p className="text-xs text-slate-500">已选 {refIds.length} 个参考商品。可在“参考商品”步骤勾选或取消；已有方案载入时保留原选择。</p>
       {comparableReferences.length > 0 && <fieldset className="space-y-1 rounded-lg border border-slate-200 p-3">
         <legend className="px-1 text-sm font-medium">核对同规格竞品</legend>
-        <p className="text-xs text-slate-600">仅勾选已确认用途、规格和每包件数可比较的商品。更改规格或销售单位后需重新核对。</p>
+        <p className="text-xs text-slate-600">按标题自动分组。仅勾选已核对用途、材质、形态、尺寸和件数的同组商品，明确冲突的商品无法合并核价。更改规格或销售单位后需重新核对。</p>
         {comparableReferences.map((item: any) => <label key={item.reference_id} className="flex items-start gap-2 text-sm">
           <input type="checkbox" className="mt-1" checked={comparableRefIds.includes(item.reference_id)} onChange={(event) => {
             const checked = event.target.checked;
             setComparableRefIds((current: string[]) => checked ? [...current, item.reference_id] : current.filter((id) => id !== item.reference_id));
-          }} />{item.title || item.asin}{item.title ? ` · ${item.asin}` : ""}
+          }} /><span>{item.title || item.asin}{item.title ? ` · ${item.asin}` : ""}
+            <span className="block text-xs text-slate-600">{item.comparison_group || item.search_observations?.at(-1)?.group || "规格待核对"}</span>
+          </span>
         </label>)}
       </fieldset>}
       {feedbackHypotheses.length > 0 && <details className="rounded-lg border border-slate-200 p-3">

@@ -1,4 +1,7 @@
 """Stdlib-only frozen-ledger checks. Never import the app, credentials, or network."""
+import base64
+import gzip
+import io
 import hashlib
 import importlib.util
 from pathlib import Path
@@ -206,6 +209,25 @@ def validate_test_quarantine(payloads):
 
 def validate_opportunity_ledger(payloads,revisions):
     validate_test_quarantine(payloads)
+    pages = {key: data for (ns,key),data in payloads.items() if ns == "amazon_search_observations"}
+    files = {key: data for (ns,key),data in payloads.items() if ns == "amazon_search_observation_html"}
+    require(set(pages) == set(files), "Search observation file index mismatch")
+    for key, page in pages.items():
+        require(page.get("snapshot_id") == key and page.get("marketplace") == "US"
+                and page.get("keyword") and page.get("source_url"), "Search observation identity mismatch")
+        timestamp(page.get("captured_at"))
+        products = page.get("products")
+        require(isinstance(products, list) and 0 < len(products) == page.get("count")
+                and all(row.get("position") == n and row.get("is_demand_evidence") is False
+                        and row.get("is_scoring_eligible") is False and re.fullmatch(r"[A-Z0-9]{10}", row.get("asin",""))
+                        for n,row in enumerate(products, 1)), "Invalid search observation products")
+        try:
+            compressed = base64.b64decode(files[key]["gzip_base64"], validate=True)
+            with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+                raw = stream.read(12*1024*1024+1)
+        except Exception as exc:
+            raise ValueError("Invalid search observation archive") from exc
+        require(len(raw) <= 12*1024*1024 and hashlib.sha256(raw).hexdigest() == key, "Search observation hash mismatch")
     def purged_link(kind, identity, counterpart_id, conversion_id):
         marker=payloads.get(('purged_selection',kind+':'+str(identity))) or {}
         return {'counterpart_id':counterpart_id,'conversion_id':conversion_id} in marker.get('links',[])
@@ -229,6 +251,14 @@ def validate_opportunity_ledger(payloads,revisions):
         references=keyed(value.get('references'),'reference_id')
         def reference(item):
             require(scope_ok(item.get('scope'),identity),'Reference scope mismatch')
+            for observed in item.get("search_observations", []):
+                page = pages.get(observed.get("snapshot_id"))
+                pos = observed.get("position")
+                require(page and page["keyword"] == item["scope"]["keyword"] and type(pos) is int
+                        and 1 <= pos <= page["count"] and item["asin"] == observed.get("asin")
+                        and observed == dict(page["products"][pos-1], snapshot_id=page["snapshot_id"],
+                            captured_at=page["captured_at"], source_url=page["source_url"], marketplace="US"),
+                        "Search observation reference mismatch")
             result_id=item.get('research_result_id')
             if result_id:
                 original=results.get(result_id)
@@ -359,6 +389,20 @@ def validate_opportunity_ledger(payloads,revisions):
         require(key==hashed(request_key) and record.get('signature')==hashed(record['input']),'Opportunity request key/signature mismatch')
         entity=record.get('entity_id')
         if operation=='create':covered[owner]['create']=True;continue
+        if operation == "search_observation":
+            page = pages.get(entity)
+            positions = record["input"].get("positions")
+            require(page and entity == record["input"].get("snapshot_id") and isinstance(positions, list)
+                    and 0 < len(positions) <= 50, "Invalid search observation request")
+            for pos in positions:
+                require(type(pos) is int and 1 <= pos <= page["count"], "Invalid search observation position")
+                ref = next((item for item in registry["references"].values()
+                            if item["asin"] == page["products"][pos-1]["asin"]), {})
+                require(any(obs.get("snapshot_id") == entity and obs.get("position") == pos
+                            for item in [ref, *ref.get("evidence_history", [])]
+                            for obs in item.get("search_observations", [])), "Search observation request target missing")
+                covered[owner]["references"].add(ref["reference_id"])
+            continue
         if operation == "profit_screen":
             require(entity == (record["input"].get("concept_version_id") or "draft")
                     and entity in opportunities[owner].get("profit_screens", {}), "Profit screen request target missing")

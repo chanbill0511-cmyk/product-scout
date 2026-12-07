@@ -1,5 +1,6 @@
 "use client";
 
+import SearchEvidence, { type SearchEvidenceRow } from "@/components/research/SearchEvidence";
 import { useRef, useState, type FormEvent } from "react";
 import { apiRequest } from "@/lib/api";
 import { opportunityError } from "@/lib/useDiscoveryJob";
@@ -26,7 +27,7 @@ type Screen = {
     first_order: {capital_required:number};
     fees?: {fba_fee?: number};
   };
-  benchmark?: {prices: {asin:string;price_min_usd:number}[];fee_reference?:{amount_usd:number;asin:string;expires_at?:string} | null};
+  benchmark?: {search_page_observations?:SearchEvidenceRow[];prices: {asin:string;price_min_usd:number}[];fee_reference?:{amount_usd:number;asin:string;expires_at?:string} | null};
 };
 
 export type Threshold = {
@@ -150,6 +151,7 @@ export default function OpportunityProfitScreen({ screen, summary, threshold, ve
       <p>首单资金 ${screen.result.first_order.capital_required.toFixed(2)} · 10% 利润率下采购与头程上限 {stress?.max_purchase_cost_at_10pct_margin == null || !inputs ? "当前组合不可达" : `$${(stress.max_purchase_cost_at_10pct_margin + inputs.shipping_cost).toFixed(2)}/套`}</p>
       {!!stress?.sensitivity_ranking?.length && <p className="text-xs text-slate-600">主要敏感项 {stress.sensitivity_ranking.slice(0, 2).map(item => item.scenario).join(" · ")}</p>}
       {screen.fba_estimate && <p className="text-xs text-slate-600">方案包装配送费估算 ${screen.fba_estimate.amount.toFixed(2)} · {screen.fba_estimate.reference}</p>}
+      <SearchEvidence rows={screen.benchmark?.search_page_observations}/>
       {!!prices.length && <p className="text-xs text-slate-600">已核对可比样本 {prices.length} · {prices.map(row => `${row.asin} $${row.price_min_usd.toFixed(2)}`).join(" · ")}</p>}
       {proxy && <p className="text-xs text-slate-600">竞品 {proxy.asin} 官方费用估算 ${proxy.amount_usd.toFixed(2)} · 供对照</p>}
     </div>}

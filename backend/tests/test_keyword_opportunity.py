@@ -61,7 +61,7 @@ def test_keyword_opportunity_matrix_uses_competitor_signal():
 
 @pytest.mark.asyncio
 async def test_keyword_opportunity_matrix_endpoint(monkeypatch):
-    async def fake_load(_keyword):
+    async def fake_load(_keyword, **kwargs):
         return None
 
     monkeypatch.setattr("app.services.keyword_opportunity_service.load_competitor_evidence", fake_load)
@@ -78,6 +78,8 @@ async def test_keyword_opportunity_matrix_endpoint(monkeypatch):
         )
     )
 
+    assert response.data["ignored_unverified_inputs"]
+    assert all(r["rank"] is None and r["priority"] is None and r["opportunity_score"] is None for r in response.data["items"])
     assert response.success is True
     assert response.data["items"]
     assert response.data["items"][0]["keyword"] in {"desk organizer", "small desk organizer"}

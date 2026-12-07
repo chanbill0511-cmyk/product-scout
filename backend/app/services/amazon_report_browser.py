@@ -222,9 +222,13 @@ class SellerCentralBrowser:
         finally:
             await socket.close()
 
-    async def launch(self):
+    async def launch(self, *, start_url=SELLER):
+        if start_url not in (SELLER, "about:blank"):
+            raise ValueError("Unsupported launch destination")
         try:
             async with self.connection() as control:
+                if start_url == "about:blank":
+                    return
                 targets = (await control.call("Target.getTargets")).get("targetInfos", [])
                 target = next((t for t in targets if t.get("type") == "page" and
                     str(t.get("url", "")).startswith(SELLER + "/")), None)
@@ -245,7 +249,7 @@ class SellerCentralBrowser:
         ua = "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome Safari/537.36 " + AGENT
         self.process = subprocess.Popen([executable, f"--user-data-dir={self.profile}", "--remote-debugging-port=0",
                                          "--remote-debugging-address=127.0.0.1", f"--user-agent={ua}",
-                                         "--no-first-run", "--no-default-browser-check", SELLER],
+                                         "--no-first-run", "--no-default-browser-check", start_url],
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
     @asynccontextmanager

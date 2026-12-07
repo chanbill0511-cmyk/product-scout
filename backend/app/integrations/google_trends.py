@@ -91,13 +91,13 @@ class GoogleTrendsFetcher:
                 }
                 if proxy_url:
                     kwargs["proxies"] = proxy_url
-                    logger.info(f"Google Trends 使用代理: {proxy_url[:30]}...")
+                    logger.info("Google Trends 使用已配置代理")
                 self._pytrends = TrendReq(**kwargs)
                 self._build_time = now
                 self._connection_fail_time = 0
                 logger.info("Google Trends 连接成功")
             except Exception as e:
-                logger.warning(f"Google Trends 连接失败 (冷却 {self._connection_cooldown}s): {e}")
+                logger.warning("Google Trends 连接失败，冷却 %ss", self._connection_cooldown)
                 self._pytrends = None
                 self._connection_fail_time = now
         return self._pytrends
@@ -112,7 +112,7 @@ class GoogleTrendsFetcher:
                 time.sleep(sleep_time)
             self._last_request_time = time.time()
 
-    def fetch(self, keyword: str, days: int = 90, timeout: int = 20) -> Optional[list]:
+    def fetch(self, keyword: str, days: int = 90, timeout: int = 20, *, weekly: bool = False) -> Optional[list]:
         """
         获取单个关键词的趋势数据（在独立线程中运行，避免阻塞事件循环）
         返回 list[TrendPoint] 或 None
@@ -151,8 +151,10 @@ class GoogleTrendsFetcher:
 
                     points = []
                     for idx, row in data.iterrows():
+                        if weekly and (bool(row.get("isPartial", False)) or keyword not in row):
+                            continue
                         val = float(row.get(keyword, 0))
-                        if val > 0:
+                        if val > 0 or (weekly and val == 0):
                             points.append(TrendPoint(date=idx.date(), value=round(val, 1)))
 
                     if points:
@@ -162,7 +164,7 @@ class GoogleTrendsFetcher:
                     return None
 
                 except Exception as e:
-                    logger.warning(f"Google Trends 请求失败 (尝试 {attempt + 1}/{self._max_retries}): {keyword} — {e}")
+                    logger.warning(f"Google Trends 请求失败 (尝试 {attempt + 1}/{self._max_retries}): {keyword} — {type(e).__name__}")
                     if attempt < self._max_retries - 1:
                         time.sleep(random.uniform(2, 5))
                         self._pytrends = None

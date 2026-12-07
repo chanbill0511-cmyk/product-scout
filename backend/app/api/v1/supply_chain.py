@@ -868,11 +868,19 @@ async def scraper_status():
     detail_enrichment = None
     site_session = {"state": "unknown"}
     blocked_until = None
+    runtime = {}
+    last_success = None
+    main_enabled = integration_runtime.policy(SCRAPER_1688).get("enabled")
     if available:
         health = await scraper_1688.get_health()
         browser_ready = health.get("browser_ready", False) if health else False
         profile_enrichment = await scraper_1688.get_store_profile_status()
         detail_enrichment = await scraper_1688.get_product_detail_status()
+        snapshot = await scraper_1688.get_latest_success()
+        if snapshot and (snapshot.get("run") or {}).get("status") == "succeeded":
+            run, result = snapshot["run"], snapshot.get("result") or {}
+            last_success = {"at":result.get("captured_at") or run.get("finished_at"),
+                "count":len(result["products"]) if isinstance(result.get("products"),list) else run.get("result_count")}
         try:
             site_session = await scraper_1688.runtime_request("GET", "/runtime/site-session")
             runtime = await scraper_1688.runtime_request("GET", "/runtime")
@@ -884,6 +892,10 @@ async def scraper_status():
     return APIResponse(
         data={
             "connected": available,
+            "main_enabled": main_enabled,
+            "navigation_enabled": ((runtime or {}).get("policy") or {}).get("enabled"),
+            "remaining": ((runtime or {}).get("budget") or {}).get("remaining"),
+            "last_success": last_success,
             "browser_ready": browser_ready,
             "url": scraper_1688.base_url,
             "mode": "live" if (available and browser_ready) else ("cdp" if available else "unavailable"),

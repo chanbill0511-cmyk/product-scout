@@ -2,10 +2,8 @@
 from typing import Union
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
-from app.schemas.common import APIResponse, now_iso
-from app.services.keyword_opportunity_service import (
-    build_keyword_opportunity_matrix_for_keyword,
-)
+from app.schemas.common import APIResponse
+from app.services.keyword_outlook import evidence_matrix, google_history
 
 from app.services.amazon_keyword_reports import keyword_report_evidence
 from app.services.market_import_service import market_import_store, normalize_keyword
@@ -19,11 +17,11 @@ class KeywordRequest(BaseModel):
 
 class KeywordOpportunityMatrixRequest(BaseModel):
     keyword: str = Field(..., min_length=2, max_length=200)
-    search_volume: int = Field(default=0, ge=0)
-    competition_index: Union[float, str] = Field(default=55)
-    cpc: float = Field(default=0.8, ge=0)
+    search_volume: int | None = Field(default=None, ge=0)
+    competition_index: Union[float, str, None] = None
+    cpc: float | None = Field(default=None, ge=0)
     trend_points: list[dict] = Field(default_factory=list)
-    related_keywords: list[dict] = Field(default_factory=list)
+    related_keywords: list[dict] = Field(default_factory=list, max_length=30)
     limit: int = Field(default=12, ge=3, le=30)
 
 
@@ -40,16 +38,23 @@ def search_keyword(req: KeywordRequest):
 @router.post("/opportunity-matrix")
 async def keyword_opportunity_matrix(req: KeywordOpportunityMatrixRequest):
     """关键词机会矩阵 — 对主词和相关词统一做选品优先级排序。"""
-    matrix = await build_keyword_opportunity_matrix_for_keyword(
-        keyword=req.keyword,
-        search_volume=req.search_volume,
-        competition_index=req.competition_index,
-        cpc=req.cpc,
-        trend_points=req.trend_points,
-        related_keywords=req.related_keywords,
-        limit=req.limit,
-    )
-    return APIResponse(data=matrix, source=matrix.get("data_source", "mock"), data_timestamp=now_iso())
+    keyword = normalize_keyword(req.keyword)
+    if len(keyword)<2:
+        raise HTTPException(422, detail="请输入完整关键词")
+    matrix = await evidence_matrix(keyword,[row.get("keyword") for row in req.related_keywords],req.limit)
+    matrix["ignored_unverified_inputs"] = any(v is not None for v in (req.search_volume,req.competition_index,req.cpc)) or bool(
+        req.trend_points or any(set(r)-{"keyword"} for r in req.related_keywords))
+    return APIResponse(data=matrix, source=matrix["data_source"])
+
+
+@router.post("/weekly-outlook")
+def weekly_outlook(req: KeywordRequest, refresh: bool=False):
+    keyword = normalize_keyword(req.keyword)
+    if len(keyword)<2 or req.marketplace.upper()!="US":
+        raise HTTPException(422, detail="仅支持完整美国站关键词")
+    result = google_history(keyword,refresh=refresh)
+    return APIResponse(data=result,source="real" if result["snapshot"] else "missing",
+                       data_timestamp=(result["snapshot"] or {}).get("captured_at"))
 
 
 @router.get("/suggestions")

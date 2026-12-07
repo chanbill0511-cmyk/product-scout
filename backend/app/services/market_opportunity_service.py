@@ -164,6 +164,8 @@ def opportunity_storage_payload(opportunity):
     for item in payload.get("demand_evidence", []):
         if item.pop("review_warning", None):
             item["is_demand_evidence"] = True
+    for ref in payload.get("references", []):
+        ref.pop("comparison_group", None)
     for match in payload.get("sourcing_matches", []):
         detail = (match.get("source_evidence") or {}).get("detail_observation") or {}
         if "legacy_unverified_amount" in detail:
@@ -185,6 +187,9 @@ def opportunity_from_document(document, *, include_decision=True, include_next_s
         raise SelectionDatabaseError("Invalid opportunity document")
     from app.services.evidence_quality import review_opportunity
     review_opportunity(value)
+    from app.services.amazon_comparable import attributes, grouping
+    for ref in value["references"]:
+        ref["comparison_group"] = grouping(attributes(ref.get("title") or (ref.get("search_observations") or [{}])[-1].get("title")))
     value.update(revision=document.revision, created_at=document.created_at, updated_at=document.updated_at)
     scope = opportunity_research_scope(value)
     references = [item for item in value.get("references", []) if item.get("scope") == scope]
@@ -625,6 +630,8 @@ class MarketOpportunityStore:
             comparable = set(data.get("comparable_reference_ids") or [])
             if not comparable <= {item["reference_id"] for item in selected if item["role"] == "direct"}:
                 raise OpportunityError("INVALID_COMPARABLE_REFERENCES", "可比商品须是当前方案选定的直接竞品")
+            from app.services.amazon_comparable import require_comparable, concept_attributes
+            require_comparable(data, [r for r in selected if r["reference_id"] in comparable])
             concept = next((c for c in value["concepts"] if c["concept_id"] == concept_id), None) if concept_id else None
             if concept_id and concept is None: raise OpportunityError("CONCEPT_NOT_FOUND", "产品方案不存在", 404)
             if concept is None:
@@ -647,8 +654,9 @@ class MarketOpportunityStore:
                 cloud_choices = (previous.get("cloud_review_selections") or []) if previous else []
             cloud_evidence = _cloud_review_evidence(_tx, owner_id, scope, selected, cloud_choices)
             record = {**deepcopy(data), "reference_ids": reference_ids,
-                      "reference_snapshots": [deepcopy({k:v for k,v in item.items() if k != "evidence_history"}) for item in selected],
+                      "reference_snapshots": [deepcopy({k:v for k,v in item.items() if k not in {"evidence_history", "comparison_group"}}) for item in selected],
                       "topic_selections": selections, "topic_evidence": topic_evidence, "scope": scope}
+            record["comparison_attributes"] = concept_attributes(data)
             record.pop("cloud_review_selections", None)
             if cloud_evidence:
                 record["cloud_review_selections"] = [dict(report_id=item["report_id"], finding_id=item["finding_id"]) for item in cloud_evidence]
