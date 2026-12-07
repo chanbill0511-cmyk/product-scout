@@ -53,6 +53,26 @@ async def register(http,email='owner@example.com'):
     return result.json()['data']
 
 
+async def test_runtime_monitoring_settings_require_owner(owner_http, monkeypatch):
+    client, _, tmp_path = owner_http
+    auth = {"Authorization": "Bearer " + (await register(client))["access_token"]}
+    monkeypatch.setattr(settings_api, "workspace_scope", lambda: "test")
+    monkeypatch.setenv("SCOUT_CONTROL", str(tmp_path))
+    monkeypatch.setattr(settings_api, "external_calls_disabled", lambda: False)
+    path = "/api/v1/settings/runtime-monitoring"
+    assert (await client.get(path)).status_code == 401
+    assert (await client.put(path, json={"enabled": False, "interval_seconds": 180})).status_code == 401
+    initial = (await client.get(path, headers=auth)).json()["data"]
+    assert initial["available"] and initial["enabled"] and initial["interval_seconds"] == 30
+    assert (await client.put(path, headers=auth, json={"enabled": True, "interval_seconds": 15})).status_code == 422
+    saved = (await client.put(path, headers=auth, json={"enabled": False, "interval_seconds": 180})).json()["data"]
+    assert not saved["enabled"] and saved["interval_seconds"] == 180
+    assert (await client.get(path, headers=auth)).json()["data"] == saved
+    monkeypatch.setattr(settings_api, "external_calls_disabled", lambda: True)
+    assert (await client.get(path, headers=auth)).json()["data"] == {"available": False}
+    assert (await client.put(path, headers=auth, json={"enabled": True, "interval_seconds": 30})).status_code == 503
+
+
 async def test_deepseek_model_settings_drive_new_ai_requests(owner_http, monkeypatch):
     from app.services.ai_enrichment import ai_enrichment
     from app.services.ai_task_service import ai_task_service

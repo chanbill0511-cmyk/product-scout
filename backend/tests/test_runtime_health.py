@@ -213,3 +213,73 @@ def test_html_build_does_not_pass_from_account_status(monkeypatch):
     assert not health.frontend_ready(3000,"wrong")
     assert not health.frontend_ready(3000,"")
     assert set(health.alarms(sample(0,frontend=False,standby_web=False))) == {"frontend","standby_web"}
+
+
+def test_settings_pause_slow_and_restart_acceptance(tmp_path, monkeypatch):
+    clock = [0]
+    monkeypatch.setattr(health.time, "time", lambda: clock[0])
+
+    def take_sample(at, config):
+        health.record(tmp_path, sample(at, observer_interval=config["interval_seconds"],
+                                       observer_generation=config["generation"]))
+
+    original = health.save_observer_settings(tmp_path, True, 30)
+    take_sample(1, original)
+    take_sample(31, original)
+    assert health.snapshot(tmp_path, 31)["windows"][0]["observed_seconds"] == 30
+
+    clock[0] = 40
+    health.save_observer_settings(tmp_path, False, 30)
+    paused = health.snapshot(tmp_path, 600)
+    assert paused["monitoring"]["enabled"] is False
+    assert paused["latest"] is None and paused["alerts"] == [] and paused["windows"] == []
+
+    clock[0] = 600
+    slow = health.save_observer_settings(tmp_path, True, 180)
+    assert health.snapshot(tmp_path, 600)["alerts"] == []
+    assert health.save_observer_settings(tmp_path, True, 180) == slow
+    take_sample(601, slow)
+    take_sample(781, slow)
+    result = health.snapshot(tmp_path, 950)
+    assert result["alerts"] == [] and result["incidents"] == [] and result["windows"] == []
+    assert "monitor" in health.snapshot(tmp_path, 1147)["alerts"]
+
+    clock[0] = 960
+    restarted = health.save_observer_settings(tmp_path, True, 30)
+    take_sample(961, restarted)
+    result = health.snapshot(tmp_path, 961)
+    assert result["windows"][0]["observed_since"] == 961
+    assert result["windows"][0]["observed_seconds"] == 0
+    assert result["incidents"] == []
+
+
+def test_observer_respects_setting_changes_without_restart(tmp_path, monkeypatch):
+    now = [1000.0]
+    checks = []
+    monkeypatch.setattr(health.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(health.time, "time", lambda: now[0])
+    monkeypatch.setattr(health, "collect", lambda _: sample(int(now[0])))
+    monkeypatch.setattr(health, "record", lambda _, data: checks.append(data["at"]))
+    health.save_observer_settings(tmp_path, False, 180)
+
+    def advance(seconds):
+        before = now[0]
+        now[0] += seconds
+        if before < 1020 <= now[0]:
+            health.save_observer_settings(tmp_path, True, 180)
+        if before < 1230 <= now[0]:
+            health.save_observer_settings(tmp_path, False, 180)
+        if now[0] > 1400:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(health.time, "sleep", advance)
+    with pytest.raises(KeyboardInterrupt):
+        health.run_observer(tmp_path)
+    assert checks == [1020, 1200]
+
+
+def test_invalid_monitor_settings_stop_reading_as_live(tmp_path):
+    (tmp_path/health.SETTINGS_NAME).write_text('{"enabled": "false"}')
+    assert health.snapshot(tmp_path)["alerts"] == ["monitor_settings"]
+    new = health.save_observer_settings(tmp_path, True, 60)
+    assert health.observer_settings(tmp_path) == new

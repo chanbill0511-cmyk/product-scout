@@ -7,13 +7,58 @@ from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import time
 from urllib.request import build_opener, ProxyHandler
+from uuid import uuid4
 
 INTERVAL = 30
 MAX_GAP = 2 * INTERVAL + 5
+INTERVAL_OPTIONS = (30, 60, 180, 300)
+SETTINGS_NAME = "observer-settings.json"
+DEFAULT_SETTINGS = dict(enabled=True, interval_seconds=INTERVAL, generation="", changed_at=0)
 RETENTION = 7 * 86400
 PORTS = {"web": (3000, "api/v1/auth/status"), "api": (8000, "ready"), "scraper": (8002, "api/v1/health")}
+
+
+def observer_settings(root):
+    try:
+        config = json.loads((root/SETTINGS_NAME).read_text())
+    except FileNotFoundError:
+        return DEFAULT_SETTINGS.copy()
+    if (not isinstance(config, dict) or type(config.get("enabled")) is not bool
+            or type(config.get("interval_seconds")) is not int
+            or config["interval_seconds"] not in INTERVAL_OPTIONS
+            or not isinstance(config.get("generation"), str) or not config["generation"]
+            or type(config.get("changed_at")) is not int):
+        raise ValueError("Invalid observer settings")
+    return config
+
+
+def save_observer_settings(root, enabled, interval_seconds):
+    try:
+        current = observer_settings(root)
+    except ValueError:
+        current = None
+    if current and (current["enabled"], current["interval_seconds"]) == (enabled, interval_seconds):
+        return current
+    config = dict(enabled=enabled, interval_seconds=interval_seconds,
+                  generation=uuid4().hex, changed_at=int(time.time()))
+    with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as file:
+        pending = Path(file.name)
+        try:
+            json.dump(config, file)
+            file.flush()
+            os.fsync(file.fileno())
+            pending.replace(root/SETTINGS_NAME)
+        finally:
+            pending.unlink(missing_ok=True)
+    return config
+
+
+def public_settings(config):
+    return dict(enabled=config["enabled"], interval_seconds=config["interval_seconds"],
+                interval_options=INTERVAL_OPTIONS, acceptance_interval_seconds=INTERVAL)
 
 
 def probe(name):
@@ -145,13 +190,16 @@ def record(root, data):
             CREATE UNIQUE INDEX IF NOT EXISTS open_issue ON incidents(code) WHERE closed IS NULL;
         """)
         db.execute("BEGIN IMMEDIATE")
-        previous = db.execute("SELECT MAX(at) FROM samples").fetchone()[0]
+        previous = db.execute("""SELECT at,json_extract(data,'$.observer_generation')
+                                 FROM samples ORDER BY at DESC LIMIT 1""").fetchone()
         if previous is not None:
-            if stamp <= previous:
+            previous_at, previous_generation = previous
+            if stamp <= previous_at:
                 return  # Duplicate or delayed deliveries must not rewrite incident history.
-            if stamp - previous > MAX_GAP:
+            max_gap = 2 * data.get("observer_interval", INTERVAL) + 5
+            if previous_generation == data.get("observer_generation") and stamp - previous_at > max_gap:
                 db.execute("INSERT INTO incidents(code,opened,closed) VALUES('monitor',?,?)",
-                           (previous + MAX_GAP + 1, stamp))
+                           (previous_at + max_gap + 1, stamp))
         db.execute("INSERT INTO samples VALUES(?,?,?)",(stamp,json.dumps(data),len(issues)))
         active = {r[0] for r in db.execute("SELECT code FROM incidents WHERE closed IS NULL")}
         for code in set(issues)-active:
@@ -202,25 +250,36 @@ def snapshot(root, now=None):
     if root is None:
         return missing
     try:
+        config = observer_settings(root)
+    except (OSError, ValueError):
+        return dict(missing, alerts=["monitor_settings"])
+    max_gap = 2 * config["interval_seconds"] + 5
+    pending = not config["generation"] or now - config["changed_at"] > max_gap
+    missing = dict(missing, monitoring=public_settings(config),
+                   alerts=["monitor"] if config["enabled"] and pending else [])
+    try:
         with closing(sqlite3.connect((root/"health.sqlite3").as_uri()+"?mode=ro",uri=True,timeout=1)) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
             # Read the existing JSON payload so historical databases need no migration.
-            rows = list(db.execute("""SELECT at,faults,json_extract(data,'$.ports.api.version')
+            rows = list(db.execute("""SELECT at,faults,json_extract(data,'$.ports.api.version'),
+                                      json_extract(data,'$.observer_generation')
                                       FROM samples ORDER BY at DESC"""))
             recent = [json.loads(r[0]) for r in db.execute("SELECT data FROM samples ORDER BY at DESC LIMIT 60")][::-1]
             incidents = [dict(r) for r in db.execute("SELECT * FROM incidents ORDER BY closed IS NULL DESC, id DESC LIMIT 20")]
         if not recent:
             return missing
         latest = recent[-1]
-        alerts = alarms(latest)
         if latest["at"] != rows[0][0]:
             return missing
+        if not config["enabled"] or (rows[0][3] or "") != config["generation"]:
+            return dict(missing, incidents=incidents)
+        alerts = alarms(latest)
         version = rows[0][2]
         current = []
         if isinstance(version, str) and version.strip():
-            for stamp, faults, observed in rows:
-                if observed != version:
+            for stamp, faults, observed, generation in rows:
+                if observed != version or (generation or "") != config["generation"]:
                     break
                 current.append((stamp, faults))
             current.reverse()
@@ -236,7 +295,7 @@ def snapshot(root, now=None):
                 current.clear()
                 if "version" not in alerts:
                     alerts.append("version")
-        if not -2 <= now-latest["at"] <= MAX_GAP:
+        if not -2 <= now-latest["at"] <= max_gap:
             alerts.append("monitor")
         events = []
         try:
@@ -247,21 +306,40 @@ def snapshot(root, now=None):
                     events.append({k:event[k] for k in ("time","action","slot")})
         except (OSError, ValueError, KeyError):
             pass
-        return dict(latest=latest,alerts=alerts,incidents=incidents,
+        return dict(latest=latest,alerts=alerts,incidents=incidents,monitoring=public_settings(config),
                     history=[{"at":r["at"], "ms":r["ports"]["api"]["ms"],"rss_mb":r["rss_mb"]} for r in recent],
                     windows=[dict(window(current,h,now), version=version,
-                                  version_since=current[0][0] if current else None) for h in (24,72)],events=events[::-1])
+                                  version_since=current[0][0] if current else None) for h in (24,72)]
+                    if config["interval_seconds"] == INTERVAL else [],events=events[::-1])
     except (sqlite3.Error,OSError,ValueError,KeyError,TypeError,AttributeError,IndexError):
         return missing
 
 
-if __name__ == "__main__":
-    os.umask(0o077)
-    directory = Path(os.environ["SCOUT_CONTROL"])
+def run_observer(directory):
+    previous_config = None
+    next_check = 0
     while True:
-        start = time.monotonic()
         try:
-            record(directory, collect(directory))
+            config = observer_settings(directory)
+            now = time.monotonic()
+            if config != previous_config:
+                previous_config = config
+                next_check = now
+            if config["enabled"] and now >= next_check:
+                next_check = now + config["interval_seconds"]
+                data = collect(directory)
+                if config == observer_settings(directory):
+                    data["observer_interval"] = config["interval_seconds"]
+                    if config["generation"]:
+                        data["observer_generation"] = config["generation"]
+                    record(directory, data)
         except Exception as exc:
             print(type(exc).__name__, flush=True)
-        time.sleep(max(1,INTERVAL-time.monotonic()+start))
+        time.sleep(max(0.1, min(2, next_check - time.monotonic()))
+                   if previous_config and previous_config["enabled"] and next_check > time.monotonic()
+                   else 2)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    run_observer(Path(os.environ["SCOUT_CONTROL"]))

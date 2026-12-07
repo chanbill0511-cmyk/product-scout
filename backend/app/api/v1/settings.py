@@ -10,6 +10,7 @@ import httpx
 from fastapi import APIRouter, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from app.config import settings
+from app.core.workspace import workspace_scope
 from app.core.selection_db import RevisionConflict, SelectionDatabaseError
 from app.integrations.ai_provider import (
     DEEPSEEK_API_BASE, DEEPSEEK_DEFAULT_MODEL, DEEPSEEK_MODEL_DESCRIPTIONS, DeepSeekModelName,
@@ -22,10 +23,62 @@ from app.integrations.google_patents_fetcher import (
 )
 from app.schemas.common import APIResponse
 from app.services.integration_runtime_service import (
-    AMAZON_SP, CANDIDATE_SUMMARY_AI, CANDIDATE_SUMMARY_AI_SCOPE, SCRAPER_1688, integration_runtime,
+    AMAZON_SP, CANDIDATE_SUMMARY_AI, CANDIDATE_SUMMARY_AI_SCOPE, SCRAPER_1688,
+    external_calls_disabled, integration_runtime,
 )
+from app.services import runtime_health
 
 router = APIRouter()
+
+
+class RuntimeMonitoringSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
+    interval_seconds: int
+
+    @field_validator("interval_seconds")
+    @classmethod
+    def valid_interval(cls, value: int) -> int:
+        if value not in runtime_health.INTERVAL_OPTIONS:
+            raise ValueError("Unsupported monitoring interval")
+        return value
+
+
+def _monitoring_root():
+    folder = os.getenv("SCOUT_CONTROL")
+    if folder and workspace_scope() == "test" and not external_calls_disabled():
+        root = Path(folder)
+        if root.is_absolute() and root.is_dir():
+            return root
+    return None
+
+
+@router.get("/runtime-monitoring")
+def get_runtime_monitoring():
+    root = _monitoring_root()
+    if root is None:
+        return APIResponse(data={"available": False})
+    try:
+        config = runtime_health.observer_settings(root)
+    except ValueError:
+        return APIResponse(data=dict(available=True, invalid=True,
+                                     **runtime_health.public_settings(runtime_health.DEFAULT_SETTINGS)))
+    except OSError as exc:
+        raise HTTPException(503, detail="无法读取本机监控配置") from exc
+    return APIResponse(data=dict(available=True, **runtime_health.public_settings(config)))
+
+
+@router.put("/runtime-monitoring")
+def update_runtime_monitoring(body: RuntimeMonitoringSettings):
+    root = _monitoring_root()
+    if root is None:
+        raise HTTPException(503, detail="当前工作区未接入本机监控")
+    try:
+        config = runtime_health.save_observer_settings(root, body.enabled, body.interval_seconds)
+    except OSError as exc:
+        raise HTTPException(503, detail="未能保存本机监控配置") from exc
+    return APIResponse(data=dict(available=True, **runtime_health.public_settings(config)))
+
 
 from app.services.credential_store import read_credentials, write_credentials, sp_credentials_status, credential_path, load_sp_account_settings
 

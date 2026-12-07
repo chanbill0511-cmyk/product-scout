@@ -2,11 +2,12 @@
 import {useEffect, useState} from "react";
 import Link from "next/link";
 import {apiRequest} from "@/lib/api";
-import {useReadings} from "@/components/runtime/HealthSignal";
+import {intervalLabel, useReadings} from "@/components/runtime/HealthSignal";
 
 const messages:Record<string,string>={
   frontend:"当前网页构建不可用或版本不符，请检查前端实例",standby_web:"备用网页构建未就绪，暂停发布",
-  monitor:"采样中断或超过 65 秒未更新，请检查本机监控服务", worker:"后台进程心跳异常，检查任务进程与独占锁",
+  monitor:"采样中断或未按时更新，请检查本机监控服务", monitor_settings:"监控配置无法读取，请检查设置",
+  worker:"后台进程心跳异常，检查任务进程与独占锁",
   disk:"可用空间低于 8 GiB，请核对归档后清理临时文件",memory:"后台内存达到 1,536 MiB，请检查持续增长",
   queue:"Amazon 待执行任务达到 10 笔，请检查积压与限流",store:"无法读取队列，请检查数据库",
   version:"当前版本与发布记录不一致",standby:"备用 API 未就绪，暂停版本切换",cache:"缓存连接异常，检查 Redis 和采集服务",
@@ -38,6 +39,9 @@ export default function Operations(){
     return ()=>{active=false};
   },[refresh]);
   const m=data?.latest;
+  const paused=data?.monitoring?.enabled===false;
+  const interval=data?.monitoring?.interval_seconds??30;
+  const acceptanceMode=interval===(data?.monitoring?.acceptance_interval_seconds??30);
   const windowStart=data?.windows[0]?.observed_since;
   const monitorInterrupted=data?.alerts.includes("monitor");
   const history=data?.history??[];
@@ -46,7 +50,10 @@ export default function Operations(){
     <header className="flex flex-wrap items-end justify-between gap-3">
       <div><p className="text-xs font-semibold tracking-widest text-teal-800">PRODUCTSCOUT　/　运行中心</p>
       <h1 className="mt-2 font-serif text-3xl font-semibold">运行监控与数据准入</h1></div>
-      <p className="text-xs text-slate-500">{m?"采样于 "+stamp(m.at):"等待有效采样"} · 每 30 秒更新</p>
+      <div className="text-right text-xs text-slate-500">
+        <p>{paused?"自动检查已暂停":`${m?"采样于 "+stamp(m.at):"等待有效采样"} · 每 ${intervalLabel(interval)}检查`}</p>
+        <Link href="/settings#runtime-monitoring" className="mt-1 inline-block text-teal-800 underline">监控设置</Link>
+      </div>
     </header>
     {error&&<p role="alert" className="rounded-lg bg-rose-100 p-4 text-rose-900">连接异常，以下可能为上一次读数。</p>}
     {data?.alerts.map(a=><p role="alert" key={a} className="rounded-lg bg-amber-100 p-3 text-amber-950">{messages[a]||a}</p>)}
@@ -63,6 +70,7 @@ export default function Operations(){
       <p className="mt-4 leading-6 text-teal-50">Amazon 排队 {m.queued??"未知"} · 运行 {m.running??"未知"} · 后台心跳间隔 {unit(m.worker_age,"秒")} · 后台内存 {unit(m.rss_mb,"MiB")}</p>
     </section>}
     <section className={card}><h2 className="text-lg font-semibold">持续运行验收</h2>
+      {paused || !acceptanceMode ? <p className="mt-2 text-slate-600">开启自动检查并设为每 30 秒，开始新的 24／72 小时验收。</p> : <>
       <p className="mt-1 text-slate-500">保留最近 7 天。进度计至最近一次采样，切换版本或断采超过 65 秒后重新计时。完整窗口出现异常需复核。</p>
       {error?<p className="mt-2 text-xs text-slate-500">暂时无法确认当前进度。</p>
         :monitorInterrupted?<p className="mt-2 text-xs text-amber-800">连续观测已中断，等待有效采样。</p>
@@ -76,6 +84,7 @@ export default function Operations(){
         </div>
         <p className="mt-1 text-xs text-slate-500">{w.samples} 次采样 · 异常 {w.abnormal} 次{w.max_sample_gap!=null&&` · 采样最长间隔 ${w.max_sample_gap} 秒`}</p>
       </div>)}
+      </>}
     </section>
     <div className="grid gap-4 md:grid-cols-2">
       <section className={card}><h2 className="text-lg font-semibold">告警与恢复</h2>

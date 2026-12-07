@@ -6,6 +6,7 @@ import LoadingState from "@/components/ui/LoadingState";
 import Tag from "@/components/ui/Tag";
 import { ApiError, apiRequest } from "@/lib/api";
 import RuntimeControls from "@/components/runtime/RuntimeControls";
+import MonitoringControls from "@/components/runtime/MonitoringControls";
 
 interface ProviderInfo {
   label: string;
@@ -247,6 +248,7 @@ export default function SettingsPage() {
       <h2 className="text-2xl font-bold text-slate-900 mb-3 sm:text-3xl">连接与数据源</h2>
       <p className="text-sm text-slate-500 mb-6 sm:mb-8 sm:text-base">集中管理 API 密钥、Amazon 官方数据权限和 AI 模型连接。</p>
 
+      <MonitoringControls />
       <SelectionRecycleBin />
       <RuntimeControls refreshVersion={runtimeRefreshVersion} />
 
