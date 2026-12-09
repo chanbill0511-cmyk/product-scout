@@ -76,13 +76,22 @@ def _archived_images(records):
                     yield item.get("asin"), url, record["snapshot_id"]
 
 
-def reference_images(records, scope):
+def reference_images(records, scope, references=()):
     result = {}
     if not scope:
         return result
     for asin, url, snapshot_id in _archived_images([row for row in records if row.get("scope") == scope]):
         if asin and asin not in result:
             result[asin] = {"url": url, "source": "amazon", "snapshot_id": snapshot_id}
+    for ref in references:
+        asin = ref.get("asin")
+        if ref.get("scope") != scope or not asin or asin in result or ref.get("role") == "excluded":
+            continue
+        for card in reversed(ref.get("search_observations") or []):
+            url = image_url(card.get("main_image_url"), "amazon")
+            if card.get("asin") == asin and card.get("marketplace") == "US" and card.get("snapshot_id") and url:
+                result[asin] = {"url": url, "source": "amazon", "search_snapshot_id": card["snapshot_id"]}
+                break
     return result
 
 

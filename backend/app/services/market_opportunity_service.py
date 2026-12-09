@@ -215,7 +215,7 @@ def opportunity_from_document(document, *, include_decision=True, include_next_s
     confirmed_quotes = [q for m in matches if m.get("match_status") == "confirmed" for q in m.get("quotes", []) if q.get("match_confirmed")]
     evidence = [e for e in value.get("demand_evidence", []) if e.get("scope") == scope]
     value["research_scope"] = scope
-    images = reference_images(value["research_results"], scope)
+    images = reference_images(value["research_results"], scope, references)
     name_zh, cover = opportunity_presentation(value, selected, versions, matches, images)
     preferred = next((item for item in selected if item.get("role") == "direct"), None) or (selected[0] if selected else {})
     value["presentation"] = {"name_zh": name_zh, "image": cover, "lookup_asin": preferred.get("asin")}

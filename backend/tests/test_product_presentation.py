@@ -41,3 +41,17 @@ def test_recent_opportunity_reads_image_from_legacy_raw_catalog_and_keeps_name(t
     assert store.get(identity)["research_results"][0] == result
     changed = store.update(identity, {"keyword": "track lighting"}, expected_revision=current["revision"])["opportunity"]
     assert changed["presentation"]["image"] is None
+
+
+def test_image_from_saved_search_card_without_catalog_record():
+    from app.services.product_presentation import reference_images
+    scope = {"keyword":"wooden seam roller","scope_version":1}
+    ref = {"scope":scope,"role":"direct","asin":"B0BWMDP1GJ"}
+    card = {"asin":ref["asin"],"marketplace":"US","snapshot_id":"page-id","main_image_url":PHOTO}
+    def images(card_data, **changes):
+        return reference_images([],scope,[{**ref,**changes,"search_observations":[card_data]}])
+    assert images(card)[ref["asin"]] == {"url":PHOTO,"source":"amazon","search_snapshot_id":"page-id"}
+    assert not images({**card,"asin":"B000000002"})
+    assert not images({**card,"main_image_url":"https://example.com/test.png"})
+    assert not images(card,role="excluded")
+    assert not images(card,scope={})

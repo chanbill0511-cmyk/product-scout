@@ -14,7 +14,7 @@ type Reference = {
   reference_id: string; asin: string; title?: string | null; brand?: string | null; role: Role;
   scope: unknown; main_image_url?: string | null; research_result_id?: string | null; source_type?: string;
 };
-type ArchivedImage = { url: string; snapshot_id: string };
+type ArchivedImage = { url: string; snapshot_id?: string; search_snapshot_id?: string };
 type ReferenceOverview = {
   catalog?: { brand?: string; class_name?: string; parents: string[]; children: string[]; observed_at: string; snapshot_id: string };
   feedback?: { positive: string[]; negative: string[]; snippet_count: number; observed_at: string; historical: boolean; snapshot_id: string;
@@ -52,7 +52,8 @@ export default function OpportunityReferenceWorkspace({ references, images, scop
     const current = sameOpportunityScope(row.scope, scope);
     const archived = current ? images[row.asin] : undefined;
     const rawImage = row.source_type === "OBSERVED" && productImageUrl(row.main_image_url, "amazon") ? row.main_image_url : archived?.url;
-    const imageSource = rawImage === row.main_image_url ? row.research_result_id : archived?.snapshot_id;
+    const imageSource = row.source_type === "OBSERVED" && rawImage === row.main_image_url
+      ? row.research_result_id : archived?.snapshot_id;
     return { ...row, current, rawImage, imageSource, offer: current ? offers.get(row.asin) : undefined };
   });
   const query = search.trim().toLowerCase();
