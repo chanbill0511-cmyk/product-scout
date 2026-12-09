@@ -14,15 +14,23 @@ RULES = {
     "use": {"调料": r"spice|seasoning|调料|调味", "刀叉": r"flatware|cutlery|silverware|刀叉",
             "理线": r"cable management|cord organizer|理线|走线"},
 }
-LABEL = {"material":"材质", "form":"形态", "size":"尺寸", "bundle":"套装件数", "use":"用途"}
+LABEL = {"material":"材质", "form":"形态", "size":"尺寸", "bundle":"套装件数", "pegs":"定型针数量", "use":"用途"}
 SIZE = re.compile(r'(?<![.\d])(\d{1,4}(?:\.\d{1,3})?)\s*(mm|cm|inches|inch|in\b|"|毫米|厘米|英寸|ml|毫升|升|l\b|oz\b|层|[- ]?tier\b)', re.I)
 PACK = re.compile(r'\b(?:set|pack) of (\d{1,4})\b|(?<![.\d])(\d{1,4})\s*[- ]?\s*(?:pack\b|count\b|pieces?\b|pcs?\b|件套|件装|只装|个装|片装)')
+
+# Board accessories and sale units have different price bases.
+BOARD = re.compile(r"blocking boards?|定型板|定型盘", re.I)
+PEG_COUNT = re.compile(r"(?<![.\d])(\d{1,3})\s*(?:(?:metal|steel|stainless steel|wooden)\s+)?(?:pins?\b|pegs?\b|根(?:钢针|定位针|定型针))", re.I)
+WOOD = re.compile(r"\bwood(?:en)?\b(?![- ](?:look|effect|grain))|木质|木制|实木", re.I)
 
 
 def attributes(text, units=None):
     text = unicodedata.normalize("NFKC", str(text or "")).casefold().replace("”", '"')
     text = re.sub(r"([一二三四五六七八九])层", lambda m: str("一二三四五六七八九".index(m[1])+1)+"层", text)
     attrs = {key: sorted(k for k, pattern in rules.items() if re.search(pattern, text)) for key, rules in RULES.items()}
+    if WOOD.search(text) and not {"松木", "竹制"}.intersection(attrs["material"]):
+        attrs["material"].append("木质")
+    attrs["pegs"] = sorted({n + "根定型针" for n in PEG_COUNT.findall(text)}) if BOARD.search(text) else []
     sizes = set()
     for number, unit in SIZE.findall(text):
         unit = unit.strip(" -")
@@ -36,7 +44,7 @@ def attributes(text, units=None):
 
 
 def grouping(attrs):
-    return " · ".join("/".join(attrs[key]) + ("件" if key == "bundle" else "") for key in LABEL if attrs[key]) or "规格待核对"
+    return " · ".join("/".join(attrs[key]) + ("件" if key == "bundle" else "") for key in LABEL if attrs.get(key)) or "规格待核对"
 
 
 def concept_attributes(version):
@@ -53,6 +61,12 @@ def comparison_issues(version, references):
         for label, other in groups:
             for key, name in LABEL.items():
                 a, b = set(current[key]), set(other[key])
+                if key == "material" and ("木质" in a or "木质" in b):
+                    # A species-specific wood is compatible with a generic wood declaration.
+                    if "木质" in a and "松木" in b:
+                        b = (b - {"松木"}) | {"木质"}
+                    if "木质" in b and "松木" in a:
+                        a = (a - {"松木"}) | {"木质"}
                 if key == "size":
                     # Capacity and physical length may be present independently.
                     common = {re.sub(r"[\d.]", "", x) for x in a} & {re.sub(r"[\d.]", "", x) for x in b}

@@ -135,3 +135,15 @@ async def test_user_capture_and_challenge_do_not_mix_with_sales(tmp_path,monkeyp
         monkeypatch.setattr(search_browser,"collect_cards",captcha)
         assert (await c.post(PATH+"/capture",params=dict(keyword="spice rack"))).status_code==422
         assert len((await c.get(PATH,params=dict(keyword="spice rack"))).json()["data"])==1
+
+
+def test_sewing_roller_material_and_board_accessory_count():
+    from app.services.amazon_comparable import grouping
+    assert attributes("SAVINA Quilting Seam Roller, Wooden Pressing Roller")["material"] == ["木质"]
+    assert "木质" not in attributes("plastic wood-look roller")["material"]
+    assert not comparison_issues({"name":"木质压缝滚轮"}, [{"asin":"B0BWMDP1GJ","title":"pine wood seam roller"}])
+    board = attributes('11.8" Crochet Blocking Board with 16 Pins/Pegs')
+    assert board["bundle"] == [] and board["pegs"] == ["16根定型针"]
+    assert "16根定型针" in grouping(board)
+    assert attributes("30 Pcs Knitting Needle Point Protectors")["pegs"] == []
+    assert grouping({k:v for k,v in board.items() if k!="pegs"})
