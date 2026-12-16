@@ -16,7 +16,7 @@ const navItems = [
 ];
 const secondaryNavItems = [
   { label: "卖家使用指南", href: "/seller-guide" },
-  { label: "运行监控与准入", href: "/operations" },
+  { label: "运行中心", href: "/operations" },
   { label: "评论分析", href: "/review-analyzer" },
   { label: "资料管理", href: "/data-import" },
   { label: "候选比较", href: "/compare" },

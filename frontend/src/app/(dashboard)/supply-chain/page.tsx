@@ -20,6 +20,7 @@ import SourceCandidate from "@/components/candidate/SourceCandidate";
 import SupplyRuntimeSummary, {type ScraperPlans} from "@/components/runtime/SupplyRuntimeSummary";
 import ScraperAttempts from "@/components/runtime/ScraperAttempts";
 import StartScraperService from "@/components/runtime/StartScraperService";
+import { hasReviewableListings } from "@/lib/operations";
 import { useAuthStore } from "@/stores/authStore";
 
 interface CostBreakdown {
@@ -1264,7 +1265,8 @@ export default function SupplyChainPage() {
       if (pollTokenRef.current !== token) return;
       const data = await res.json();
       if (pollTokenRef.current !== token) return;
-      if (!data.success) {
+      const reviewOnly = hasReviewableListings(data);
+      if (!data.success && !reviewOnly) {
         const failed = data.data?.task as CrawlTask | undefined;
         if (!failed) throw new Error(data.message || "采集任务查询失败");
         setCrawlTask(failed);
@@ -1274,7 +1276,8 @@ export default function SupplyChainPage() {
         setTaskWaitPaused(false);
         activeEnrichmentRef.current = null;
         setErrorCode(failed.error_category || data.error || null);
-        if (["AUTH_REQUIRED", "ANTI_BOT"].includes(failed.error_category || "")) void checkScraperStatus();
+        setBudgetRefresh(n => n + 1);
+        void checkScraperStatus();
         setError(data.message || "采集未完成");
         setHistoryNotice(`本次未更新列表，已保留此前可见结果。可从采集记录查看本次任务和部分结果。${crawlReason(failed.completed_reason || failed.error_category || data.error)}`);
         setSearchLoading(false);
@@ -1303,7 +1306,10 @@ export default function SupplyChainPage() {
         activeTaskRef.current = null;setActiveTaskId(null);setTaskWaitPaused(false);
         activeEnrichmentRef.current=null;
         onRealtimeResult?.();
-        if (retainedEmptyResult) setHistoryNotice("任务结束时未返回商品；已保留此前取得的列表，尚需核验。");
+        setBudgetRefresh(n => n + 1);
+        void checkScraperStatus();
+        if (reviewOnly) setHistoryNotice(`本次列表有 ${checkpointRows.length} 条商品，仅供找货参考。请核对规格、起订量和实际报价后再算利润。`);
+        else if (retainedEmptyResult) setHistoryNotice("任务结束时未返回商品；已保留此前取得的列表，尚需核验。");
         else if (target && matchedEnrichment) setHistoryNotice("所选商品的独立补充任务已完成；原列表保持不变，请核验补充内容。");
         else if (target && hasCheckpoint) setHistoryNotice("补充结果未匹配所选商品，原列表未更改，请查看任务记录。");
         else if (!hasCheckpoint) setHistoryNotice("任务已结束，但本次没有返回可显示的列表；已保留此前可见结果。");
@@ -1578,6 +1584,9 @@ export default function SupplyChainPage() {
     const query = new URLSearchParams(window.location.search);
     const requested = query.get("tab");
     const candidate = query.get("candidate_id") || "";
+    if (requested === "supplier1688" && !candidate && query.has("keyword")) {
+      setSearchKeyword((query.get("keyword") || "").slice(0, 200));
+    }
     if (/^[a-zA-Z0-9_-]{1,128}$/.test(candidate)) {
       setCandidateId(candidate);
       setSearchKeyword((query.get("keyword") || "").slice(0, 200));
@@ -2250,7 +2259,7 @@ export default function SupplyChainPage() {
             <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex gap-3">
               <AlertTriangle size={18} className="text-amber-600 shrink-0 mt-0.5" />
               <div>
-                <div className="text-sm font-medium text-amber-800">采集质量不足，结果仅供排查</div>
+                <div className="text-sm font-medium text-amber-800">部分信息待核验，暂不用于自动推荐</div>
                 <div className="text-xs text-amber-700 mt-1">
                   {(supplierResults.quality_gate.warnings || supplierResults.data_quality?.warnings || ["DATA_QUALITY_LOW"]).map(qualityWarning).join("、")}
                 </div>

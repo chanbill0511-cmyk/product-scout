@@ -28,7 +28,7 @@ export type Readings = {
   incidents:Array<{id:number; code:string;opened:number;closed:number|null}>;
   events:Array<{time:number;action:string;slot:string}>;
 };
-export function useReadings(){
+export function useReadings(refresh = 0){
   const [data,setData]=useState<Readings|null>(null);
   const [error,setError]=useState(false);
   useEffect(()=>{
@@ -59,7 +59,7 @@ export function useReadings(){
       document.removeEventListener("visibilitychange",read);
       window.removeEventListener(MONITORING_SETTINGS_CHANGED,read);
     };
-  },[]);
+  },[refresh]);
   return {data,error};
 }
 

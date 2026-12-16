@@ -66,6 +66,8 @@ def start():
     ready(public=True)
     load("jobs")
     load("guard")
+    from install_production_scraper import install
+    install(ROOT)
     subprocess.run([sys.executable,str(Path(__file__).with_name("install_observer.py"))],check=True)
     print(json.dumps({"production":cfg["public"],"ready":True}))
 

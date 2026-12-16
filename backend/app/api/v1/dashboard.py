@@ -254,13 +254,10 @@ async def refresh_dashboard_cache():
 
 @router.get("/operations")
 def operations():
-    import os
-    from pathlib import Path
     from app.core.workspace import workspace_scope
-    from app.services.runtime_health import snapshot
+    from app.services.runtime_health import monitoring_root, snapshot
     from app.services.integration_runtime_service import external_calls_disabled
-    folder = os.getenv("SCOUT_CONTROL")
-    root = Path(folder) if folder and not external_calls_disabled() and workspace_scope()=="test" else None
+    root = monitoring_root(workspace_scope(), external_calls_disabled())
     return APIResponse(data=snapshot(root), source="derived", data_timestamp=now_iso())
 
 

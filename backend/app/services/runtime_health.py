@@ -23,6 +23,26 @@ _OFFSET = 100 if EXPECTED_SCOPE == "production" else 0
 PORTS = {"web": (3000 + _OFFSET, "api/v1/auth/status"), "api": (8000 + _OFFSET, "ready"), "scraper": (8002 + _OFFSET, "api/v1/health")}
 
 
+def monitoring_root(scope, disabled):
+    """Resolve the sampler only for its own workspace, including legacy test installs."""
+    folder = os.getenv("SCOUT_CONTROL")
+    if disabled or not folder or scope not in ("production", "test"):
+        return None
+    root = Path(folder)
+    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        return None
+    deployment = root / "deployment.json"
+    try:
+        config = json.loads(deployment.read_text()) if deployment.exists() else {}
+        if not isinstance(config, dict) or config.get("workspace", "test") != scope:
+            return None
+        if scope == "production" and config.get("public") != [3100, 8100]:
+            return None
+    except (OSError, ValueError):
+        return None
+    return root
+
+
 def observer_settings(root):
     try:
         config = json.loads((root/SETTINGS_NAME).read_text())
@@ -159,7 +179,8 @@ def alarms(data):
             issues.append(key)
         elif port["ms"] > 1000:
             issues.append(key+"_slow")
-    if not data["redis"] or not data["ports"]["scraper"].get("cache"):
+    scraper = data["ports"]["scraper"]
+    if not data["redis"] or (scraper["ok"] and scraper.get("cache") is False):
         issues.append("cache")
     if data["worker_age"] is None or data["worker_age"] > 30 or data["rss_mb"] is None:
         issues.append("worker")

@@ -818,9 +818,12 @@ async def get_1688_search_task(task_id: str):
             error = "SCRAPER_LOW_QUALITY"
     elif status not in {"queued", "pending", "running", "retrying"}:
         error = task.get("error_category") or f"TASK_{str(status or 'INVALID').upper()}"
+    message = "1688 任务未取得可用结果，已有记录仍可查看" if error else "ok"
+    if error == "SCRAPER_LOW_QUALITY":
+        message = "商品列表已取得，部分信息待核验，仅供找货参考"
     return APIResponse(
         success=not error, error=error,
-        message="1688 任务未取得可用结果，已有记录仍可查看" if error else "ok",
+        message=message,
         data={
             "task": task_payload.get("task"),
             "result": supplier_result,
@@ -877,7 +880,7 @@ async def scraper_metrics():
 
 
 @router.get("/scraper-status")
-async def scraper_status():
+async def scraper_status(include_recent: bool = False):
     """查询 1688 爬虫服务连接状态（强制刷新，不读缓存）"""
     from app.integrations.scraper_1688_client import scraper_1688
     available = await scraper_1688.refresh_availability()
@@ -888,6 +891,7 @@ async def scraper_status():
     blocked_until = None
     runtime = {}
     last_success = None
+    recent = None
     main_enabled = integration_runtime.policy(SCRAPER_1688).get("enabled")
     if available:
         health = await scraper_1688.get_health()
@@ -900,11 +904,21 @@ async def scraper_status():
             last_success = {"at":result.get("captured_at") or run.get("finished_at"),
                 "count":len(result["products"]) if isinstance(result.get("products"),list) else run.get("result_count")}
         try:
-            site_session = await scraper_1688.runtime_request("GET", "/runtime/site-session")
             runtime = await scraper_1688.runtime_request("GET", "/runtime")
             until = _parse_iso_datetime((runtime.get("state") or {}).get("blocked_until"))
             if until and until > datetime.now(timezone.utc):
                 blocked_until = until.isoformat()
+            site_session = await scraper_1688.runtime_request("GET", "/runtime/site-session")
+            if include_recent:
+                history = await scraper_1688.runtime_request("GET", "/crawl/runs", params={"limit": 40})
+                if isinstance(history.get("runs"), list):
+                    recent = [
+                        {
+                            **{key: run.get(key) for key in ("keyword", "status", "finished_at", "error_category")},
+                            "result_count": (run.get("progress") or {}).get("collected_count", run.get("result_count")),
+                        }
+                        for run in history["runs"] if isinstance(run, dict) and run.get("task_type") != "enrich"
+                    ]
         except (httpx.HTTPError, ValueError, AttributeError):
             pass
     return APIResponse(
@@ -913,6 +927,8 @@ async def scraper_status():
             "main_enabled": main_enabled,
             "navigation_enabled": ((runtime or {}).get("policy") or {}).get("enabled"),
             "remaining": ((runtime or {}).get("budget") or {}).get("remaining"),
+            "daily_limit": ((runtime or {}).get("policy") or {}).get("daily_navigation_limit"),
+            "recent": recent,
             "last_success": last_success,
             "browser_ready": browser_ready,
             "url": scraper_1688.base_url,

@@ -1,7 +1,7 @@
 "use client";
-import {useEffect, useState} from "react";
+import {useState} from "react";
 import Link from "next/link";
-import {apiRequest} from "@/lib/api";
+import SellerOperations from "@/components/runtime/SellerOperations";
 import {intervalLabel, useReadings} from "@/components/runtime/HealthSignal";
 
 const messages:Record<string,string>={
@@ -25,19 +25,10 @@ function duration(seconds:number){
   return minutes?`${minutes} 分钟 ${seconds%60} 秒`:`${seconds} 秒`;
 }
 const percent=(value:number)=>value>0&&value<0.01?"<0.01%":`${Math.floor(value*100)/100}%`;
-type Audit={scope:string;projects:number;issues:number;scenarios:number;orders:number;settlements:number;without_breakdown:number;without_quote:number;rows:Array<{id:string;name:string;revision:number;issues:string[];has_breakdown:boolean;quote_linked:boolean}>};
 
 export default function Operations(){
-  const {data,error}=useReadings();
-  const [audit,setAudit]=useState<Audit|null>(null);
-  const [unavailable,setUnavailable]=useState(false);
-  const [refresh,setRefresh]=useState(0);
-  useEffect(()=>{
-    let active=true;
-    setUnavailable(false);
-    apiRequest<Audit>("/api/v1/dashboard/admission",{cache:"no-store"}).then(v=>{if(active)setAudit(v)}).catch(()=>{if(active)setUnavailable(true)});
-    return ()=>{active=false};
-  },[refresh]);
+  const [refresh, setRefresh] = useState(0);
+  const {data, error} = useReadings(refresh);
   const m=data?.latest;
   const paused=data?.monitoring?.enabled===false;
   const interval=data?.monitoring?.interval_seconds??30;
@@ -46,15 +37,15 @@ export default function Operations(){
   const monitorInterrupted=data?.alerts.includes("monitor");
   const history=data?.history??[];
   const scale=Math.max(20,...history.map(h=>h.ms??0));
-  return <main className="mx-auto max-w-6xl space-y-5 py-5 text-sm text-slate-800">
-    <header className="flex flex-wrap items-end justify-between gap-3">
-      <div><p className="text-xs font-semibold tracking-widest text-teal-800">PRODUCTSCOUT　/　运行中心</p>
-      <h1 className="mt-2 font-serif text-3xl font-semibold">运行监控与数据准入</h1></div>
-      <div className="text-right text-xs text-slate-500">
-        <p>{paused?"自动检查已暂停":`${m?"采样于 "+stamp(m.at):"等待有效采样"} · 每 ${intervalLabel(interval)}检查`}</p>
-        <Link href="/settings#runtime-monitoring" className="mt-1 inline-block text-teal-800 underline">监控设置</Link>
+  return <main className="app-page mx-auto max-w-6xl space-y-5 pb-8 text-sm text-slate-800">
+    <SellerOperations data={data} error={error} refresh={refresh} reload={() => setRefresh(n => n + 1)} />
+    <details id="technical" open={Boolean(data?.alerts.length || error)}
+      className="scroll-mt-24 space-y-4 border-t border-slate-200 pt-5">
+      <summary className="cursor-pointer text-base font-semibold">技术运行详情</summary>
+      <div className="flex flex-wrap justify-between gap-2 text-xs text-slate-600">
+        <span>{paused ? "自动检查已暂停" : (m ? "采样于 " + stamp(m.at) : "等待有效采样") + " · 每 " + intervalLabel(interval) + "检查"}</span>
+        <Link href="/settings#runtime-monitoring" className="text-teal-800 underline">监控设置</Link>
       </div>
-    </header>
     {error&&<p role="alert" className="rounded-lg bg-rose-100 p-4 text-rose-900">连接异常，以下可能为上一次读数。</p>}
     {data?.alerts.map(a=><p role="alert" key={a} className="rounded-lg bg-amber-100 p-3 text-amber-950">{messages[a]||a}</p>)}
     {m&&<section className="overflow-hidden rounded-2xl bg-[#123638] p-6 text-white">
@@ -93,12 +84,6 @@ export default function Operations(){
       <section className={card}><h2 className="text-lg font-semibold">近期发布与回滚</h2>
         {data?.events.map((e,i)=><p className="mt-3 border-t pt-3" key={i}>{events[e.action]||e.action} · {e.slot==="blue"?"蓝组":"绿组"}<span className="block text-xs text-slate-500">{stamp(e.time)}</span></p>)}</section>
     </div>
-    <section className={card}>
-      <div className="flex flex-wrap justify-between gap-2"><h2 className="text-lg font-semibold">财务核对与准入</h2><button onClick={()=>setRefresh(v=>v+1)} className="text-teal-800 underline">重新核对</button></div>
-      {unavailable?<p role="alert">无法读取财务依据，请稍后重试。</p>:audit?<><p className="my-3 rounded-lg bg-amber-50 p-3 text-amber-950">{audit.scope==="test"?"测试工作区，禁止据此放行真实交易。":"正式准入须另行审批。"} 仅核对已保存明细的算术一致性，各复盘期间不累加。</p>
-      <p>{audit.projects} 个候选 · 已核对 {audit.scenarios} 组情景、{audit.orders} 笔采购、{audit.settlements} 份结算 · 差异 {audit.issues} 项</p>
-      <details className="mt-3"><summary className="cursor-pointer text-teal-800">缺少费用明细 {audit.without_breakdown} 个 · 未关联报价 {audit.without_quote} 个</summary>
-      {audit.rows.map(r=><Link key={r.id} href={"/candidates/"+r.id+"?workspace=profit-risk"} className="mt-2 flex flex-wrap justify-between gap-2 border-t py-2"><span>{r.name} · V{r.revision}</span><span>{r.issues.length?"存在差异":r.has_breakdown?"已核明细":"待补明细"} · {r.quote_linked?"已关联报价":"待补报价"}</span></Link>)}</details></>:<p>正在核对…</p>}
-    </section>
-  </main>
+    </details>
+  </main>;
 }

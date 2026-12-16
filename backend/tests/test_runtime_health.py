@@ -283,3 +283,27 @@ def test_invalid_monitor_settings_stop_reading_as_live(tmp_path):
     assert health.snapshot(tmp_path)["alerts"] == ["monitor_settings"]
     new = health.save_observer_settings(tmp_path, True, 60)
     assert health.observer_settings(tmp_path) == new
+
+
+def test_monitoring_root_is_bound_to_workspace(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCOUT_CONTROL", str(tmp_path))
+    assert health.monitoring_root("test", False) == tmp_path
+    assert health.monitoring_root("production", False) is None
+    deployment = tmp_path / "deployment.json"
+    deployment.write_text(json.dumps({"workspace": "production", "public": [3100, 8100]}))
+    assert health.monitoring_root("production", False) == tmp_path
+    assert health.monitoring_root("production", True) is None
+    assert health.monitoring_root("test", False) is None
+    deployment.write_text("invalid")
+    assert health.monitoring_root("production", False) is None
+
+
+def test_offline_scraper_does_not_imply_cache_failure():
+    reading = sample(30)
+    reading["ports"]["scraper"] = {"ok": False, "ms": None}
+    assert health.alarms(reading) == ["scraper"]
+    reading["redis"] = False
+    assert "cache" in health.alarms(reading)
+    reading["redis"] = True
+    reading["ports"]["scraper"] = {"ok": True, "ms": 10, "cache": False}
+    assert health.alarms(reading) == ["cache"]

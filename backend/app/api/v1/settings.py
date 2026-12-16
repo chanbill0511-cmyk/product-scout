@@ -1,9 +1,7 @@
 """API Key 配置管理接口"""
 import json
-import os
 import re
 import uuid
-from pathlib import Path
 from typing import Annotated, Literal, Optional
 
 import httpx
@@ -45,12 +43,7 @@ class RuntimeMonitoringSettings(BaseModel):
 
 
 def _monitoring_root():
-    folder = os.getenv("SCOUT_CONTROL")
-    if folder and workspace_scope() == "test" and not external_calls_disabled():
-        root = Path(folder)
-        if root.is_absolute() and root.is_dir():
-            return root
-    return None
+    return runtime_health.monitoring_root(workspace_scope(), external_calls_disabled())
 
 
 @router.get("/runtime-monitoring")
