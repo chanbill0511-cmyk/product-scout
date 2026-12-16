@@ -122,7 +122,8 @@ async def test_explicit_service_start_never_probes_non_loopback_url(startup, mon
     ("scraper_off", "SCRAPER_DISABLED", True, None, ["service", "policy"]),
     ("bad_policy", "SCRAPER_RUNTIME_UNAVAILABLE", True, None, ["service", "policy"]),
     ("cooldown", "AUTH_REQUIRED", True, None, ["service", "policy"]),
-    ("no_budget", "PAGE_BUDGET_EXCEEDED", True, None, ["service", "policy"]),
+    ("paused", "COLLECTION_PAUSED", True, None, ["service", "policy"]),
+    ("no_budget", None, True, True, ["service", "policy", "chrome", "attach"]),
     ("missing_chrome", "PERSISTENT_BROWSER_UNAVAILABLE", True, False, ["service", "policy", "chrome"]),
     ("attach_rejected", "AUTH_REQUIRED", True, None, ["service", "policy", "chrome", "attach"]),
     ("attach_failed", "SCRAPER_BROWSER_UNAVAILABLE", True, False, ["service", "policy", "chrome", "attach"]),
@@ -146,7 +147,8 @@ async def test_restart_reports_precise_gate_and_browser_states(startup, monkeypa
         return {
             "policy": {"enabled": case != "scraper_off"},
             "budget": {"remaining": 0 if case == "no_budget" else 10},
-            "state": {"blocked_until": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat() if case == "cooldown" else None},
+            "state": {"blocked_until": (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat() if case in {"cooldown", "paused"} else None,
+                      "last_error": "COLLECTION_PAUSED" if case == "paused" else "AUTH_REQUIRED"},
         }
 
     def chrome():
@@ -157,7 +159,7 @@ async def test_restart_reports_precise_gate_and_browser_states(startup, monkeypa
         calls.append("attach")
         if case == "attach_rejected":
             raise RuntimeDenied("AUTH_REQUIRED", "Policy changed during Chrome start", 423)
-        return {"browser_ready": case == "ready"}
+        return {"browser_ready": case in {"ready", "no_budget"}}
 
     monkeypatch.setattr(scraper_1688_client, "scraper_1688", SimpleNamespace(runtime_request=policy, start_browser=attach))
     monkeypatch.setattr(supply_chain, "_ensure_scraper_service", service)

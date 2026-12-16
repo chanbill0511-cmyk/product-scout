@@ -33,7 +33,7 @@ const textLink = "font-medium text-teal-800 hover:underline";
 const primary = "inline-flex items-center justify-center gap-2 rounded-lg bg-white px-4 py-2.5 font-semibold text-teal-950 transition hover:bg-teal-50 disabled:opacity-60";
 const date = (time: string) => new Date(time).toLocaleString("zh-CN", { hour12: false });
 const reasons: Record<string, string> = {
-  AUTH_REQUIRED: "登录或验证未完成", PAGE_BUDGET_EXCEEDED: "额度不足", TIMEOUT: "采集超时",
+  AUTH_REQUIRED: "登录或验证未完成", PAGE_BUDGET_EXCEEDED: "历史访问限制", COLLECTION_PAUSED: "连续异常，采集已暂停", TIMEOUT: "采集超时",
   EMPTY_RESULT: "未取得商品", RESULT_NOT_PARSED: "商品解析失败", PROCESS_INTERRUPTED: "采集中断",
 };
 
@@ -144,7 +144,7 @@ export default function SellerOperations({ data, error, refresh, reload }: {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const paused = data?.monitoring?.enabled === false;
-  const interval = data?.monitoring?.interval_seconds ?? 30;
+  const interval = scraper?.waiting_seconds || scraper?.running || scraper?.queued ? 3 : data?.monitoring?.interval_seconds ?? 30;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -205,7 +205,8 @@ export default function SellerOperations({ data, error, refresh, reload }: {
   const webOk = latest?.ports.web.ok && latest.ports.api.ok && !alerts.includes("frontend");
   const review = searchesToReview(scraper?.recent ?? []);
   const statusTitle = failed ? "暂时无法读取 1688 状态" : action?.title ?? "正在检查 1688 找货…";
-  const connected = action?.href === "/supply-chain";
+  const working = Boolean(scraper?.running || scraper?.queued || scraper?.waiting_seconds);
+  const connected = action?.href === "/supply-chain" || working;
   const sampleTime = latest ? new Date(latest.at * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "";
   return <>
     <header className="flex flex-wrap items-center justify-between gap-3">
@@ -223,13 +224,30 @@ export default function SellerOperations({ data, error, refresh, reload }: {
     <section className="flex flex-wrap items-center justify-between gap-5 rounded-2xl bg-[#103c39] p-6 text-white sm:p-8">
       <div className="max-w-2xl">
         <h2 className="text-2xl font-semibold tracking-tight">{statusTitle}</h2>
-        <p className="mt-2 leading-6 text-teal-50">{action?.detail ?? (failed ? "请重新检查，或从找货页查看采集设置。" : "读取本地采集服务、登录状态与剩余额度。")}</p>
+        <p className="mt-2 leading-6 text-teal-50">{action?.detail ?? (failed ? "请重新检查，或从找货页查看采集设置。" : "读取本地采集服务、登录状态和访问频率。")}</p>
       </div>
       {action?.command ? <button className={primary} disabled={busy} onClick={runAction}>
         {busy ? <LoaderCircle className="animate-spin" size={16}/> : null}{busy ? "处理中…" : action.label}<ArrowRight size={16}/>
       </button> : (action?.href || failed) && <Link className={primary} href={action?.href || "/supply-chain"}>{action?.label || "打开找货"}<ArrowRight size={16}/></Link>}
       {notice && <p role="status" className="w-full text-sm text-teal-50">{notice}</p>}
     </section>
+    {scraper?.connected && scraper.rate && <section aria-label="1688 访问统计" className="rounded-xl border border-slate-200 bg-white px-5 py-4">
+      <dl className="grid grid-cols-2 gap-5 tabular-nums sm:grid-cols-4">
+        {[
+          ["今日访问（UTC）", (scraper.daily_visits ?? "—") + " 次"],
+          ["最近 60 秒", scraper.rate.used + " / " + scraper.rate.limit + " 次"],
+          ["正在执行", scraper.running == null ? "—" : Math.max(0, scraper.running - (scraper.waiting_seconds ? 1 : 0)) + " 个"],
+          ["排队等待", scraper.queued == null ? "—" : (scraper.queued + (scraper.waiting_seconds ? 1 : 0)) + " 个"],
+        ].map(([name, value]) => <div key={name}>
+          <dt className="text-xs text-slate-500">{name}</dt>
+          <dd className="mt-1 text-xl font-semibold text-teal-950">{value}</dd>
+        </div>)}
+      </dl>
+      <div className="mt-3 flex flex-wrap justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500">
+        <span>每日访问量仅作统计。达到频率上限后自动排队，查看历史不计次数。</span>
+        <Link className={textLink} href="/settings#scraper-control">调整访问频率 →</Link>
+      </div>
+    </section>}
     <div className="grid items-start gap-5 lg:grid-cols-[1.3fr_1fr]">
       <section className={panel}>
         <h2 className="text-lg font-semibold">功能状态</h2>
@@ -238,8 +256,8 @@ export default function SellerOperations({ data, error, refresh, reload }: {
             state={!queueKnown ? "待确认" : queueIssue ? "需检查" : "正常"}
             detail={queueKnown ? "排队 " + latest.queued + " 笔 · 运行 " + latest.running + " 笔" : "暂无有效队列数据"}/>
           <StateRow name="1688 找货" good={!scraper ? undefined : connected}
-            state={!scraper ? "待确认" : connected ? "已连接" : "待处理"}
-            detail={scraper?.connected ? "浏览器" + (scraper.browser_ready ? "已连接" : "未连接") + " · 今日剩余 " + (scraper.remaining ?? "未知") + " 页（UTC）" : statusTitle}/>
+            state={!scraper ? "待确认" : scraper.waiting_seconds ? "排队中" : connected ? "已连接" : "待处理"}
+            detail={scraper?.connected ? "浏览器" + (scraper.browser_ready ? "已连接" : "未连接") + " · " + (scraper.navigation_enabled ? "导航已开启" : "导航待确认") : statusTitle}/>
           <StateRow name="网页与数据库" good={latest ? webOk : undefined}
             state={!latest ? "待确认" : webOk ? "正常" : "需检查"}
             detail={!latest ? "等待最新采样" : webOk ? "登录入口和业务服务均有响应" : "请检查技术运行详情"}/>

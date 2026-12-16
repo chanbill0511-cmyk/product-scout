@@ -150,7 +150,7 @@ async def test_scraper_status_reports_live_source(monkeypatch):
         async def runtime_request(self, method, path):
             if path.endswith("site-session"):
                 return {"state":"unknown"}
-            return {"budget":{"remaining":7},"policy":{"enabled":True}}
+            return {"budget":{"used":200},"rate":{"limit":6,"used":6,"wait_seconds":15},"waiting_seconds":15,"policy":{"enabled":True}}
 
     from app.integrations import scraper_1688_client
 
@@ -161,7 +161,10 @@ async def test_scraper_status_reports_live_source(monkeypatch):
     assert response.status_code == 200
     assert response.json()["source"] == "real"
     assert response.json()["data"]["mode"] == "live"
-    assert response.json()["data"]["remaining"] == 7
+    assert response.json()["data"]["daily_visits"] == 200
+    assert response.json()["data"]["rate"]["limit"] == 6
+    assert response.json()["data"]["waiting_seconds"] == 15
+    assert "remaining" not in response.json()["data"]
     assert response.json()["data"]["last_success"]["count"] == 2
 
 

@@ -25,7 +25,8 @@ BROWSER_ATTACH_TIMEOUT_SECONDS = 18
 SCRAPER_DENIALS = {
     "SCRAPER_DISABLED": "采集器导航策略已关闭",
     "AUTH_REQUIRED": "1688 会话需要登录验证或仍处于冷却中",
-    "PAGE_BUDGET_EXCEEDED": "采集器 UTC 当日导航页额度已用完",
+    "COLLECTION_PAUSED": "连续采集异常，已自动暂停，请在运行中心查看恢复时间",
+    "PAGE_BUDGET_EXCEEDED": "旧版采集服务限制了访问，请检查服务版本",
     "TASK_PAGE_LIMIT": "已达到本次采集的导航页上限",
     "LISTING_PAGE_LIMIT": "超出允许的搜索列表页数",
     "CRAWLER_BUSY": "采集器已有导航任务执行中",

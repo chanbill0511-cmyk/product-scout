@@ -166,7 +166,7 @@ class ScraperRuntimePolicyPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     enabled: Optional[bool] = None
-    daily_navigation_limit: Optional[int] = None
+    pages_per_minute: Optional[int] = Field(default=None, strict=True, ge=1, le=30)
     max_listing_pages: Optional[int] = None
     max_navigation_pages_per_task: Optional[int] = None
     max_pending_tasks: Optional[int] = None

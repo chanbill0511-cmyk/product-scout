@@ -1,0 +1,603 @@
+From 2c375b696bdbafd6dc3098c20bd3e0f863e81951 Mon Sep 17 00:00:00 2001
+From: chanbill0511-cmyk <chanbill0511@gmail.com>
+Date: Wed, 16 Dec 2026 14:38:58 +0800
+Subject: [PATCH] =?UTF-8?q?1688=20=E6=8C=89=E6=BB=9A=E5=8A=A8=2060=20?=
+ =?UTF-8?q?=E7=A7=92=E9=99=90=E5=88=B6=E8=AE=BF=E9=97=AE=E9=A2=91=E7=8E=87?=
+ =?UTF-8?q?=EF=BC=8C=E8=87=AA=E5=8A=A8=E6=8E=92=E9=98=9F=E7=BB=AD=E8=B7=91?=
+ =?UTF-8?q?=E5=B9=B6=E5=9C=A8=E8=BF=9E=E7=BB=AD=E5=BC=82=E5=B8=B8=E6=97=B6?=
+ =?UTF-8?q?=E6=9A=82=E5=81=9C?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ app/services/crawl_queue.py     |  30 +++++--
+ app/services/runtime_control.py | 135 +++++++++++++++++++++++++-------
+ tests/conftest.py               |   2 +-
+ tests/test_independent_queue.py |  49 ++++++++++--
+ tests/test_runtime_control.py   |  87 +++++++++++++++++---
+ 5 files changed, 251 insertions(+), 52 deletions(-)
+
+diff --git a/app/services/crawl_queue.py b/app/services/crawl_queue.py
+index f9fbdfa..c5050a2 100644
+--- a/app/services/crawl_queue.py
++++ b/app/services/crawl_queue.py
+@@ -243,6 +243,9 @@ class CrawlQueue:
+     async def get_task(self, task_id: str) -> Optional[CrawlTask]:
+         task = self._tasks.get(task_id)
+         if task:
++            wait = runtime_control.runtime.waiting_seconds(task_id)
++            if wait:
++                return task.model_copy(update={"progress": {**task.progress, "rate_wait_seconds": wait}})
+             return task
+         if not self._store:
+             return None
+@@ -411,6 +414,25 @@ class CrawlQueue:
+             except Exception:
+                 logger.warning("Optional cache unavailable; durable result remains saved")
+ 
++    async def _run_with_timeout(self, task, operation):
++        """Keep the collection timeout, excluding time spent waiting for a rate slot."""
++        runtime = runtime_control.runtime
++        deadline = runtime.clock() + _task_timeout_budget(task)
++        work = asyncio.create_task(operation)
++        try:
++            while not work.done():
++                remaining = deadline + runtime.elapsed_wait(task.task_id) - runtime.clock()
++                if remaining <= 0:
++                    work.cancel("RUNTIME_TIMEOUT")
++                    await asyncio.gather(work, return_exceptions=True)
++                    raise asyncio.TimeoutError()
++                await asyncio.wait({work}, timeout=remaining)
++            return await work
++        finally:
++            if not work.done():
++                work.cancel()
++            await asyncio.gather(work, return_exceptions=True)
++
+     async def _run_task(self, task_id: str):
+         published = self._tasks.get(task_id)
+         if not published or published.status == "cancelled":
+@@ -443,15 +465,11 @@ class CrawlQueue:
+                             max_pages=min(task.request.max_pages, runtime_control.runtime.store.policy()["max_listing_pages"]),
+                             on_page=on_page,
+                         )
+-                    except asyncio.CancelledError:
+-                        if task.status != "cancelled" and not self._closing:
+-                            raise asyncio.CancelledError("RUNTIME_TIMEOUT")
+-                        raise
+                     finally:
+                         task.page_observation = context.page_observation or {}
+                     context.verified_result = runtime_control._verified_result(result)
+                     return result
+-            result = await asyncio.wait_for(controlled_search(), timeout=_task_timeout_budget(task))
++            result = await self._run_with_timeout(task, controlled_search())
+             result.quality = {**result.quality, "partial": result.quality.get("partial") is True}
+             task.status = "partial" if result.quality["partial"] else "succeeded"
+             task.completed_reason = result.quality.get("stop_reason") or "REQUEST_COMPLETED"
+@@ -480,7 +498,7 @@ class CrawlQueue:
+         except Exception as exc:
+             category = classify_failure(exc)
+             known_stops = {"TIMEOUT", "ANTI_BOT", "AUTH_REQUIRED", "BROWSER_NOT_READY", "EMPTY_RESULT", "NETWORK_ERROR",
+-                           "SCRAPER_DISABLED", "PAGE_BUDGET_EXCEEDED", "TASK_PAGE_LIMIT", "LISTING_PAGE_LIMIT", "CRAWLER_BUSY", "ENRICHMENT_UNAVAILABLE", "UPSTREAM_HTTP_ERROR", "SEARCH_QUERY_UNCONFIRMED", "RESULT_NOT_PARSED"}
++                           "SCRAPER_DISABLED", "COLLECTION_PAUSED", "TASK_PAGE_LIMIT", "LISTING_PAGE_LIMIT", "CRAWLER_BUSY", "ENRICHMENT_UNAVAILABLE", "UPSTREAM_HTTP_ERROR", "SEARCH_QUERY_UNCONFIRMED", "RESULT_NOT_PARSED"}
+             task.error_category = category if category in known_stops else "INTERNAL_ERROR"
+             task.error = str(exc) or "采集未完成，请查看已保留结果和停止原因"
+             task.completed_reason = task.error_category
+diff --git a/app/services/runtime_control.py b/app/services/runtime_control.py
+index 018064f..2179d3d 100644
+--- a/app/services/runtime_control.py
++++ b/app/services/runtime_control.py
+@@ -1,4 +1,4 @@
+-"""Persistent navigation budgets and a single controlled business collection lane."""
++"""Rolling navigation rate limits and a single controlled business collection lane."""
+ from __future__ import annotations
+ 
+ import asyncio
+@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
+ from functools import wraps
+ import json
+ import fcntl
++import math
+ import os
+ from pathlib import Path
+ import sqlite3
+@@ -29,6 +30,13 @@ class RuntimeControlError(RuntimeError):
+         self.code, self.status_code = code, status_code
+ 
+ 
++class RateWait(RuntimeControlError):
++    """Only the navigation scheduler consumes this signal."""
++    def __init__(self, seconds):
++        self.seconds = seconds
++        super().__init__("RATE_WAIT", "已达到当前访问频率，正在排队", 429)
++
++
+ class RuntimeRevisionConflict(RuntimeControlError):
+     def __init__(self, current_revision):
+         super().__init__("RUNTIME_REVISION_CONFLICT", "采集策略已被修改，请重新读取后核对", 409)
+@@ -38,7 +46,7 @@ class RuntimeRevisionConflict(RuntimeControlError):
+ class RuntimePolicy(BaseModel):
+     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+     enabled: bool = Field(default=False, strict=True)
+-    daily_navigation_limit: int = Field(default=0, strict=True, ge=0, le=10000)
++    pages_per_minute: int = Field(default=6, strict=True, ge=1, le=30)
+     max_listing_pages: int = Field(default=3, strict=True, ge=1, le=10)
+     max_navigation_pages_per_task: int = Field(default=12, strict=True, ge=1, le=100)
+     max_pending_tasks: int = Field(default=8, strict=True, ge=1, le=100)
+@@ -50,7 +58,8 @@ def stamp():
+ 
+ 
+ class RuntimeStore:
+-    def __init__(self, path=None):
++    def __init__(self, path=None, *, now=None):
++        self.now = now or (lambda: datetime.now(timezone.utc))
+         self.path = Path(path or settings.crawl_db_path)
+ 
+     def connect(self):
+@@ -65,6 +74,7 @@ class RuntimeStore:
+                 attempt_id TEXT PRIMARY KEY,day_utc TEXT NOT NULL,task_id TEXT NOT NULL,job_id TEXT NOT NULL,
+                 kind TEXT NOT NULL,target TEXT NOT NULL,started_at TEXT NOT NULL,finished_at TEXT,
+                 status TEXT NOT NULL,http_status INTEGER,latency_seconds REAL,error_code TEXT);
++            CREATE INDEX IF NOT EXISTS scraper_navigation_time ON scraper_navigation_attempts(started_at);
+             CREATE INDEX IF NOT EXISTS scraper_navigation_day ON scraper_navigation_attempts(day_utc);
+             CREATE INDEX IF NOT EXISTS scraper_navigation_task ON scraper_navigation_attempts(task_id);
+             CREATE TABLE IF NOT EXISTS scraper_runtime_jobs(
+@@ -82,7 +92,10 @@ class RuntimeStore:
+     @staticmethod
+     def _policy(connection):
+         row = connection.execute("SELECT * FROM scraper_runtime_policy WHERE id=1").fetchone()
+-        policy = RuntimePolicy.model_validate(json.loads(row["payload"])).model_dump()
++        saved = json.loads(row["payload"])
++        # Old policies retain their switches and task limits. Daily counts are statistics only.
++        saved.pop("daily_navigation_limit", None)
++        policy = RuntimePolicy.model_validate(saved).model_dump()
+         return {**policy, "revision": row["revision"], "updated_at": row["updated_at"]}
+ 
+     @staticmethod
+@@ -112,12 +125,10 @@ class RuntimeStore:
+         if not policy["enabled"]:
+             raise RuntimeControlError("SCRAPER_DISABLED", "采集已关闭；缓存和历史记录仍可读取")
+         session = self._session(connection)
+-        if session["blocked_until"] and session["blocked_until"] > stamp():
++        if session["blocked_until"] and session["blocked_until"] > self.now().isoformat():
++            if session["error_code"] == "COLLECTION_PAUSED":
++                raise RuntimeControlError("COLLECTION_PAUSED", "连续采集异常，已自动暂停，请稍后重试")
+             raise RuntimeControlError("AUTH_REQUIRED", "登录或验证状态需要处理；会话仍在持久冷却期")
+-        day = datetime.now(timezone.utc).date().isoformat()
+-        used = connection.execute("SELECT COUNT(*) FROM scraper_navigation_attempts WHERE day_utc=?", (day,)).fetchone()[0]
+-        if used >= policy["daily_navigation_limit"]:
+-            raise RuntimeControlError("PAGE_BUDGET_EXCEEDED", "UTC当天顶层页面导航额度已用完", 429)
+         if task_id is not None:
+             used_by_task = connection.execute("SELECT COUNT(*) FROM scraper_navigation_attempts WHERE task_id=?", (task_id,)).fetchone()[0]
+             if used_by_task >= policy["max_navigation_pages_per_task"]:
+@@ -132,13 +143,23 @@ class RuntimeStore:
+         """Read budget progress even after a task was stopped; never reserve here."""
+         with self.connect() as connection:
+             policy = self._policy(connection)
+-            day = datetime.now(timezone.utc).date().isoformat()
+-            daily = connection.execute("SELECT COUNT(*) FROM scraper_navigation_attempts WHERE day_utc=?", (day,)).fetchone()[0]
+             used = connection.execute("SELECT COUNT(*) FROM scraper_navigation_attempts WHERE task_id=?", (task_id,)).fetchone()[0]
+             limit = min(policy["max_navigation_pages_per_task"], navigation_limit or policy["max_navigation_pages_per_task"])
+-            return {"navigation_used": used, "navigation_limit": limit, "navigation_remaining": max(0, min(
+-                policy["daily_navigation_limit"] - daily, limit - used,
+-            ))}
++            return {"navigation_used": used, "navigation_limit": limit, "navigation_remaining": max(0, limit - used)}
++
++    @staticmethod
++    def _rate(connection, limit, now):
++        cutoff = (now - timedelta(seconds=60)).isoformat()
++        times = connection.execute(
++            "SELECT started_at FROM scraper_navigation_attempts WHERE started_at > ? ORDER BY started_at DESC",
++            (cutoff,),
++        ).fetchall()
++        seconds = 0
++        if len(times) >= limit:
++            # The Nth most recent visit must expire, even after reducing the limit.
++            next_at = datetime.fromisoformat(times[limit - 1][0]) + timedelta(seconds=60)
++            seconds = max(0, (next_at - now).total_seconds())
++        return {"used": len(times), "limit": limit, "wait_seconds": math.ceil(seconds)}
+ 
+     def start_job(self, task_id, operation):
+         with self.connect() as connection:
+@@ -156,24 +177,40 @@ class RuntimeStore:
+         with self.connect() as connection:
+             connection.execute("BEGIN IMMEDIATE")
+             connection.execute("UPDATE scraper_runtime_jobs SET status=?,finished_at=?,verified=?,error_code=? WHERE job_id=?",
+-                               (status,stamp(),int(verified),error_code,job_id))
++                               (status,self.now().isoformat(),int(verified),error_code,job_id))
+             connection.execute("UPDATE scraper_navigation_attempts SET status=?,finished_at=?,error_code=? WHERE job_id=? AND status='started'",
+                                ("cancelled" if status == "cancelled" else "interrupted",stamp(),error_code or "JOB_FINISHED",job_id))
++            if status == "failed":
++                since = max((self.now() - timedelta(minutes=10)).isoformat(),
++                            self._session(connection).get("blocked_until") or "")
++                failures = connection.execute(
++                    """SELECT status,error_code FROM scraper_runtime_jobs
++                       WHERE finished_at >= ? ORDER BY rowid DESC LIMIT 3""", (since,),
++                ).fetchall()
++                transient = {"TIMEOUT", "COLLECTION_FAILED", "UPSTREAM_HTTP_ERROR", "NETWORK_ERROR",
++                             "BROWSER_NOT_READY", "RESULT_NOT_PARSED", "SEARCH_QUERY_UNCONFIRMED"}
++                if len(failures) == 3 and all(row["status"] == "failed" and row["error_code"] in transient
++                                              for row in failures):
++                    self._block(connection, "COLLECTION_PAUSED", 300)
+             connection.commit()
+ 
+     def reserve_navigation(self, task_id, job_id, kind, target):
+         with self.connect() as connection:
+             connection.execute("BEGIN IMMEDIATE")
+-            self._check(connection, task_id)
++            policy = self._check(connection, task_id)
+             active = connection.execute("SELECT 1 FROM scraper_runtime_jobs WHERE job_id=? AND task_id=? AND status='running'",(job_id,task_id)).fetchone()
+             if not active:
+                 raise RuntimeControlError("JOB_NOT_ACTIVE", "采集上下文已结束，不再启动新导航")
++            now = self.now()
++            rate = self._rate(connection, policy["pages_per_minute"], now)
++            if rate["wait_seconds"]:
++                raise RateWait(rate["wait_seconds"])
+             attempt_id = uuid.uuid4().hex
+             parsed = urlsplit(target)
+             safe_target = (parsed.hostname or "") + (parsed.path or "/")  # Never persist signed query strings/cookies.
+             connection.execute("""INSERT INTO scraper_navigation_attempts
+                 (attempt_id,day_utc,task_id,job_id,kind,target,started_at,status) VALUES(?,?,?,?,?,?,?,?)""",
+-                (attempt_id,datetime.now(timezone.utc).date().isoformat(),task_id,job_id,kind,safe_target,stamp(),"started"))
++                (attempt_id,now.date().isoformat(),task_id,job_id,kind,safe_target,now.isoformat(),"started"))
+             connection.commit()
+             return attempt_id
+ 
+@@ -183,15 +220,19 @@ class RuntimeStore:
+                                latency_seconds=?,error_code=? WHERE attempt_id=?""",
+                                (status,stamp(),http_status,latency,error_code,attempt_id))
+ 
++    def _block(self, connection, code, seconds):
++        until = (self.now() + timedelta(seconds=seconds)).isoformat()
++        previous = self._session(connection)
++        if until <= (previous.get("blocked_until") or ""):
++            return
++        connection.execute("""INSERT INTO scraper_runtime_session(id,blocked_until,error_code) VALUES(1,?,?)
++            ON CONFLICT(id) DO UPDATE SET blocked_until=excluded.blocked_until,error_code=excluded.error_code""",
++            (until, code))
++
+     def block_session(self, code, seconds=300):
+-        until = (datetime.now(timezone.utc)+timedelta(seconds=seconds)).isoformat()
+         with self.connect() as connection:
+             connection.execute("BEGIN IMMEDIATE")
+-            previous = self._session(connection)
+-            until = max(until, previous.get("blocked_until") or "")
+-            connection.execute("""INSERT INTO scraper_runtime_session(id,blocked_until,error_code) VALUES(1,?,?)
+-                ON CONFLICT(id) DO UPDATE SET blocked_until=excluded.blocked_until,error_code=excluded.error_code""",
+-                (until,code))
++            self._block(connection, code, seconds)
+             connection.commit()
+ 
+     def recover_interrupted(self):
+@@ -217,7 +258,9 @@ class RuntimeStore:
+     def status(self):
+         with self.connect() as connection:
+             policy = self._policy(connection)
+-            day = datetime.now(timezone.utc).date().isoformat()
++            now = self.now()
++            day = now.date().isoformat()
++            rate = self._rate(connection, policy["pages_per_minute"], now)
+             used = connection.execute("SELECT COUNT(*) FROM scraper_navigation_attempts WHERE day_utc=?", (day,)).fetchone()[0]
+             latest = connection.execute("SELECT * FROM scraper_runtime_jobs ORDER BY started_at DESC,rowid DESC LIMIT 1").fetchone()
+             verified = connection.execute("SELECT finished_at FROM scraper_runtime_jobs WHERE verified=1 ORDER BY finished_at DESC LIMIT 1").fetchone()
+@@ -233,15 +276,16 @@ class RuntimeStore:
+                     state = "degraded"
+                 elif latest and latest["status"] == "succeeded" and latest["verified"] and last_verified and datetime.fromisoformat(last_verified) >= datetime.now(timezone.utc)-timedelta(days=1):
+                     state = "verified"
+-                if session["blocked_until"] and session["blocked_until"] > stamp():
++                if session["blocked_until"] and session["blocked_until"] > now.isoformat():
+                     state = "degraded"
+             return {
+                 "policy":policy,
+                 "site_session": json.loads(page["payload"]) if page else {"state": "unknown"},
+-                "budget":{"day_utc":day,"unit":"navigation_pages","used":used,"remaining":max(0,policy["daily_navigation_limit"]-used),
++                "rate": rate,
++                "budget":{"day_utc":day,"unit":"navigation_pages","used":used,
+                           "description":"顶层业务页面尝试；搜索提交、详情及店铺均计数，不含XHR和静态资源"},
+                 "state":{"status":state,"last_verified_at":last_verified,
+-                         "last_error":session["error_code"] if session["blocked_until"] and session["blocked_until"]>stamp() else (latest["error_code"] if latest else None),
++                         "last_error":session["error_code"] if session["blocked_until"] and session["blocked_until"]>now.isoformat() else (latest["error_code"] if latest else None),
+                          "blocked_until":session["blocked_until"]},
+             }
+ 
+@@ -255,6 +299,9 @@ class Job:
+     page_observation: Optional[dict] = None
+     stopped: Optional[RuntimeControlError] = None
+     navigation_limit: Optional[int] = None
++    wait_started: Optional[float] = None
++    waited: float = 0
++    wait_until: float = 0
+ 
+ 
+ _current_job: ContextVar[Optional[Job]] = ContextVar("scraper_controlled_job", default=None)
+@@ -371,6 +418,35 @@ class Runtime:
+         active[1].cancel()
+         return True
+ 
++    def waiting_seconds(self, task_id):
++        active = self._active.get(task_id)
++        if not active or active[0].wait_started is None:
++            return 0
++        return max(0, math.ceil(active[0].wait_until - self.clock()))
++
++    def elapsed_wait(self, task_id):
++        active = self._active.get(task_id)
++        if not active:
++            return 0
++        job = active[0]
++        return job.waited + (self.clock() - job.wait_started if job.wait_started is not None else 0)
++
++    async def _reserve(self, context, kind, target):
++        while True:
++            if context.stopped:
++                raise context.stopped
++            try:
++                return self.store.reserve_navigation(context.task_id, context.job_id, kind, target)
++            except RateWait as wait:
++                context.wait_started = self.clock()
++                context.wait_until = context.wait_started + wait.seconds
++                try:
++                    # Recheck changes to the policy or a pause without holding the SQLite transaction.
++                    await self.sleep(min(2, wait.seconds))
++                finally:
++                    context.waited += self.clock() - context.wait_started
++                    context.wait_started = None
++
+     async def navigate(self, action, *, kind, target):
+         context = _current_job.get()
+         if context is None:
+@@ -395,7 +471,7 @@ class Runtime:
+             try:
+                 if context.navigation_limit is not None and context.navigation_count >= context.navigation_limit:
+                     raise RuntimeControlError("TASK_PAGE_LIMIT", "已达到本次动作的导航上限；已有结果保留", 429)
+-                attempt_id = self.store.reserve_navigation(context.task_id,context.job_id,kind,target)
++                attempt_id = await self._reserve(context, kind, target)
+             except RuntimeControlError as error:
+                 context.stopped = error
+                 raise
+@@ -426,7 +502,8 @@ class Runtime:
+                                         status,elapsed,_error_code(error) if error else None)
+ 
+     def status(self):
+-        return {**self.store.status(),"throttle":self.throttle.snapshot(), "plans": {
++        waiting = max((self.waiting_seconds(task_id) for task_id in tuple(self._active)), default=0)
++        return {**self.store.status(), "waiting_seconds": waiting, "throttle":self.throttle.snapshot(), "plans": {
+             "search_first_page_max": 3, "search_extra_page_max": 1,
+             "detail_max": 1, "store_max": 2,
+         }}
+diff --git a/tests/conftest.py b/tests/conftest.py
+index ffda0d8..9a880f5 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -17,7 +17,7 @@ def offline_runtime(tmp_path, monkeypatch):
+     """Explicit opt-in for existing offline search fixtures; no live browser."""
+     from app.services import runtime_control
+     store = runtime_control.RuntimeStore(tmp_path / "runtime.sqlite3")
+-    store.update_policy({"enabled":True,"daily_navigation_limit":1000,"max_navigation_pages_per_task":100,
++    store.update_policy({"enabled":True,"pages_per_minute":30,"max_navigation_pages_per_task":100,
+                          "max_listing_pages":10,"max_task_attempts":3},1)
+     clock = [100.0]
+     sleep = asyncio.sleep
+diff --git a/tests/test_independent_queue.py b/tests/test_independent_queue.py
+index 1235ef3..a02bfa8 100644
+--- a/tests/test_independent_queue.py
++++ b/tests/test_independent_queue.py
+@@ -20,9 +20,9 @@ def async_test(fn):
+     return run
+ 
+ 
+-def environment(tmp_path, monkeypatch, daily=50):
++def environment(tmp_path, monkeypatch, task_limit=12):
+     store = runtime_control.RuntimeStore(tmp_path / "crawl.db")
+-    store.update_policy({"enabled": True, "daily_navigation_limit": daily}, 1)
++    store.update_policy({"enabled": True, "max_navigation_pages_per_task": task_limit}, 1)
+     async def no_wait(_seconds): pass
+     runtime = runtime_control.Runtime(store, sleep=no_wait)
+     monkeypatch.setattr(runtime_control, "runtime", runtime)
+@@ -87,17 +87,17 @@ async def test_page_checkpoint_is_visible_before_next_page_and_does_not_refresh_
+ 
+ @async_test
+ async def test_budget_cutoff_preserves_first_page_and_restores_partial_without_new_navigation(tmp_path, monkeypatch):
+-    runtime, store = environment(tmp_path, monkeypatch, daily=1)
++    runtime, store = environment(tmp_path, monkeypatch, task_limit=1)
+     async def search(*args, on_page, **kwargs):
+         await navigate(runtime)
+         await on_page(snapshot(args[0]), {"stage": "listing", "page": 1, "pages_completed": 1, "collected_count": 1})
+         await navigate(runtime)
+-        pytest.fail("A second navigation cannot exceed the persisted daily allowance")
++        pytest.fail("A second navigation cannot exceed the per-task limit")
+     queue = CrawlQueue(search, store)
+     try:
+         task, _ = await queue.submit_search(CrawlTaskRequest(keyword="Macmini m4 散热", max_pages=2))
+         await join(queue)
+-        assert task.status == "partial" and task.error_category == "PAGE_BUDGET_EXCEEDED"
++        assert task.status == "partial" and task.error_category == "TASK_PAGE_LIMIT"
+         assert task.attempts == 1 and task.result_available
+         result = await queue.get_result(task.task_id)
+         assert len(result.products) == 1 and result.quality["partial"]
+@@ -350,3 +350,42 @@ async def test_unknown_supplier_years_does_not_trigger_an_extra_fallback_navigat
+     monkeypatch.setattr(supplier_scraper.engine, "get_page", forbidden_page)
+     result = await supplier_scraper.get_supplier_detail("fixture")
+     assert result.years_in_business is None and result.years_evidence is None
++
++
++@async_test
++async def test_rate_wait_extends_task_deadline_and_preserves_fifo(tmp_path, monkeypatch):
++    from datetime import datetime, timedelta, timezone
++    runtime, store = environment(tmp_path, monkeypatch)
++    runtime.store.update_policy({"pages_per_minute": 1}, 2)
++    clock = [datetime.now(timezone.utc)]
++    runtime.store.now = lambda: clock[0]
++    monkeypatch.setattr("app.services.crawl_queue._task_timeout_budget", lambda task=None: .20)
++    runtime.throttle.min_delay = runtime.throttle.delay = 0
++    waiting = asyncio.Event()
++    calls = []
++
++    async def advance(seconds):
++        if runtime.waiting_seconds(first.task_id) or runtime.waiting_seconds(second.task_id):
++            waiting.set()
++            await asyncio.sleep(.27)
++            clock[0] += timedelta(seconds=61)
++    runtime.sleep = advance
++
++    async def search(keyword, *args, **kwargs):
++        await navigate(runtime)
++        calls.append(keyword)
++        return snapshot(keyword)
++
++    queue = CrawlQueue(search, store)
++    try:
++        first, _ = await queue.submit_search(CrawlTaskRequest(keyword="first"))
++        second, _ = await queue.submit_search(CrawlTaskRequest(keyword="second"))
++        await asyncio.wait_for(waiting.wait(), 2)
++        assert (await queue.get_task(second.task_id)).progress["rate_wait_seconds"] > 0
++        assert runtime.status()["budget"]["used"] == 1
++        await join(queue)
++        assert calls == ["first", "second"]
++        assert second.status == "succeeded"
++        assert runtime.status()["budget"]["used"] == 2
++    finally:
++        await queue.close()
+diff --git a/tests/test_runtime_control.py b/tests/test_runtime_control.py
+index 2da19ae..50273a6 100644
+--- a/tests/test_runtime_control.py
++++ b/tests/test_runtime_control.py
+@@ -2,7 +2,7 @@
+ import asyncio
+ from concurrent.futures import ThreadPoolExecutor
+ from functools import wraps
+-from datetime import datetime, timezone
++from datetime import datetime, timezone, timedelta
+ from threading import Event
+ from types import SimpleNamespace
+ 
+@@ -39,7 +39,7 @@ def runtime(tmp_path,monkeypatch):
+ 
+ def enable(runtime, **changes):
+     policy=runtime.store.policy()
+-    return runtime.store.update_policy({"enabled":True,"daily_navigation_limit":20,**changes},policy["revision"])
++    return runtime.store.update_policy({"enabled":True,"pages_per_minute":20,**changes},policy["revision"])
+ 
+ 
+ def result(keyword="fixture"):
+@@ -58,7 +58,7 @@ async def test_default_off_blocks_all_legacy_network_entries_before_browser(runt
+     monkeypatch.setattr(routes,"crawl_queue",queue)
+     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://test") as client:
+         state=(await client.get("/api/v1/runtime")).json()
+-        assert state["policy"]["enabled"] is False and state["budget"]["remaining"]==0
++        assert state["policy"]["enabled"] is False and "remaining" not in state["budget"]
+         for path in ("/search?keyword=fixture","/product/123456","/supplier/fixture","/store-profile/fixture"):
+             response=await client.get("/api/v1"+path)
+             assert response.status_code==423,(path,response.text)
+@@ -81,33 +81,34 @@ async def test_policy_cas_and_cache_reads_remain_available_while_disabled(runtim
+         assert response.status_code==200 and response.json()["captured_at"]==saved_at
+         assert response.json()["source"]=="cache"
+         assert (await client.patch("/api/v1/runtime",json={"enabled":True})).status_code==428
+-        updated=await client.patch("/api/v1/runtime",headers={"If-Match":'"1"'},json={"enabled":True,"daily_navigation_limit":2})
++        updated=await client.patch("/api/v1/runtime",headers={"If-Match":'"1"'},json={"enabled":True,"pages_per_minute":2})
+         assert updated.status_code==200 and updated.json()["policy"]["revision"]==2
+         assert updated.json()["state"]["status"]=="configured_unverified"
+-        stale=await client.patch("/api/v1/runtime",headers={"If-Match":"1"},json={"daily_navigation_limit":100})
++        stale=await client.patch("/api/v1/runtime",headers={"If-Match":"1"},json={"pages_per_minute":100})
+         assert stale.status_code==409
+-        assert runtime.store.policy()["daily_navigation_limit"]==2
++        assert runtime.store.policy()["pages_per_minute"]==2
+         bad=await client.patch("/api/v1/runtime",headers={"If-Match":"2"},json={"max_listing_pages":999})
+         assert bad.status_code==422 and runtime.store.policy()["revision"]==2
+     assert runtime.store.status()["budget"]["used"]==0
+ 
+ 
+ def test_navigation_reservation_is_atomic_and_restart_does_not_reset_usage(runtime):
+-    enable(runtime,daily_navigation_limit=1)
++    enable(runtime,pages_per_minute=1)
+     job=runtime.store.start_job("task1","fixture")
+     def reserve(_):
+         try: return runtime.store.reserve_navigation("task1",job,"navigation","https://s.1688.com/search?secret=not-stored")
+         except control.RuntimeControlError as error: return error.code
+     with ThreadPoolExecutor(max_workers=2) as pool:
+         results=list(pool.map(reserve,range(2)))
+-    assert results.count("PAGE_BUDGET_EXCEEDED")==1
++    assert results.count("RATE_WAIT")==1
+     runtime.store.finish_job(job,"failed",error_code="TIMEOUT")
+     restarted=control.RuntimeStore(runtime.store.path)
+     assert restarted.status()["budget"]["used"]==1
+-    assert restarted.status()["budget"]["remaining"]==0
++    assert restarted.status()["rate"]["wait_seconds"] > 0
+     assert "secret" not in str(restarted.attempts())
+-    with pytest.raises(control.RuntimeControlError,match="额度"):
+-        restarted.start_job("new","fixture")
++    next_job = restarted.start_job("new", "fixture")
++    with pytest.raises(control.RateWait):
++        restarted.reserve_navigation("new", next_job, "search", "https://s.1688.com/")
+ 
+ 
+ @async_test
+@@ -454,3 +455,67 @@ async def test_cache_key_collisions_and_wildcards():
+         await c.clear("*")
+     assert await c.clear("search") is None
+     assert not (await c.stats())["connected"]
++
++def test_previous_zero_daily_limit_migrates_without_changing_switches(runtime):
++    with runtime.store.connect() as conn:
++        conn.execute("""UPDATE scraper_runtime_policy SET payload='{"daily_navigation_limit":0,
++                      "enabled":true,"max_listing_pages":2}'""")
++    policy = runtime.store.policy()
++    assert "daily_navigation_limit" not in policy
++    assert policy["pages_per_minute"] == 6 and policy["max_listing_pages"] == 2
++    assert runtime.store.ensure_available()["enabled"]
++
++
++@async_test
++async def test_rolling_window_crosses_midnight_and_releases_automatically(runtime):
++    enable(runtime, pages_per_minute=1)
++    origin = datetime(2026, 1, 1, 23, 59, 40, tzinfo=timezone.utc)
++    runtime.store.now = lambda: origin + timedelta(seconds=runtime.test_clock[0] - 100)
++    calls = []
++    async def action():
++        calls.append(runtime.test_clock[0])
++        return SimpleNamespace(status=200)
++    async with runtime.operation("fixture", task_id="one"):
++        await runtime.navigate(action, kind="search", target="https://s.1688.com/")
++        await runtime.navigate(action, kind="detail", target="https://detail.1688.com/")
++    assert calls == [100, 160]
++    assert runtime.status()["budget"]["used"] == 1
++    assert len(runtime.store.attempts()) == 2
++
++
++@async_test
++async def test_cancel_wait_does_not_start_navigation(runtime):
++    enable(runtime, pages_per_minute=1)
++    entered = asyncio.Event()
++    async def wait(seconds):
++        entered.set()
++        await asyncio.Future()
++    runtime.sleep = wait
++    async def action():
++        return SimpleNamespace(status=200)
++    async def work():
++        async with runtime.operation("fixture", task_id="waiting"):
++            await runtime.navigate(action, kind="search", target="https://s.1688.com/")
++            runtime.test_clock[0] += 5
++            await runtime.navigate(action, kind="detail", target="https://detail.1688.com/")
++    job = asyncio.create_task(work())
++    await asyncio.wait_for(entered.wait(), 2)
++    assert runtime.waiting_seconds("waiting") > 0
++    assert runtime.cancel("waiting")
++    with pytest.raises(asyncio.CancelledError):
++        await job
++    assert len(runtime.store.attempts()) == 1 and runtime.status()["waiting_seconds"] == 0
++
++
++def test_three_consecutive_failures_pause_and_resume(runtime):
++    enable(runtime)
++    for i in range(3):
++        job = runtime.store.start_job(str(i), "search")
++        runtime.store.finish_job(job, "failed", error_code="TIMEOUT")
++    restarted = control.RuntimeStore(runtime.store.path)
++    with pytest.raises(control.RuntimeControlError) as exc:
++        restarted.ensure_available()
++    assert exc.value.code == "COLLECTION_PAUSED"
++    assert restarted.status()["state"]["last_error"] == "COLLECTION_PAUSED"
++    restarted.now = lambda: datetime.now(timezone.utc) + timedelta(seconds=301)
++    assert restarted.ensure_available()["enabled"]

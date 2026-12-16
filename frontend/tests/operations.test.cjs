@@ -10,7 +10,7 @@ const { sourcingAction, searchesToReview } = helpers;
 
 const ready = {
   connected: true, browser_ready: true, main_enabled: true, navigation_enabled: true,
-  remaining: 5, daily_limit: 5, site_session: {state: "signed_in"},
+  daily_visits: 500, rate: {used: 2, limit: 6}, site_session: {state: "signed_in"},
 };
 
 test("service health alone cannot authorize collection", () => {
@@ -19,9 +19,9 @@ test("service health alone cannot authorize collection", () => {
   assert.equal(status({connected: false}).command, "scraper-service/start");
   assert.equal(status({main_enabled: false}).href, "/settings#runtime-scraper_1688");
   assert.equal(status({navigation_enabled: false}).href, "/settings#scraper-control");
-  assert.match(status({daily_limit: 0, remaining: 0}).title, /设为 0/);
-  assert.match(status({remaining: 0}).title, /已用完/);
-  assert.match(status({remaining: null}).title, /待确认/);
+  assert.match(status({waiting_seconds: 8}).title, /排队/);
+  assert.match(status({rate: null}).title, /待确认/);
+  assert.match(status({blocked_until:"2099-01-01T00:00:00Z",pause_reason:"COLLECTION_PAUSED"}).title, /自动暂停/);
   assert.equal(status({browser_ready: false}).command, "scraper-restart");
   assert.equal(status({site_session: {state: "verification_required"}}).command, "scraper-open-login");
   assert.match(status({blocked_until: "2099-01-01T00:00:00Z"}).title, /冷却/);

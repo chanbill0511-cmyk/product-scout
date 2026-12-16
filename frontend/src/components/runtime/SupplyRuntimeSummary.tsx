@@ -1,15 +1,56 @@
 "use client";
 
-import {useEffect,useState} from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
-import {apiRequest} from "@/lib/api";
+import { apiRequest } from "@/lib/api";
 
-type Runtime = {provider:string;policy:{enabled:boolean;revision:number};last_attempt:{status:string;started_at:string;error_code:string|null}|null};
-type Budget={day_utc:string;used:number;remaining:number};
-export type ScraperPlans={search_first_page_max:number;search_extra_page_max:number;detail_max:number;store_max:number};
-export default function SupplyRuntimeSummary({onRemaining,onPlans,refreshKey=0}:{onRemaining?:(remaining:number|null)=>void;onPlans?:(plans:ScraperPlans|null)=>void;refreshKey?:number}){
-  const [state,setState]=useState<Runtime|null>(null);const [failed,setFailed]=useState(false);
-  const [budget,setBudget]=useState<Budget|null>(null);
-  useEffect(()=>{let cancelled=false;apiRequest<{providers:Runtime[]}>("/api/v1/settings/runtime").then(d=>{if(!cancelled)setState(d.providers.find(p=>p.provider==="scraper_1688") || null);}).catch(()=>{if(!cancelled)setFailed(true)});apiRequest<{budget:Budget;plans?:ScraperPlans}>("/api/v1/settings/runtime/scraper-control").then(d=>{if(!cancelled){setBudget(d.budget);onRemaining?.(d.budget?.remaining ?? null);onPlans?.(d.plans ?? null);}}).catch(()=>{if(!cancelled){setBudget(null);onRemaining?.(null);onPlans?.(null);}});return()=>{cancelled=true}},[refreshKey,onRemaining,onPlans]);
-  return <div className="mb-3 text-xs text-slate-500">{failed ? "采集许可暂不可读取" : !state ? "正在读取采集许可…" : `采集许可${state.policy.enabled ? "已启用" : "已关闭"}`} · {budget ? `UTC 导航剩余 ${budget.remaining}` : "导航额度未知"} · <Link href="/settings#scraper-control" className="text-blue-700 underline">许可与额度</Link></div>;
+type Provider = { provider: string; policy: { enabled: boolean } };
+export type ScraperPlans = {
+  search_first_page_max: number;
+  search_extra_page_max: number;
+  detail_max: number;
+  store_max: number;
+};
+type Control = {
+  budget: { used: number };
+  rate: { limit: number; used: number };
+  plans: ScraperPlans;
+  state: { blocked_until?: string; last_error?: string };
+};
+
+export default function SupplyRuntimeSummary({ onPlans, refreshKey = 0 }: {
+  onPlans: (plans: ScraperPlans | null) => void;
+  refreshKey?: number;
+}) {
+  const [enabled, setEnabled] = useState<boolean>();
+  const [control, setControl] = useState<Control | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    const options = { signal: controller.signal, cache: "no-store" } as const;
+    apiRequest<{ providers: Provider[] }>("/api/v1/settings/runtime", options).then(data => {
+      if (!controller.signal.aborted) setEnabled(data.providers.find(p => p.provider === "scraper_1688")?.policy.enabled);
+    }).catch(() => { if (!controller.signal.aborted) setEnabled(undefined); });
+    apiRequest<Control>("/api/v1/settings/runtime/scraper-control", options).then(data => {
+      if (!controller.signal.aborted) {
+        setControl(data);
+        onPlans(data.plans);
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) {
+        setControl(null);
+        onPlans(null);
+      }
+    });
+    return () => controller.abort();
+  }, [refreshKey, onPlans]);
+
+  const until = control?.state?.blocked_until;
+  return <div className="mb-3 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
+    <span>{enabled == null ? "采集许可待确认" : enabled ? "采集许可已启用" : "采集许可已关闭"}</span>
+    {control?.rate && <span>今日已访问 {control.budget.used} 次（UTC） · 每 60 秒最多 {control.rate.limit} 次，超出自动排队</span>}
+    {until && Date.parse(until) > Date.now() && <span className="text-amber-900">
+      {control?.state.last_error === "COLLECTION_PAUSED" ? "连续异常，暂停至 " : "登录验证冷却至 "}{new Date(until).toLocaleTimeString("zh-CN")}
+    </span>}
+    <Link href="/settings#scraper-control" className="text-teal-800 underline">采集设置</Link>
+  </div>;
 }

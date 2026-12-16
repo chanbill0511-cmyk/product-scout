@@ -30,7 +30,7 @@ export default function SellerGuide() {
             <div className="min-w-0"><h3 className="font-semibold">{step.title}</h3><p className="mt-1 text-sm leading-6 text-slate-700">{step.body}</p></div>
           </li>)}</ol>
         {page.example && <aside className="mt-5 rounded-lg bg-amber-50 p-4 text-sm leading-6"><strong>{page.example.title}</strong><p>{page.example.body}</p></aside>}
-        {i===1 && <p className="mt-3 text-sm leading-6">搜不动时点「检查并恢复采集环境」，查看浏览器、1688 登录和剩余额度。也可以查看历史采集，或在机会中手填已有商品链接。</p>}
+        {i===1 && <p className="mt-3 text-sm leading-6">搜不动时点「检查并恢复采集环境」，查看浏览器、1688 登录和访问频率及排队状态。也可以查看历史采集，或在机会中手填已有商品链接。</p>}
         {i===2 && <aside className="mt-5 rounded-lg bg-teal-50 p-4 text-sm leading-6">
           <h3 className="font-semibold">防脱帽案例 · 首批 30 套</h3>
           <p>对标售价 $8.95/套。按每套采购 $1.00、头程 $0.35、FBA 配送 $2.60、广告占售价 15% 试算，保守情景利润为 $0.02/套。</p>

@@ -520,7 +520,7 @@ def _search_reply(response: Response | None, **payload):
     if payload.get("success") is False:
         code = payload.get("error")
         if response is not None:
-            if code in {"INTEGRATION_DISABLED", "SCRAPER_DISABLED", "AUTH_REQUIRED", "SCRAPER_BLOCKED"}:
+            if code in {"INTEGRATION_DISABLED", "SCRAPER_DISABLED", "AUTH_REQUIRED", "SCRAPER_BLOCKED", "COLLECTION_PAUSED"}:
                 response.status_code = 423
             elif code in {"PAGE_BUDGET_EXCEEDED","TASK_PAGE_LIMIT","LISTING_PAGE_LIMIT","RATE_LIMITED"}:
                 response.status_code = 429
@@ -819,6 +819,8 @@ async def get_1688_search_task(task_id: str):
     elif status not in {"queued", "pending", "running", "retrying"}:
         error = task.get("error_category") or f"TASK_{str(status or 'INVALID').upper()}"
     message = "1688 任务未取得可用结果，已有记录仍可查看" if error else "ok"
+    if error == "COLLECTION_PAUSED":
+        message = "连续采集异常，已自动暂停，请到运行中心查看恢复时间"
     if error == "SCRAPER_LOW_QUALITY":
         message = "商品列表已取得，部分信息待核验，仅供找货参考"
     return APIResponse(
@@ -926,8 +928,12 @@ async def scraper_status(include_recent: bool = False):
             "connected": available,
             "main_enabled": main_enabled,
             "navigation_enabled": ((runtime or {}).get("policy") or {}).get("enabled"),
-            "remaining": ((runtime or {}).get("budget") or {}).get("remaining"),
-            "daily_limit": ((runtime or {}).get("policy") or {}).get("daily_navigation_limit"),
+            "daily_visits": (runtime.get("budget") or {}).get("used"),
+            "rate": runtime.get("rate"),
+            "waiting_seconds": runtime.get("waiting_seconds"),
+            "queued": (runtime.get("queue") or {}).get("queued"),
+            "running": (runtime.get("queue") or {}).get("running"),
+            "pause_reason": (runtime.get("state") or {}).get("last_error") if blocked_until else None,
             "recent": recent,
             "last_success": last_success,
             "browser_ready": browser_ready,
@@ -1037,13 +1043,9 @@ async def scraper_restart(response: Response = None):
             state = control.get("state")
             blocked_until = _parse_iso_datetime(state.get("blocked_until")) if isinstance(state, dict) else None
             if blocked_until and blocked_until > datetime.now(timezone.utc):
+                if state.get("last_error") == "COLLECTION_PAUSED":
+                    raise RuntimeDenied("COLLECTION_PAUSED", "连续采集异常，已暂停，请稍后重试", 423)
                 raise RuntimeDenied("AUTH_REQUIRED", "1688 会话仍在冷却。可打开固定会话验证，冷却结束后再采集", 423)
-            budget = control.get("budget")
-            remaining = budget.get("remaining") if isinstance(budget, dict) else None
-            if type(remaining) is not int:
-                raise RuntimeDenied("SCRAPER_RUNTIME_UNAVAILABLE", "采集器未返回有效导航额度", 503)
-            if remaining <= 0:
-                raise RuntimeDenied("PAGE_BUDGET_EXCEEDED", "采集器 UTC 当日导航页额度不足，请核对运行设置", 429)
             browser = await asyncio.to_thread(_ensure_persistent_cdp_browser)
             if not browser.get("ready"):
                 return _search_reply(response,

@@ -57,7 +57,7 @@ const siteLabels: Record<string, string> = {
 const historyReasons: Record<string, string> = {
   AUTH_REQUIRED: "需要登录或平台验证", SEARCH_QUERY_UNCONFIRMED: "未确认当前关键词的结果页",
   EMPTY_RESULT: "未取得商品结果", RESULT_NOT_PARSED: "已到结果页，未能读取商品资料",
-  PAGE_BUDGET_EXCEEDED: "导航额度用完", TIMEOUT: "采集超时", PROCESS_INTERRUPTED: "服务已中断",
+  PAGE_BUDGET_EXCEEDED: "旧版访问限制", COLLECTION_PAUSED: "连续异常，已自动暂停", TIMEOUT: "采集超时", PROCESS_INTERRUPTED: "服务已中断",
 };
 
 interface CapitalPressure {
@@ -264,7 +264,7 @@ interface CrawlTask {
   task_id: string;
   status: "pending" | "retrying" | "running" | "succeeded" | "partial" | "failed" | "cancelled" | "interrupted";
   phase?: "queued" | "listing" | "enriching" | "finished";
-  progress?: {page?:number|null;pages_completed?:number|null;collected_count?:number|null;identified_count?:number|null;navigation_used?:number|null;navigation_limit?:number|null;navigation_remaining?:number|null};
+  progress?: {page?:number|null;pages_completed?:number|null;collected_count?:number|null;identified_count?:number|null;navigation_used?:number|null;navigation_limit?:number|null;rate_wait_seconds?:number;navigation_remaining?:number|null};
   result_available?: boolean;
   completed_reason?: string | null;
   task_type?: "search" | "enrich";
@@ -674,7 +674,7 @@ function OpportunityAuditPanel({ fe }: { fe: FullEstimate }) {
   );
 }
 
-function SupplierCard({ s, keyword, captureTaskId, allowCandidate = false, onAddToLibrary, onEnrich, detailResult, storeResult, enrichBusy, navigationRemaining, plans }: { s: Supplier; keyword: string; captureTaskId?: string | null; allowCandidate?: boolean; onAddToLibrary?: (supplier: Supplier) => void; onEnrich?: (section:"detail"|"store")=>void; detailResult?:EnrichmentRecord; storeResult?:EnrichmentRecord; enrichBusy?:boolean; navigationRemaining?:number|null; plans?:ScraperPlans|null }) {
+function SupplierCard({ s, keyword, captureTaskId, allowCandidate = false, onAddToLibrary, onEnrich, detailResult, storeResult, enrichBusy, plans }: { s: Supplier; keyword: string; captureTaskId?: string | null; allowCandidate?: boolean; onAddToLibrary?: (supplier: Supplier) => void; onEnrich?: (section:"detail"|"store")=>void; detailResult?:EnrichmentRecord; storeResult?:EnrichmentRecord; enrichBusy?:boolean; plans?:ScraperPlans|null }) {
   const price = safePriceRmb(s);
   const [added, setAdded] = useState(false);
   const [adding, setAdding] = useState(false);
@@ -827,7 +827,7 @@ function SupplierCard({ s, keyword, captureTaskId, allowCandidate = false, onAdd
 
         {allowCandidate && ((captureTaskId && s.offer_id) || s.product_url) ? <SourceCandidate compact observedSpecs={Array.isArray(s.specs) ? s.specs.filter(item => item && typeof item.name === "string" && typeof item.value === "string") : []} fallbackUrl={s.product_url} initialName={s.description || s.name} initialSource={captureTaskId && s.offer_id ? {kind:"CAPTURE",capture_task_id:captureTaskId,offer_id:s.offer_id} : {kind:"OFFER_URL",url:s.product_url!}} /> : null}
         {allowCandidate && ((captureTaskId && s.offer_id) || s.product_url) && <OpportunityAttach captureTaskId={captureTaskId} detailTaskId={detailResult?.status === "succeeded" ? detailResult.taskId : undefined} offerId={s.offer_id} url={s.product_url} />}
-        {onEnrich && <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3"><p className="text-xs text-slate-600">按需补充当前商品；结果作为独立任务保存，不改变原始列表。剩余导航额度：{navigationRemaining ?? "未知"}。</p><div className="mt-2 flex flex-wrap gap-2"><button type="button" onClick={()=>onEnrich("detail")} disabled={enrichBusy || navigationRemaining === 0} className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:opacity-50">补充商品详情（最多 {plans?.detail_max ?? 1} 页）</button><button type="button" onClick={()=>onEnrich("store")} disabled={enrichBusy || navigationRemaining === 0} className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:opacity-50">补充店铺资料（最多 {plans?.store_max ?? 2} 页）</button></div>{detailResult && <div className="mt-2 text-xs text-slate-600"><p className="font-medium">独立详情结果 · {crawlStatusLabel({status:detailResult.status})}</p><p>MOQ：{detailResult.item.moq ?? "未取得，待核验"}（{evidenceLabel(detailResult.item.field_evidence?.moq)}） · 价格：{detailResult.item.price_rmb == null ? "未取得" : `¥${detailResult.item.price_rmb}`}（{evidenceLabel(detailResult.item.field_evidence?.price_rmb)}）</p>{detailResult.item.specs?.length ? <p>规格：{detailResult.item.specs.map(x=>`${x.name}：${x.value}`).join("；")}</p> : null}</div>}{storeResult && <div className="mt-2 text-xs text-slate-600"><p className="font-medium">独立店铺结果 · {crawlStatusLabel({status:storeResult.status})}</p><p>店铺：{storeResult.item.name || "未取得"} · 来源报告年限：{supplierYears(storeResult.item)}</p></div>}</div>}
+        {onEnrich && <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3"><p className="text-xs text-slate-600">按需补充当前商品；结果作为独立任务保存，不改变原始列表。达到访问频率时自动排队。</p><div className="mt-2 flex flex-wrap gap-2"><button type="button" onClick={()=>onEnrich("detail")} disabled={enrichBusy} className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:opacity-50">补充商品详情（最多 {plans?.detail_max ?? 1} 页）</button><button type="button" onClick={()=>onEnrich("store")} disabled={enrichBusy} className="rounded border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 disabled:opacity-50">补充店铺资料（最多 {plans?.store_max ?? 2} 页）</button></div>{detailResult && <div className="mt-2 text-xs text-slate-600"><p className="font-medium">独立详情结果 · {crawlStatusLabel({status:detailResult.status})}</p><p>MOQ：{detailResult.item.moq ?? "未取得，待核验"}（{evidenceLabel(detailResult.item.field_evidence?.moq)}） · 价格：{detailResult.item.price_rmb == null ? "未取得" : `¥${detailResult.item.price_rmb}`}（{evidenceLabel(detailResult.item.field_evidence?.price_rmb)}）</p>{detailResult.item.specs?.length ? <p>规格：{detailResult.item.specs.map(x=>`${x.name}：${x.value}`).join("；")}</p> : null}</div>}{storeResult && <div className="mt-2 text-xs text-slate-600"><p className="font-medium">独立店铺结果 · {crawlStatusLabel({status:storeResult.status})}</p><p>店铺：{storeResult.item.name || "未取得"} · 来源报告年限：{supplierYears(storeResult.item)}</p></div>}</div>}
         {/* ── 分隔线 ── */}
         <div className="border-t border-slate-200 my-2" />
 
@@ -937,7 +937,7 @@ function scraperFailure(error: unknown, fallback:string):{code:string|null;messa
     message:typeof payload?.message === "string" ? payload.message : typeof detail?.message === "string" ? detail.message : error instanceof Error && error.message !== "[object Object]" ? error.message : fallback};
 }
 const SCRAPER_SETTINGS_CODES = new Set(["INTEGRATION_DISABLED","SCRAPER_DISABLED","PAGE_BUDGET_EXCEEDED","TASK_PAGE_LIMIT","LISTING_PAGE_LIMIT"]);
-const crawlReason=(code:string|null|undefined)=>({page_limit:"已完成本次设置的列表页数",target_reached:"已达到本次目标商品数",empty_page:"后续列表页为空",no_new_items:"后续列表页没有新商品",short_page:"当前列表页商品少于一页",IN_PROGRESS:"列表仍在采集中",PAGE_BUDGET_EXCEEDED:"当日导航额度已用完",TASK_PAGE_LIMIT:"本次任务导航页额度已用完",LISTING_PAGE_LIMIT:"已达到本次列表页上限",TIMEOUT:"采集等待超时",AUTH_REQUIRED:"需要登录验证或仍在冷却",CANCELLED:"任务已取消",PROCESS_INTERRUPTED:"任务中断",ANTI_BOT:"需要登录或平台验证",BROWSER_NOT_READY:"采集浏览器未就绪",NETWORK_ERROR:"采集网络请求失败",SCRAPER_DISABLED:"采集器策略已关闭",CRAWLER_BUSY:"采集器正在处理其他任务",INTERNAL_ERROR:"采集程序异常",COLLECTION_FAILED:"采集未完成"} as Record<string,string>)[code || ""] || (code ? `采集已停止（${code}）` : "停止原因未标注");
+const crawlReason=(code:string|null|undefined)=>({page_limit:"已完成本次设置的列表页数",target_reached:"已达到本次目标商品数",empty_page:"后续列表页为空",no_new_items:"后续列表页没有新商品",short_page:"当前列表页商品少于一页",IN_PROGRESS:"列表仍在采集中",PAGE_BUDGET_EXCEEDED:"旧版访问限制",COLLECTION_PAUSED:"连续采集异常，已自动暂停 5 分钟",TASK_PAGE_LIMIT:"已达到单任务访问上限",LISTING_PAGE_LIMIT:"已达到本次列表页上限",TIMEOUT:"采集等待超时",AUTH_REQUIRED:"需要登录验证或仍在冷却",CANCELLED:"任务已取消",PROCESS_INTERRUPTED:"任务中断",ANTI_BOT:"需要登录或平台验证",BROWSER_NOT_READY:"采集浏览器未就绪",NETWORK_ERROR:"采集网络请求失败",SCRAPER_DISABLED:"采集器策略已关闭",CRAWLER_BUSY:"采集器正在处理其他任务",INTERNAL_ERROR:"采集程序异常",COLLECTION_FAILED:"采集未完成"} as Record<string,string>)[code || ""] || (code ? `采集已停止（${code}）` : "停止原因未标注");
 function qualityWarning(code:string){return ({NO_PRODUCTS:"未取得商品",LOW_OFFER_ID_COVERAGE:"商品标识不足",LOW_PRICE_COVERAGE:"价格覆盖不足",LOW_SUPPLIER_COVERAGE:"供应商信息不足",LOW_IMAGE_COVERAGE:"图片覆盖不足",LOW_MOQ_COVERAGE:"部分起订量未取得，待核验",LOW_SUPPLIER_YEARS_COVERAGE:"部分来源报告年限未取得，待核验",LOW_FACTORY_VERIFIED_COVERAGE:"工厂资质未充分核验",LOW_SALES_VOLUME_COVERAGE:"销量数据不足",DETAIL_ANTI_BOT:"详情访问需要验证",STORE_PROFILE_ANTI_BOT:"店铺资料访问需要验证",DATA_QUALITY_LOW:"数据尚不足以支持正式推荐",MOCK_DATA:"模拟数据"} as Record<string,string>)[code] || code;}
 
 export default function SupplyChainPage() {
@@ -1000,7 +1000,6 @@ export default function SupplyChainPage() {
   const [enrichments,setEnrichments]=useState<Record<string,EnrichmentRecord>>({});
   const activeEnrichmentRef=useRef<EnrichmentTarget|null>(null);
   const enrichmentRequestRef=useRef<(EnrichmentTarget & {requestId:string})|null>(null);
-  const [navigationRemaining,setNavigationRemaining]=useState<number|null>(null);
   const [scraperPlans,setScraperPlans]=useState<ScraperPlans|null>(null);
   const [budgetRefresh,setBudgetRefresh]=useState(0);
   const [maxPages,setMaxPages]=useState("1");
@@ -1080,8 +1079,9 @@ export default function SupplyChainPage() {
 
   // 仅在用户主动检查时访问本地采集服务，不在页面加载时探测。
   const [blockedUntil, setBlockedUntil] = useState<string>();
+  const [pauseReason, setPauseReason] = useState<string>();
   const [siteSession, setSiteSession] = useState<SiteObservation>({});
-  const [diagnostics,setDiagnostics] = useState<{main_enabled?:boolean;navigation_enabled?:boolean;remaining?:number;last_success?:{at?:string;count?:number}}>();
+  const [diagnostics,setDiagnostics] = useState<{main_enabled?:boolean;navigation_enabled?:boolean;daily_visits?:number;last_success?:{at?:string;count?:number}}>();
   const checkScraperStatus = async () => {
     try {
       const res = await fetch("/api/v1/supply-chain/scraper-status");
@@ -1094,6 +1094,7 @@ export default function SupplyChainPage() {
       setDetailEnrichment(d?.detail_enrichment ?? null);
       setSiteSession(d?.site_session ?? {});
       setBlockedUntil(d?.blocked_until || undefined);
+      setPauseReason(d?.pause_reason);
     } catch { setDiagnostics(undefined); setScraperOnline(false); setBrowserReady(false); setSiteSession({}); setBlockedUntil(undefined); }
   };
 
@@ -1254,7 +1255,7 @@ export default function SupplyChainPage() {
     keepExistingResult = false,
     onRealtimeResult?: () => void,
   ) => {
-    const deadline = Date.now() + 180_000;
+    let deadline = Date.now() + 180_000;
     let attempt = 0;
     while (Date.now() < deadline) {
       if (pollTokenRef.current !== token) return;
@@ -1286,7 +1287,13 @@ export default function SupplyChainPage() {
       }
 
       const task = data.data?.task as CrawlTask | undefined;
-      if (task) {setCrawlTask(task);rememberHistoryTask(task.task_id,task);}
+      if (task) {
+        setCrawlTask(task);
+        rememberHistoryTask(task.task_id,task);
+        if (task.progress?.rate_wait_seconds || task.status === "pending") {
+          deadline = Date.now() + 180_000;
+        }
+      }
       if (task?.progress?.navigation_used != null && task.progress.navigation_used !== lastNavigationUsedRef.current) {lastNavigationUsedRef.current=task.progress.navigation_used;setBudgetRefresh(n=>n+1);}
       const checkpoint = data.data?.result as SupplierResult | null | undefined;
       const hasCheckpoint = !!checkpoint && (Array.isArray(checkpoint.results) || Array.isArray(checkpoint.suppliers));
@@ -1345,11 +1352,11 @@ export default function SupplyChainPage() {
   const handleSupplierSearch = async (source: "1688" | "alibaba", forceRefresh = false) => {
     if (source === "1688" && (activeTaskRef.current || searchLoading)) return;
     if (source === "1688" && blockedUntil && forceRefresh) {
-      setErrorCode("AUTH_REQUIRED");
-      setError(`平台验证冷却至 ${new Date(blockedUntil).toLocaleString("zh-CN")}。仍可查看采集记录。`);
+      const paused = pauseReason === "COLLECTION_PAUSED";
+      setErrorCode(paused ? "COLLECTION_PAUSED" : "AUTH_REQUIRED");
+      setError(`${paused ? "连续异常，暂停至" : "平台验证冷却至"} ${new Date(blockedUntil).toLocaleString("zh-CN")}。仍可查看采集记录。`);
       return;
     }
-    if (source === "1688" && navigationRemaining === 0) {setError("当日导航额度已用完；仍可查看历史和已有任务。");setErrorCode("PAGE_BUDGET_EXCEEDED");return;}
     if (source === "1688" && (!Number.isInteger(Number(targetResults)) || Number(targetResults) < 1 || Number(targetResults) > 180)) {setError("目标商品数须为 1 至 180 的整数。");return;}
     if (!searchKeyword.trim()) return;
     setSearchLoading(true);
@@ -1461,7 +1468,7 @@ export default function SupplyChainPage() {
   };
 
   const startEnrichment = async (target:EnrichmentTarget) => {
-    if (activeTaskRef.current || searchLoading || navigationRemaining === 0) return;
+    if (activeTaskRef.current || searchLoading) return;
     const pending=enrichmentRequestRef.current;
     if (pending && enrichmentKey(pending) !== enrichmentKey(target)) {setError("上一次补充请求状态未确认，请先对同一商品和类型重新查询请求结果。");return;}
     const request=pending || {...target,requestId:crypto.randomUUID()};enrichmentRequestRef.current=request;
@@ -1591,6 +1598,10 @@ export default function SupplyChainPage() {
       setCandidateId(candidate);
       setSearchKeyword((query.get("keyword") || "").slice(0, 200));
     }
+    if (requested === "supplier1688" && query.get("history") === "1") {
+      setShowCrawlHistory(true);
+      void fetch1688History();
+    }
     if (requested && ["calc", "supplier1688", "supplierAlibaba", "full"].includes(requested)) setActiveTab(requested as TabKey);
     const id = query.get("opportunity_id"), asin = query.get("reference_asin");
     if (!id || !asin || !/^[A-Z0-9]{10}$/.test(asin)) return;
@@ -1637,7 +1648,7 @@ export default function SupplyChainPage() {
         </div>
         <Link className="btn-light" href={sourcingReturnHref(findContext.opportunityId, findContext.versionId)}>返回原机会</Link>
       </section>}
-      <SupplyRuntimeSummary onRemaining={setNavigationRemaining} onPlans={setScraperPlans} refreshKey={budgetRefresh} />
+      <SupplyRuntimeSummary onPlans={setScraperPlans} refreshKey={budgetRefresh} />
 
       {/* Tabs */}
       <div className="mb-6 flex flex-wrap items-center gap-3"><button type="button" onClick={()=>setActiveTab("supplier1688")} className={activeTab === "supplier1688" ? "btn-dark" : "btn-light"}>1688 搜索</button><details><summary className="cursor-pointer text-sm text-slate-600">其他供货工具{activeTab !== "supplier1688" ? ` · ${tabs.find(tab=>tab.key===activeTab)?.label}` : ""}</summary><div className="mt-2 flex flex-wrap gap-2">{tabs.filter(tab=>tab.key!=="supplier1688").map(tab=><button key={tab.key} type="button" onClick={()=>setActiveTab(tab.key)} className={activeTab===tab.key ? "btn-dark" : "btn-light"}>{tab.label}</button>)}</div></details></div>
@@ -1681,7 +1692,7 @@ export default function SupplyChainPage() {
                 )}
                 <button
                   onClick={() => handleSupplierSearch(activeTab === "supplier1688" ? "1688" : "alibaba")}
-                  disabled={searchLoading || (activeTab === "supplier1688" && (!!activeTaskId || navigationRemaining === 0)) || !searchKeyword.trim()}
+                  disabled={searchLoading || (activeTab === "supplier1688" && !!activeTaskId) || !searchKeyword.trim()}
                   className="px-4 py-2.5 bg-primary text-white rounded-lg font-medium hover:bg-primary-700 disabled:opacity-50 transition flex items-center gap-2"
                 >
                   {searchLoading ? <Loader2 size={18} className="animate-spin" /> : <Search size={18} />}
@@ -1733,9 +1744,9 @@ export default function SupplyChainPage() {
                 {siteSession.observed_at && ` · ${formatSnapshotTime(siteSession.observed_at)} 观测`}
               </span>
               {diagnostics && <div className="w-full text-xs leading-6 text-slate-700" role="status">
-                主开关 {diagnostics.main_enabled == null ? "未知" : diagnostics.main_enabled ? "已开启" : "已关闭"} · 浏览器导航 {diagnostics.navigation_enabled == null ? "未检查" : diagnostics.navigation_enabled ? "已开启" : "已关闭"} · 今日剩余 {diagnostics.remaining ?? "未知"} 页（UTC）
+                主开关 {diagnostics.main_enabled == null ? "未知" : diagnostics.main_enabled ? "已开启" : "已关闭"} · 浏览器导航 {diagnostics.navigation_enabled == null ? "未检查" : diagnostics.navigation_enabled ? "已开启" : "已关闭"} · 今日已访问 {diagnostics.daily_visits ?? "未知"} 次（UTC）
                 <span className="ml-2">最近成功采集 {diagnostics.last_success?.at ? formatSnapshotTime(diagnostics.last_success.at) + " · " + (diagnostics.last_success.count ?? "未知") + " 件" : "暂无可核对记录"}</span>
-                {(!diagnostics.main_enabled || diagnostics.navigation_enabled === false || diagnostics.remaining === 0) && <Link href={diagnostics.main_enabled ? "/settings#scraper-control" : "/settings#runtime-scraper_1688"} className="ml-2 underline">核对许可和额度</Link>}
+                {(!diagnostics.main_enabled || diagnostics.navigation_enabled === false) && <Link href={diagnostics.main_enabled ? "/settings#scraper-control" : "/settings#runtime-scraper_1688"} className="ml-2 underline">核对许可和频率</Link>}
               </div>}
               <StartScraperService serviceOnline={scraperOnline === true} onReady={result=>{setScraperOnline(result.service_ready);setBrowserReady(result.browser_ready);setBudgetRefresh(n=>n+1);}} />
               {profileEnrichment?.enabled && (
@@ -1819,13 +1830,13 @@ export default function SupplyChainPage() {
                   {scraperRestarting ? "检查中…" : "检查并恢复采集环境"}
                 </button>
               {scraperError && (
-                <span role="alert" className="text-xs text-red-600 ml-1">{scraperError}{scraperErrorCode && SCRAPER_SETTINGS_CODES.has(scraperErrorCode) && <> · <Link href={scraperErrorCode === "INTEGRATION_DISABLED" ? "/settings#runtime-scraper_1688" : "/settings#scraper-control"} className="underline">前往设置许可与额度</Link></>}{scraperErrorCode === "AUTH_REQUIRED" && <> · 请完成验证并等待冷却，不会自动清除。</>}</span>
+                <span role="alert" className="text-xs text-red-600 ml-1">{scraperError}{scraperErrorCode && SCRAPER_SETTINGS_CODES.has(scraperErrorCode) && <> · <Link href={scraperErrorCode === "INTEGRATION_DISABLED" ? "/settings#runtime-scraper_1688" : "/settings#scraper-control"} className="underline">前往设置许可与频率</Link></>}{scraperErrorCode === "AUTH_REQUIRED" && <> · 请完成验证并等待冷却，不会自动清除。</>}</span>
               )}
             </div>
           )}
-          {activeTab === "supplier1688" && <p className="mb-3 px-1 text-xs leading-5 text-slate-500">首次使用：启动本地服务 → 在设置中启用 ProductScout 采集许可及采集器导航并设定额度 → 准备采集浏览器 → 按需打开登录并完成验证 → 搜索采集。启动服务本身不会访问 1688，也不会自动开启许可或增加额度。</p>}
+          {activeTab === "supplier1688" && <p className="mb-3 px-1 text-xs leading-5 text-slate-500">首次使用：启动本地服务 → 在设置中启用 ProductScout 采集许可及采集器导航并设定访问频率 → 准备采集浏览器 → 按需打开登录并完成验证 → 搜索采集。启动服务本身不会访问 1688，也不会自动开启许可。</p>}
           {activeTab === "supplier1688" && <div className="mb-3 flex flex-wrap items-end gap-3 px-1"><label className="text-xs text-slate-600">最多列表页<select value={maxPages} onChange={e=>setMaxPages(e.target.value)} disabled={searchLoading || !!activeTaskId} className="field mt-1"><option value="1">1 页（快速）</option><option value="2">2 页</option><option value="3">3 页</option></select></label><label className="text-xs text-slate-600">目标商品数（1–180）<input type="number" min="1" max="180" step="1" value={targetResults} onChange={e=>setTargetResults(e.target.value)} disabled={searchLoading || !!activeTaskId} className="field mt-1 w-28" /></label><span className="pb-2 text-xs text-slate-500">默认仅获取列表，不自动打开商品详情或店铺。{scraperPlans ? ` 本次最多 ${scraperPlans.search_first_page_max + (Number(maxPages)-1)*scraperPlans.search_extra_page_max} 次导航。` : ""}</span></div>}
-          <button type="button" onClick={()=>handleSupplierSearch("1688",true)} disabled={searchLoading || !!activeTaskId || navigationRemaining === 0 || !searchKeyword.trim()} className="btn-light mt-3 disabled:opacity-50">重新采集（新尝试）</button>
+          <button type="button" onClick={()=>handleSupplierSearch("1688",true)} disabled={searchLoading || !!activeTaskId || !searchKeyword.trim()} className="btn-light mt-3 disabled:opacity-50">重新采集（新尝试）</button>
           </div></details>}
         </div>
       )}
@@ -2024,7 +2035,7 @@ export default function SupplyChainPage() {
                 </button>
                 <button
                   onClick={() => handleSupplierSearch("1688")}
-                  disabled={searchLoading || !!activeTaskId || navigationRemaining === 0}
+                  disabled={searchLoading || !!activeTaskId}
                   className="px-4 py-1.5 bg-primary text-white text-xs rounded-lg hover:bg-primary-700"
                 >
                   应用筛选
@@ -2041,7 +2052,9 @@ export default function SupplyChainPage() {
             <Loader2 size={18} className="animate-spin text-primary" />
             <div>
               <div className="text-sm font-medium text-slate-800">
-                {taskWaitPaused ? "已停止等待；任务可能仍在后台运行" : crawlTask?.status === "retrying" ? "采集失败，准备重试"
+                {taskWaitPaused ? "已停止等待；任务可能仍在后台运行"
+                  : crawlTask?.progress?.rate_wait_seconds ? `访问频率已达上限，约 ${crawlTask.progress.rate_wait_seconds} 秒后自动继续`
+                  : crawlTask?.status === "retrying" ? "采集失败，准备重试"
                   : crawlTask?.task_type === "enrich" ? `正在补充所选商品${crawlTask.enrichment_section === "store" ? "店铺资料" : "详情"}` : crawlTask?.phase === "listing" ? "正在读取商品列表" : crawlTask?.phase === "enriching" ? "正在补充商品资料" : crawlTask?.status === "running" ? "正在采集 1688 数据" : "采集任务排队中"}
               </div>
               <div className="text-xs text-slate-400">
@@ -2066,7 +2079,7 @@ export default function SupplyChainPage() {
                 const data = await res.json();
                 if (!data.success) throw new Error(data.message || "取消失败");
                 setCrawlTask(data.data.task);
-                if (data.data.cancelled && ["cancelled","interrupted","succeeded","failed"].includes(data.data.task?.status)) {pollTokenRef.current += 1;activeTaskRef.current=null;activeEnrichmentRef.current=null;setActiveTaskId(null);setTaskWaitPaused(false);setSearchLoading(false);setBudgetRefresh(n=>n+1);setHistoryNotice("采集任务已取消；已发生的导航尝试仍计入额度。");}
+                if (data.data.cancelled && ["cancelled","interrupted","succeeded","failed"].includes(data.data.task?.status)) {pollTokenRef.current += 1;activeTaskRef.current=null;activeEnrichmentRef.current=null;setActiveTaskId(null);setTaskWaitPaused(false);setSearchLoading(false);setBudgetRefresh(n=>n+1);setHistoryNotice("采集任务已取消；已发生的访问仍计入统计。");}
                 else {setHistoryNotice("任务已结束或尚未确认取消；请继续读取同一任务。");setTaskWaitPaused(true);setSearchLoading(false);pollTokenRef.current += 1;}
               } catch (e: any) {setError(e?.message || "取消失败，请稍后重试。要停止等待可使用旁边的按钮。");}
             }}
@@ -2250,7 +2263,7 @@ export default function SupplyChainPage() {
               <div>
                 <div className="text-sm font-medium text-amber-800">实时刷新提示</div>
                 <div className="text-xs text-amber-700 mt-1">{error}</div>
-                {errorCode && SCRAPER_SETTINGS_CODES.has(errorCode) && <Link href={errorCode === "INTEGRATION_DISABLED" ? "/settings#runtime-scraper_1688" : "/settings#scraper-control"} className="mt-2 inline-block text-xs text-amber-900 underline">查看许可与额度</Link>}
+                {errorCode && SCRAPER_SETTINGS_CODES.has(errorCode) && <Link href={errorCode === "INTEGRATION_DISABLED" ? "/settings#runtime-scraper_1688" : "/settings#scraper-control"} className="mt-2 inline-block text-xs text-amber-900 underline">查看许可与频率</Link>}
                 {errorCode === "AUTH_REQUIRED" && <div className="mt-2 text-xs text-amber-900"><button onClick={open1688Login} disabled={loginOpening} className="underline">{loginOpening ? "正在打开登录会话…" : "打开登录/验证"}</button> · 验证后仍需等待冷却结束，不会自动清除。</div>}
               </div>
             </div>
@@ -2284,7 +2297,7 @@ export default function SupplyChainPage() {
                   const target=(section:"detail"|"store"):EnrichmentTarget=>({sourceTaskId:sourceTaskId || "",offerId,section});
                   const canEnrich=!isAlibaba && !!sourceTaskId && !!offerId && supplierResults.source !== "mock";
                   const detail = canEnrich ? enrichments[enrichmentKey(target("detail"))] : undefined;
-                  return <div key={s.product_url || s.name || i}><SupplierCard s={s} keyword={supplierResults.keyword || searchKeyword} allowCandidate={!isAlibaba} captureTaskId={sourceTaskId} onEnrich={canEnrich ? section=>void startEnrichment(target(section)) : undefined} detailResult={detail} storeResult={canEnrich ? enrichments[enrichmentKey(target("store"))] : undefined} enrichBusy={searchLoading || !!activeTaskId} navigationRemaining={navigationRemaining} plans={scraperPlans} />
+                  return <div key={s.product_url || s.name || i}><SupplierCard s={s} keyword={supplierResults.keyword || searchKeyword} allowCandidate={!isAlibaba} captureTaskId={sourceTaskId} onEnrich={canEnrich ? section=>void startEnrichment(target(section)) : undefined} detailResult={detail} storeResult={canEnrich ? enrichments[enrichmentKey(target("store"))] : undefined} enrichBusy={searchLoading || !!activeTaskId} plans={scraperPlans} />
                     {!isAlibaba && <QuoteEvidence supplier={detail?.item || s} />}
                     {canEnrich && findContext && <Link className="mt-2 inline-flex btn-light"
                       href={sourcingReturnHref(findContext.opportunityId, findContext.versionId, {taskId: sourceTaskId!, offerId})}>带货源回机会核对</Link>}
@@ -2595,17 +2608,18 @@ export default function SupplyChainPage() {
         </div>
       )}
       {(activeTab === "supplier1688" || activeTab === "supplierAlibaba") && !supplierResults && !searchLoading && error && (
-        activeTab === "supplier1688" && (errorCode === "AUTH_REQUIRED" || (errorCode && SCRAPER_SETTINGS_CODES.has(errorCode)) || errorCode === "SCRAPER_SERVICE_UNAVAILABLE") ? (
+        activeTab === "supplier1688" && (errorCode === "AUTH_REQUIRED" || errorCode === "COLLECTION_PAUSED" || (errorCode && SCRAPER_SETTINGS_CODES.has(errorCode)) || errorCode === "SCRAPER_SERVICE_UNAVAILABLE") ? (
           <div className="bg-white rounded-xl border border-amber-200 p-6 text-center">
             <AlertTriangle size={40} className="mx-auto mb-3 text-amber-500" />
-            <h3 className="font-semibold text-slate-900 mb-2">{errorCode === "AUTH_REQUIRED" ? "需要登录或等待验证冷却" : errorCode === "SCRAPER_SERVICE_UNAVAILABLE" ? "本地采集服务不可用" : "采集许可或额度需要处理"}</h3>
+            <h3 className="font-semibold text-slate-900 mb-2">{errorCode === "COLLECTION_PAUSED" ? "连续采集异常，已暂停" : errorCode === "AUTH_REQUIRED" ? "需要登录或等待验证冷却" : errorCode === "SCRAPER_SERVICE_UNAVAILABLE" ? "本地采集服务不可用" : "采集许可或频率需要处理"}</h3>
             <p className="text-sm text-slate-500 mb-4">{error}</p>
             <div className="flex items-center justify-center gap-3">
+              {errorCode === "COLLECTION_PAUSED" && <Link href="/operations" className="underline">查看恢复时间</Link>}
               {errorCode === "AUTH_REQUIRED" && <button onClick={open1688Login} disabled={loginOpening} className="px-4 py-2 bg-primary text-white rounded-lg text-sm hover:bg-primary-700 inline-flex items-center gap-2">
                 <ExternalLink size={14} />
                 {loginOpening ? "正在打开登录会话…" : "打开1688登录/验证"}
               </button>}
-              {errorCode && SCRAPER_SETTINGS_CODES.has(errorCode) && <Link href={errorCode === "INTEGRATION_DISABLED" ? "/settings#runtime-scraper_1688" : "/settings#scraper-control"} className="px-4 py-2 bg-slate-100 text-slate-700 rounded-lg text-sm hover:bg-slate-200">查看许可与额度</Link>}
+              {errorCode && SCRAPER_SETTINGS_CODES.has(errorCode) && <Link href={errorCode === "INTEGRATION_DISABLED" ? "/settings#runtime-scraper_1688" : "/settings#scraper-control"} className="px-4 py-2 bg-slate-100 text-slate-700 rounded-lg text-sm hover:bg-slate-200">查看许可与频率</Link>}
               {errorCode === "SCRAPER_SERVICE_UNAVAILABLE" && <StartScraperService serviceOnline={scraperOnline === true} onReady={result=>{setScraperOnline(result.service_ready);setBrowserReady(result.browser_ready);}} />}
             </div>
             {errorCode === "AUTH_REQUIRED" && <p className="mt-3 text-xs text-amber-800">{blockedUntil ? `冷却至 ${new Date(blockedUntil).toLocaleString("zh-CN")}，完成验证后可重新搜索。` : "浏览器连接不代表搜索页已通过验证。请在固定窗口完成验证后重新搜索。"}</p>}

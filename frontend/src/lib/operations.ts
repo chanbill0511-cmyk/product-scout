@@ -11,8 +11,12 @@ export type ScraperStatus = {
   browser_ready: boolean;
   main_enabled: boolean | null;
   navigation_enabled: boolean | null;
-  remaining: number | null;
-  daily_limit: number | null;
+  daily_visits: number | null;
+  rate: { limit: number; used: number; wait_seconds: number } | null;
+  waiting_seconds: number | null;
+  queued: number | null;
+  running: number | null;
+  pause_reason: string | null;
   blocked_until: string | null;
   site_session: { state?: string; observed_at?: string };
   last_success: { at?: string; count?: number } | null;
@@ -32,7 +36,7 @@ const login = { label: "打开登录与验证", command: "scraper-open-login" } 
 
 export function sourcingAction(status: ScraperStatus): NextAction {
   if (!status.connected) {
-    return { title: "1688 服务未连接", detail: "先恢复本地服务，再检查登录和额度。", label: "恢复采集服务", command: "scraper-service/start" };
+    return { title: "1688 服务未连接", detail: "先恢复本地服务，再检查登录和访问频率。", label: "恢复采集服务", command: "scraper-service/start" };
   }
   if (status.main_enabled === false) {
     return { title: "1688 采集许可已关闭", detail: "可以查看历史记录。采集新商品前，请先核对许可。", label: "核对许可", href: "/settings#runtime-scraper_1688" };
@@ -42,16 +46,19 @@ export function sourcingAction(status: ScraperStatus): NextAction {
   }
   if (status.blocked_until && Date.parse(status.blocked_until) > Date.now()) {
     const until = new Date(status.blocked_until).toLocaleString("zh-CN", { hour12: false });
+    if (status.pause_reason === "COLLECTION_PAUSED") {
+      return { title: "1688 采集已自动暂停", detail: "10 分钟内连续 3 次异常。请检查网络和浏览器，" + until + " 后可以重试。", label: "查看采集设置", href: settings };
+    }
     return { title: "1688 处于验证冷却期", detail: "请先完成平台验证，等到 " + until + " 后再搜索。", ...login };
   }
-  if (status.remaining === 0) {
-    const zero = status.daily_limit === 0;
-    return { title: zero ? "1688 每日额度设为 0 页" : "1688 今天的额度已用完",
-      detail: zero ? "查看历史记录不消耗额度。采集新商品前，请设置每日导航页面上限。" : "额度按 UTC 日期更新。你仍可查看历史记录。",
-      label: "查看采集额度", href: settings };
+  if (status.main_enabled !== true || status.navigation_enabled !== true || !status.rate) {
+    return { title: "1688 采集设置待确认", detail: "暂时无法读取许可或访问频率，请检查本地采集服务。", label: "核对采集设置", href: settings };
   }
-  if (status.main_enabled !== true || status.navigation_enabled !== true || status.remaining == null) {
-    return { title: "1688 许可或额度待确认", detail: "暂时无法确认能否访问新的商品页。", label: "核对采集设置", href: settings };
+  if (status.waiting_seconds && status.waiting_seconds > 0) {
+    return { title: "1688 正在排队", detail: "已达到访问频率，约 " + status.waiting_seconds + " 秒后自动继续，无需重复提交。", label: "查看采集记录", href: "/supply-chain?tab=supplier1688&history=1" };
+  }
+  if (status.running || status.queued) {
+    return { title: "1688 正在处理找货任务", detail: "运行 " + status.running + " 个 · 排队 " + status.queued + " 个。任务按顺序执行。", label: "查看采集记录", href: "/supply-chain?tab=supplier1688&history=1" };
   }
   const session = status.site_session?.state;
   if (session === "verification_required" || session === "login_required" || session === "guest") {
@@ -69,7 +76,7 @@ export function sourcingAction(status: ScraperStatus): NextAction {
   if (session !== "signed_in") {
     return { title: "1688 登录状态待确认", detail: "浏览器已连接，请在专用窗口确认登录状态。", ...login };
   }
-  return { title: "1688 浏览器已连接", detail: "已观察到登录状态，今天还可访问 " + status.remaining + " 页。", label: "去找货", href: "/supply-chain" };
+  return { title: "1688 浏览器已连接", detail: "已观察到登录状态。达到访问频率后，任务会自动排队。", label: "去找货", href: "/supply-chain" };
 }
 
 // The service returns newest first. A later successful search resolves older failures.
